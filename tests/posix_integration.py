@@ -74,8 +74,10 @@ def check_admin_metrics(tracker_port: int, admin_port: int) -> None:
     )
     metrics = http_body(tcp_request(socket.AF_INET6, admin_port, metrics_request))
     for fixture in (
-        b"# ZOpenTracker original metrics",
-        b"# ZOpenTracker enhanced overall statistics",
+        b"# ZOpenTracker metrics",
+        b"# ZOpenTracker statistics",
+        b"# Total HTTP requests received",
+        b"# Service readiness: 1 is ready, 0 is not ready",
         b'zopentracker_version_info{version="0.1.0"',
         b"# Uptime: 0d 0h 0m ",
         b"zopentracker_uptime_seconds ",
@@ -98,6 +100,8 @@ def check_admin_metrics(tracker_port: int, admin_port: int) -> None:
     ):
         if fixture not in metrics:
             raise AssertionError(f"administrative metrics omitted {fixture!r}")
+    if b"# TYPE " in metrics:
+        raise AssertionError("Prometheus type metadata cluttered the metrics display")
     for private_value in (b"info_hash", b"passkey", b"peer_id", b"address"):
         if private_value in metrics:
             raise AssertionError(

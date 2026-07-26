@@ -49,43 +49,60 @@ pub const Metrics = struct {
         const uptime_minutes = (snapshot.uptime_seconds / 60) % 60;
         const uptime_seconds = snapshot.uptime_seconds % 60;
         const prefix = try std.fmt.bufPrint(out,
-            \\# ZOpenTracker original metrics
+            \\# ZOpenTracker metrics
             \\
-            \\# TYPE zopentracker_http_requests_total counter
+            \\# Total HTTP requests received
             \\zopentracker_http_requests_total {d}
-            \\# TYPE zopentracker_http_failures_total counter
+            \\
+            \\# HTTP requests that could not be processed
             \\zopentracker_http_failures_total {d}
-            \\# TYPE zopentracker_connection_rejected_total counter
+            \\
+            \\# TCP connections rejected because the connection limit was reached
             \\zopentracker_connection_rejected_total {d}
-            \\# TYPE zopentracker_full_scrapes_total counter
+            \\
+            \\# Public full-scrape requests accepted
             \\zopentracker_full_scrapes_total {d}
-            \\# TYPE zopentracker_full_scrape_rejected_total counter
+            \\
+            \\# Full-scrape requests rejected because the concurrency limit was reached
             \\zopentracker_full_scrape_rejected_total {d}
-            \\# TYPE zopentracker_reload_success_total counter
+            \\
+            \\# Policy reloads completed successfully
             \\zopentracker_reload_success_total {d}
-            \\# TYPE zopentracker_reload_failure_total counter
+            \\
+            \\# Policy reloads that failed
             \\zopentracker_reload_failure_total {d}
-            \\# TYPE zopentracker_capacity_rejected_total counter
+            \\
+            \\# Announces rejected because a tracker or swarm capacity limit was reached
             \\zopentracker_capacity_rejected_total {d}
-            \\# TYPE zopentracker_snapshot_failure_total counter
+            \\
+            \\# Persistence snapshots that failed
             \\zopentracker_snapshot_failure_total {d}
-            \\# TYPE zopentracker_udp_connects_total counter
+            \\
+            \\# UDP connect requests received
             \\zopentracker_udp_connects_total {d}
-            \\# TYPE zopentracker_udp_announces_total counter
+            \\
+            \\# UDP announce requests received
             \\zopentracker_udp_announces_total {d}
-            \\# TYPE zopentracker_udp_scrapes_total counter
+            \\
+            \\# UDP scrape requests received
             \\zopentracker_udp_scrapes_total {d}
-            \\# TYPE zopentracker_udp_errors_total counter
+            \\
+            \\# UDP packets that could not be processed
             \\zopentracker_udp_errors_total {d}
-            \\# TYPE zopentracker_rate_limited_total counter
+            \\
+            \\# HTTP and UDP requests rejected by the rate limiter
             \\zopentracker_rate_limited_total {d}
-            \\# TYPE zopentracker_swarms gauge
+            \\
+            \\# Swarms currently held in memory
             \\zopentracker_swarms {d}
-            \\# TYPE zopentracker_peers gauge
+            \\
+            \\# Peers currently held in memory
             \\zopentracker_peers {d}
-            \\# TYPE zopentracker_active_connections gauge
+            \\
+            \\# Tracker TCP connections currently active
             \\zopentracker_active_connections {d}
-            \\# TYPE zopentracker_ready gauge
+            \\
+            \\# Service readiness: 1 is ready, 0 is not ready
             \\zopentracker_ready {d}
             \\
             \\
@@ -111,49 +128,49 @@ pub const Metrics = struct {
             @intFromBool(snapshot.ready),
         });
         const suffix = try std.fmt.bufPrint(out[prefix.len..],
-            \\# ZOpenTracker enhanced overall statistics
+            \\# ZOpenTracker statistics
             \\
             \\# Build and uptime
-            \\# TYPE zopentracker_version_info gauge
+            \\# Running ZOpenTracker version
             \\zopentracker_version_info{{version="{s}"}} 1
             \\# Uptime: {d}d {d}h {d}m {d}s
-            \\# TYPE zopentracker_uptime_seconds gauge
+            \\# Exact process uptime in seconds
             \\zopentracker_uptime_seconds {d}
             \\
             \\# Request activity
-            \\# TYPE zopentracker_http_announces_total counter
+            \\# HTTP announce requests received
             \\zopentracker_http_announces_total {d}
-            \\# TYPE zopentracker_http_scrapes_total counter
+            \\# HTTP scrape requests received
             \\zopentracker_http_scrapes_total {d}
-            \\# TYPE zopentracker_http_announces_per_second gauge
+            \\# HTTP announces per second during the last completed sample interval
             \\zopentracker_http_announces_per_second {d}
-            \\# TYPE zopentracker_udp_announces_per_second gauge
+            \\# UDP announces per second during the last completed sample interval
             \\zopentracker_udp_announces_per_second {d}
             \\
             \\# Swarm population
-            \\# TYPE zopentracker_seeds gauge
+            \\# Peers currently reporting that they have the complete torrent
             \\zopentracker_seeds {d}
-            \\# TYPE zopentracker_leechers gauge
+            \\# Peers currently reporting that they are still downloading
             \\zopentracker_leechers {d}
             \\
             \\# Capacity limits
-            \\# TYPE zopentracker_max_swarms gauge
+            \\# Configured maximum number of swarms
             \\zopentracker_max_swarms {d}
-            \\# TYPE zopentracker_max_peers gauge
+            \\# Configured maximum number of peers across all swarms
             \\zopentracker_max_peers {d}
-            \\# TYPE zopentracker_max_connections gauge
+            \\# Configured maximum number of simultaneous TCP connections
             \\zopentracker_max_connections {d}
-            \\# TYPE zopentracker_max_peers_per_swarm gauge
+            \\# Configured maximum number of peers in one swarm
             \\zopentracker_max_peers_per_swarm {d}
-            \\# TYPE zopentracker_active_full_scrapes gauge
+            \\# Public full-scrape responses currently being generated
             \\zopentracker_active_full_scrapes {d}
-            \\# TYPE zopentracker_max_full_scrapes gauge
+            \\# Configured maximum number of concurrent full scrapes
             \\zopentracker_max_full_scrapes {d}
             \\
             \\# Workers
-            \\# TYPE zopentracker_tcp_workers gauge
+            \\# Configured TCP worker count
             \\zopentracker_tcp_workers {d}
-            \\# TYPE zopentracker_udp_workers gauge
+            \\# Configured UDP worker count
             \\zopentracker_udp_workers {d}
             \\
         , .{
@@ -211,21 +228,32 @@ test "metrics schema has bounded labels and no attacker values" {
     const rendered = try metrics.render(&output, snapshot);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "{"));
-    const original_heading = std.mem.indexOf(
+    const metrics_heading = std.mem.indexOf(
         u8,
         rendered,
-        "# ZOpenTracker original metrics",
+        "# ZOpenTracker metrics",
     ).?;
-    const enhanced_heading = std.mem.indexOf(
+    const statistics_heading = std.mem.indexOf(
         u8,
         rendered,
-        "# ZOpenTracker enhanced overall statistics",
+        "# ZOpenTracker statistics",
     ).?;
-    try std.testing.expect(original_heading < enhanced_heading);
+    try std.testing.expect(metrics_heading < statistics_heading);
     try std.testing.expect(std.mem.indexOf(
         u8,
         rendered,
-        "zopentracker_ready 1\n\n\n# ZOpenTracker enhanced overall statistics\n\n",
+        "zopentracker_ready 1\n\n\n# ZOpenTracker statistics\n\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "# TYPE ") == null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        rendered,
+        "# Total HTTP requests received\nzopentracker_http_requests_total 11\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        rendered,
+        "# Service readiness: 1 is ready, 0 is not ready\nzopentracker_ready 1\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "zopentracker_version_info{version=") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "info_hash") == null);

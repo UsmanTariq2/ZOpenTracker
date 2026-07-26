@@ -542,10 +542,14 @@ try {
     Assert-True $fullScrapeText.EndsWith("ee") "Public full scrape was not closed bencode"
     Assert-True $healthText.Contains("`r`n`r`nok`n") "IPv6 health response failed"
     Assert-True $metricsText.Contains("zopentracker_ready 1") "Readiness gauge was not published"
-    Assert-True $metricsText.Contains("# ZOpenTracker original metrics") `
-        "Original metrics section heading was not published"
-    Assert-True $metricsText.Contains("# ZOpenTracker enhanced overall statistics") `
-        "Enhanced statistics section heading was not published"
+    Assert-True $metricsText.Contains("# ZOpenTracker metrics") `
+        "Metrics section heading was not published"
+    Assert-True $metricsText.Contains("# ZOpenTracker statistics") `
+        "Statistics section heading was not published"
+    Assert-True (-not $metricsText.Contains("# TYPE ")) `
+        "Prometheus type metadata unexpectedly cluttered the display"
+    Assert-True $metricsText.Contains("# Total HTTP requests received") `
+        "Descriptive metric headings were not published"
     Assert-True $metricsText.Contains("zopentracker_version_info{version=`"0.1.0`"") `
         "Version information was not published"
     Assert-True $metricsText.Contains("# Uptime: 0d 0h 0m ") `

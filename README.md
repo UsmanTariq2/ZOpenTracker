@@ -137,10 +137,11 @@ The current release rejects non-loopback admin binds because an authenticated
 remote control plane is not yet implemented.
 
 `GET /metrics` is Prometheus text exposition. Its output is arranged as the
-unchanged original metrics first, followed by a visibly separated enhanced
-overall-statistics section. The original block retains the request, rejection,
-reload, persistence, UDP, swarm, peer, connection, and readiness series.
-The enhanced section reports:
+core tracker metrics first, followed by a visibly separated overall-statistics
+section. Every numeric series has a plain-English heading describing the value
+below it. Repetitive `# TYPE` metadata is intentionally omitted for a clearer
+direct display; Prometheus still accepts and stores the numeric series.
+The statistics section reports:
 
 - version, uptime, and worker counts;
 - HTTP action detail plus the last completed HTTP/UDP announce rate;
