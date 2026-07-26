@@ -44,6 +44,10 @@ pub const Metrics = struct {
         snapshot: Snapshot,
     ) ![]const u8 {
         const seeds = @min(snapshot.seeds, snapshot.peers);
+        const uptime_days = snapshot.uptime_seconds / 86_400;
+        const uptime_hours = (snapshot.uptime_seconds / 3_600) % 24;
+        const uptime_minutes = (snapshot.uptime_seconds / 60) % 60;
+        const uptime_seconds = snapshot.uptime_seconds % 60;
         const prefix = try std.fmt.bufPrint(out,
             \\# ZOpenTracker original metrics
             \\
@@ -112,6 +116,7 @@ pub const Metrics = struct {
             \\# Build and uptime
             \\# TYPE zopentracker_version_info gauge
             \\zopentracker_version_info{{version="{s}"}} 1
+            \\# Uptime: {d}d {d}h {d}m {d}s
             \\# TYPE zopentracker_uptime_seconds gauge
             \\zopentracker_uptime_seconds {d}
             \\
@@ -153,6 +158,10 @@ pub const Metrics = struct {
             \\
         , .{
             version.string,
+            uptime_days,
+            uptime_hours,
+            uptime_minutes,
+            uptime_seconds,
             snapshot.uptime_seconds,
             self.http_announces.load(.monotonic),
             self.http_scrapes.load(.monotonic),
@@ -183,7 +192,7 @@ test "metrics schema has bounded labels and no attacker values" {
     metrics.http_announce_rate.store(7, .monotonic);
     metrics.udp_announce_rate.store(8, .monotonic);
     const snapshot: Snapshot = .{
-        .uptime_seconds = 9,
+        .uptime_seconds = 34_571_529,
         .swarms = 44,
         .peers = 55,
         .seeds = 21,
@@ -231,7 +240,8 @@ test "metrics schema has bounded labels and no attacker values" {
         "zopentracker_peers 55\n",
         "zopentracker_active_connections 66\n",
         "zopentracker_ready 1\n",
-        "zopentracker_uptime_seconds 9\n",
+        "# Uptime: 400d 3h 12m 9s\n",
+        "zopentracker_uptime_seconds 34571529\n",
         "zopentracker_http_announces_total 12\n",
         "zopentracker_http_scrapes_total 13\n",
         "zopentracker_http_announces_per_second 7\n",

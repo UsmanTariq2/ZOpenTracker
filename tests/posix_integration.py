@@ -77,6 +77,7 @@ def check_admin_metrics(tracker_port: int, admin_port: int) -> None:
         b"# ZOpenTracker original metrics",
         b"# ZOpenTracker enhanced overall statistics",
         b'zopentracker_version_info{version="0.1.0"',
+        b"# Uptime: 0d 0h 0m ",
         b"zopentracker_uptime_seconds ",
         b"zopentracker_http_announces_total 4\n",
         b"zopentracker_http_scrapes_total 0\n",

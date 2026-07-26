@@ -149,6 +149,9 @@ The enhanced section reports:
 
 Enhanced names use direct forms such as `zopentracker_uptime_seconds`,
 `zopentracker_max_peers`, and `zopentracker_http_announces_per_second`.
+The canonical uptime remains numeric seconds for Prometheus calculations, with
+an adjacent display comment such as `# Uptime: 426d 3h 12m 9s` for people
+reading the endpoint directly.
 For longer rate windows, derive rates from the counters, for example
 `rate(zopentracker_http_announces_total[5m])`. Labels are limited to fixed
 version metadata; torrent hashes, passkeys, peer IDs, and addresses are never

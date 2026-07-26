@@ -548,6 +548,8 @@ try {
         "Enhanced statistics section heading was not published"
     Assert-True $metricsText.Contains("zopentracker_version_info{version=`"0.1.0`"") `
         "Version information was not published"
+    Assert-True $metricsText.Contains("# Uptime: 0d 0h 0m ") `
+        "Human-readable uptime was not published"
     Assert-True $metricsText.Contains("zopentracker_http_announces_total 2") `
         "HTTP announce total was not published"
     Assert-True $metricsText.Contains("zopentracker_http_scrapes_total 1") `
