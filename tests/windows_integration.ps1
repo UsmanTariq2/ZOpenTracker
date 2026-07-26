@@ -542,8 +542,12 @@ try {
     Assert-True $fullScrapeText.EndsWith("ee") "Public full scrape was not closed bencode"
     Assert-True $healthText.Contains("`r`n`r`nok`n") "IPv6 health response failed"
     Assert-True $metricsText.Contains("zopentracker_ready 1") "Readiness gauge was not published"
-    Assert-True $metricsText.Contains("zopentracker_build_info{version=`"0.1.0`"") `
-        "Bounded build information was not published"
+    Assert-True $metricsText.Contains("# ZOpenTracker original metrics") `
+        "Original metrics section heading was not published"
+    Assert-True $metricsText.Contains("# ZOpenTracker enhanced overall statistics") `
+        "Enhanced statistics section heading was not published"
+    Assert-True $metricsText.Contains("zopentracker_version_info{version=`"0.1.0`"") `
+        "Version information was not published"
     Assert-True $metricsText.Contains("zopentracker_http_announces_total 2") `
         "HTTP announce total was not published"
     Assert-True $metricsText.Contains("zopentracker_http_scrapes_total 1") `
@@ -552,12 +556,12 @@ try {
         "Seed gauge was not published"
     Assert-True $metricsText.Contains("zopentracker_leechers 2") `
         "Leecher gauge was not published"
-    Assert-True $metricsText.Contains("zopentracker_swarm_capacity 10000") `
-        "Swarm capacity was not published"
-    Assert-True $metricsText.Contains("zopentracker_peer_capacity 100000") `
-        "Peer capacity was not published"
-    Assert-True $metricsText.Contains("zopentracker_connection_capacity 4") `
-        "Connection capacity was not published"
+    Assert-True $metricsText.Contains("zopentracker_max_swarms 10000") `
+        "Maximum swarm count was not published"
+    Assert-True $metricsText.Contains("zopentracker_max_peers 100000") `
+        "Maximum peer count was not published"
+    Assert-True $metricsText.Contains("zopentracker_max_connections 4") `
+        "Maximum connection count was not published"
     Assert-True (-not $metricsText.Contains("AAAAAAAAAAAAAAAAAAAA")) `
         "Metrics exposed an attacker-controlled info hash"
     Assert-True $adminStatsText.StartsWith("HTTP/1.1 404 Not Found") `

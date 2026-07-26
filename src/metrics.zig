@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const version = @import("version.zig");
 
 pub const Snapshot = struct {
@@ -46,16 +45,10 @@ pub const Metrics = struct {
     ) ![]const u8 {
         const seeds = @min(snapshot.seeds, snapshot.peers);
         const prefix = try std.fmt.bufPrint(out,
-            \\# TYPE zopentracker_build_info gauge
-            \\zopentracker_build_info{{version="{s}",zig_version="{s}",os="{s}",arch="{s}",optimize="{s}"}} 1
-            \\# TYPE zopentracker_process_uptime_seconds gauge
-            \\zopentracker_process_uptime_seconds {d}
+            \\# ZOpenTracker original metrics
+            \\
             \\# TYPE zopentracker_http_requests_total counter
             \\zopentracker_http_requests_total {d}
-            \\# TYPE zopentracker_http_announces_total counter
-            \\zopentracker_http_announces_total {d}
-            \\# TYPE zopentracker_http_scrapes_total counter
-            \\zopentracker_http_scrapes_total {d}
             \\# TYPE zopentracker_http_failures_total counter
             \\zopentracker_http_failures_total {d}
             \\# TYPE zopentracker_connection_rejected_total counter
@@ -82,16 +75,19 @@ pub const Metrics = struct {
             \\zopentracker_udp_errors_total {d}
             \\# TYPE zopentracker_rate_limited_total counter
             \\zopentracker_rate_limited_total {d}
+            \\# TYPE zopentracker_swarms gauge
+            \\zopentracker_swarms {d}
+            \\# TYPE zopentracker_peers gauge
+            \\zopentracker_peers {d}
+            \\# TYPE zopentracker_active_connections gauge
+            \\zopentracker_active_connections {d}
+            \\# TYPE zopentracker_ready gauge
+            \\zopentracker_ready {d}
+            \\
+            \\
+            \\
         , .{
-            version.string,
-            builtin.zig_version_string,
-            @tagName(builtin.os.tag),
-            @tagName(builtin.cpu.arch),
-            @tagName(builtin.mode),
-            snapshot.uptime_seconds,
             self.http_requests.load(.monotonic),
-            self.http_announces.load(.monotonic),
-            self.http_scrapes.load(.monotonic),
             self.http_failures.load(.monotonic),
             self.connection_rejected.load(.monotonic),
             self.full_scrapes.load(.monotonic),
@@ -105,58 +101,73 @@ pub const Metrics = struct {
             self.udp_scrapes.load(.monotonic),
             self.udp_errors.load(.monotonic),
             self.rate_limited.load(.monotonic),
+            snapshot.swarms,
+            snapshot.peers,
+            snapshot.active_connections,
+            @intFromBool(snapshot.ready),
         });
         const suffix = try std.fmt.bufPrint(out[prefix.len..],
-            \\# TYPE zopentracker_http_announce_rate_per_second gauge
-            \\zopentracker_http_announce_rate_per_second {d}
-            \\# TYPE zopentracker_udp_announce_rate_per_second gauge
-            \\zopentracker_udp_announce_rate_per_second {d}
-            \\# TYPE zopentracker_swarms gauge
-            \\zopentracker_swarms {d}
-            \\# TYPE zopentracker_swarm_capacity gauge
-            \\zopentracker_swarm_capacity {d}
-            \\# TYPE zopentracker_peers gauge
-            \\zopentracker_peers {d}
-            \\# TYPE zopentracker_peer_capacity gauge
-            \\zopentracker_peer_capacity {d}
+            \\# ZOpenTracker enhanced overall statistics
+            \\
+            \\# Build and uptime
+            \\# TYPE zopentracker_version_info gauge
+            \\zopentracker_version_info{{version="{s}"}} 1
+            \\# TYPE zopentracker_uptime_seconds gauge
+            \\zopentracker_uptime_seconds {d}
+            \\
+            \\# Request activity
+            \\# TYPE zopentracker_http_announces_total counter
+            \\zopentracker_http_announces_total {d}
+            \\# TYPE zopentracker_http_scrapes_total counter
+            \\zopentracker_http_scrapes_total {d}
+            \\# TYPE zopentracker_http_announces_per_second gauge
+            \\zopentracker_http_announces_per_second {d}
+            \\# TYPE zopentracker_udp_announces_per_second gauge
+            \\zopentracker_udp_announces_per_second {d}
+            \\
+            \\# Swarm population
             \\# TYPE zopentracker_seeds gauge
             \\zopentracker_seeds {d}
             \\# TYPE zopentracker_leechers gauge
             \\zopentracker_leechers {d}
-            \\# TYPE zopentracker_active_connections gauge
-            \\zopentracker_active_connections {d}
-            \\# TYPE zopentracker_connection_capacity gauge
-            \\zopentracker_connection_capacity {d}
-            \\# TYPE zopentracker_peer_per_swarm_capacity gauge
-            \\zopentracker_peer_per_swarm_capacity {d}
+            \\
+            \\# Capacity limits
+            \\# TYPE zopentracker_max_swarms gauge
+            \\zopentracker_max_swarms {d}
+            \\# TYPE zopentracker_max_peers gauge
+            \\zopentracker_max_peers {d}
+            \\# TYPE zopentracker_max_connections gauge
+            \\zopentracker_max_connections {d}
+            \\# TYPE zopentracker_max_peers_per_swarm gauge
+            \\zopentracker_max_peers_per_swarm {d}
             \\# TYPE zopentracker_active_full_scrapes gauge
             \\zopentracker_active_full_scrapes {d}
-            \\# TYPE zopentracker_full_scrape_capacity gauge
-            \\zopentracker_full_scrape_capacity {d}
+            \\# TYPE zopentracker_max_full_scrapes gauge
+            \\zopentracker_max_full_scrapes {d}
+            \\
+            \\# Workers
             \\# TYPE zopentracker_tcp_workers gauge
             \\zopentracker_tcp_workers {d}
             \\# TYPE zopentracker_udp_workers gauge
             \\zopentracker_udp_workers {d}
-            \\# TYPE zopentracker_ready gauge
-            \\zopentracker_ready {d}
             \\
         , .{
+            version.string,
+            snapshot.uptime_seconds,
+            self.http_announces.load(.monotonic),
+            self.http_scrapes.load(.monotonic),
             self.http_announce_rate.load(.monotonic),
             self.udp_announce_rate.load(.monotonic),
-            snapshot.swarms,
-            snapshot.max_swarms,
-            snapshot.peers,
-            snapshot.max_peers,
             seeds,
             snapshot.peers - seeds,
-            snapshot.active_connections,
+            snapshot.max_swarms,
+            snapshot.max_peers,
             snapshot.max_connections,
             snapshot.max_peers_per_swarm,
             snapshot.active_full_scrapes,
             snapshot.max_full_scrapes,
             snapshot.tcp_workers,
             snapshot.udp_workers,
-            @intFromBool(snapshot.ready),
         });
         return out[0 .. prefix.len + suffix.len];
     }
@@ -191,34 +202,50 @@ test "metrics schema has bounded labels and no attacker values" {
     const rendered = try metrics.render(&output, snapshot);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "{"));
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "zopentracker_build_info{version=") != null);
+    const original_heading = std.mem.indexOf(
+        u8,
+        rendered,
+        "# ZOpenTracker original metrics",
+    ).?;
+    const enhanced_heading = std.mem.indexOf(
+        u8,
+        rendered,
+        "# ZOpenTracker enhanced overall statistics",
+    ).?;
+    try std.testing.expect(original_heading < enhanced_heading);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        rendered,
+        "zopentracker_ready 1\n\n\n# ZOpenTracker enhanced overall statistics\n\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "zopentracker_version_info{version=") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "info_hash") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "passkey") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "peer_id") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "address") == null);
     for ([_][]const u8{
-        "zopentracker_process_uptime_seconds 9\n",
         "zopentracker_http_requests_total 11\n",
+        "zopentracker_capacity_rejected_total 33\n",
+        "zopentracker_udp_announces_total 22\n",
+        "zopentracker_swarms 44\n",
+        "zopentracker_peers 55\n",
+        "zopentracker_active_connections 66\n",
+        "zopentracker_ready 1\n",
+        "zopentracker_uptime_seconds 9\n",
         "zopentracker_http_announces_total 12\n",
         "zopentracker_http_scrapes_total 13\n",
-        "zopentracker_udp_announces_total 22\n",
-        "zopentracker_capacity_rejected_total 33\n",
-        "zopentracker_http_announce_rate_per_second 7\n",
-        "zopentracker_udp_announce_rate_per_second 8\n",
-        "zopentracker_swarms 44\n",
-        "zopentracker_swarm_capacity 100\n",
-        "zopentracker_peers 55\n",
-        "zopentracker_peer_capacity 200\n",
+        "zopentracker_http_announces_per_second 7\n",
+        "zopentracker_udp_announces_per_second 8\n",
         "zopentracker_seeds 21\n",
         "zopentracker_leechers 34\n",
-        "zopentracker_active_connections 66\n",
-        "zopentracker_connection_capacity 300\n",
-        "zopentracker_peer_per_swarm_capacity 40\n",
+        "zopentracker_max_swarms 100\n",
+        "zopentracker_max_peers 200\n",
+        "zopentracker_max_connections 300\n",
+        "zopentracker_max_peers_per_swarm 40\n",
         "zopentracker_active_full_scrapes 2\n",
-        "zopentracker_full_scrape_capacity 3\n",
+        "zopentracker_max_full_scrapes 3\n",
         "zopentracker_tcp_workers 4\n",
         "zopentracker_udp_workers 5\n",
-        "zopentracker_ready 1\n",
     }) |fixture|
         try std.testing.expect(std.mem.indexOf(u8, rendered, fixture) != null);
 
