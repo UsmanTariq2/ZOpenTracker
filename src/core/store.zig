@@ -69,6 +69,10 @@ const Swarm = struct {
         return self.peers4.count() + self.peers6.count();
     }
 
+    fn seedCount(self: *const Swarm) usize {
+        return @as(usize, self.peers4.seed_count) + @as(usize, self.peers6.seed_count);
+    }
+
     fn clearPeers(self: *Swarm, allocator: std.mem.Allocator) usize {
         const old_peers = self.peerCount();
         self.peers4.deinit(allocator);
@@ -94,6 +98,7 @@ pub const Store = struct {
     options: Options,
     swarm_count: std.atomic.Value(usize) = .init(0),
     peer_count: std.atomic.Value(usize) = .init(0),
+    seed_count: std.atomic.Value(usize) = .init(0),
     sweep_cursor: std.atomic.Value(usize) = .init(0),
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, options: Options) !Store {
@@ -147,6 +152,14 @@ pub const Store = struct {
         return false;
     }
 
+    fn adjustSeedCount(self: *Store, before: u32, after: u32) void {
+        if (after > before) {
+            _ = self.seed_count.fetchAdd(@as(usize, after - before), .monotonic);
+        } else if (before > after) {
+            _ = self.seed_count.fetchSub(@as(usize, before - after), .monotonic);
+        }
+    }
+
     pub fn registerSwarm(
         self: *Store,
         hash: types.InfoHash,
@@ -162,8 +175,10 @@ pub const Store = struct {
             if (swarm.access != access or
                 (access == .private and swarm.groups != groups))
             {
+                const old_seeds = swarm.seedCount();
                 const old_peers = swarm.clearPeers(self.allocator);
                 _ = self.peer_count.fetchSub(old_peers, .monotonic);
+                _ = self.seed_count.fetchSub(old_seeds, .monotonic);
             }
             swarm.access = access;
             swarm.groups = groups;
@@ -282,9 +297,11 @@ pub const Store = struct {
         }
 
         var removed_peers: usize = 0;
+        var removed_seeds: usize = 0;
         for (remove_hashes.items) |hash| {
             const shard = &self.shards[self.shardIndex(hash)];
             const removed = removeSwarmLocked(shard, hash).?;
+            removed_seeds += removed.seedCount();
             removed_peers += removed.clearPeers(self.allocator);
             self.allocator.destroy(removed);
         }
@@ -295,7 +312,10 @@ pub const Store = struct {
                 if (swarm.access != stage.rule.access or
                     (stage.rule.access == .private and
                         swarm.groups != stage.rule.groups))
+                {
+                    removed_seeds += swarm.seedCount();
                     removed_peers += swarm.clearPeers(self.allocator);
+                }
                 swarm.access = stage.rule.access;
                 swarm.groups = stage.rule.groups;
                 swarm.completed = @max(swarm.completed, stage.rule.completed);
@@ -310,6 +330,8 @@ pub const Store = struct {
         }
         if (removed_peers != 0)
             _ = self.peer_count.fetchSub(removed_peers, .monotonic);
+        if (removed_seeds != 0)
+            _ = self.seed_count.fetchSub(removed_seeds, .monotonic);
         if (missing > remove_hashes.items.len) {
             _ = self.swarm_count.fetchAdd(
                 missing - remove_hashes.items.len,
@@ -426,6 +448,7 @@ pub const Store = struct {
                 const endpoint = types.Endpoint{ .address = request.source, .port = request.port };
                 const key = endpoint.compactV4().?;
                 exclude4 = key;
+                const seeds_before = swarm.peers4.seed_count;
                 if (request.event == .stopped) {
                     if (swarm.peers4.remove(self.allocator, key)) {
                         _ = self.peer_count.fetchSub(1, .monotonic);
@@ -449,11 +472,13 @@ pub const Store = struct {
                     std.debug.assert(update.inserted == inserting);
                     if (update.completion_transition) swarm.completed += 1;
                 }
+                self.adjustSeedCount(seeds_before, swarm.peers4.seed_count);
             },
             .v6 => {
                 const endpoint = types.Endpoint{ .address = request.source, .port = request.port };
                 const key = endpoint.compactV6().?;
                 exclude6 = key;
+                const seeds_before = swarm.peers6.seed_count;
                 if (request.event == .stopped) {
                     if (swarm.peers6.remove(self.allocator, key)) {
                         _ = self.peer_count.fetchSub(1, .monotonic);
@@ -477,6 +502,7 @@ pub const Store = struct {
                     std.debug.assert(update.inserted == inserting);
                     if (update.completion_transition) swarm.completed += 1;
                 }
+                self.adjustSeedCount(seeds_before, swarm.peers6.seed_count);
             },
         }
 
@@ -659,6 +685,7 @@ pub const Store = struct {
         const cutoff = now_seconds -| self.options.peer_timeout_seconds;
         const empty_cutoff = now_seconds -| self.options.empty_swarm_timeout_seconds;
         var removed: usize = 0;
+        var removed_seeds: usize = 0;
         var removed_swarms: usize = 0;
         var examined: usize = 0;
         const start = self.sweep_cursor.fetchAdd(1, .monotonic) % self.shards.len;
@@ -681,6 +708,7 @@ pub const Store = struct {
                 const swarm = shard.swarms.get(hash).?;
                 visits += 1;
                 examined += 1;
+                const v4_seeds_before = swarm.peers4.seed_count;
                 const v4 = swarm.peers4.expireBefore(
                     self.allocator,
                     cutoff,
@@ -688,7 +716,9 @@ pub const Store = struct {
                 );
                 examined += v4.examined;
                 removed += v4.removed;
+                removed_seeds += v4_seeds_before - swarm.peers4.seed_count;
                 if (examined < budget) {
+                    const v6_seeds_before = swarm.peers6.seed_count;
                     const v6 = swarm.peers6.expireBefore(
                         self.allocator,
                         cutoff,
@@ -696,6 +726,7 @@ pub const Store = struct {
                     );
                     examined += v6.examined;
                     removed += v6.removed;
+                    removed_seeds += v6_seeds_before - swarm.peers6.seed_count;
                 }
 
                 if (!swarm.registered and swarm.peerCount() == 0 and
@@ -712,6 +743,8 @@ pub const Store = struct {
             shard.mutex.unlock(self.io);
         }
         if (removed != 0) _ = self.peer_count.fetchSub(removed, .monotonic);
+        if (removed_seeds != 0)
+            _ = self.seed_count.fetchSub(removed_seeds, .monotonic);
         if (removed_swarms != 0)
             _ = self.swarm_count.fetchSub(removed_swarms, .monotonic);
         return removed;
@@ -970,7 +1003,7 @@ test "policy replacement evicts transitioned peers and removes old registration"
         .info_hash = transitioned,
         .source = .{ .v4 = .{ 10, 0, 0, 1 } },
         .port = 6881,
-        .left = 1,
+        .left = 0,
         .now_seconds = 2,
     }, &result);
     try store.announce(.{
@@ -998,6 +1031,7 @@ test "policy replacement evicts transitioned peers and removes old registration"
     try std.testing.expect(store.scrape(removed, .public) == null);
     try std.testing.expect(store.scrape(automatic, .public) != null);
     try std.testing.expectEqual(@as(usize, 1), store.peer_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), store.seed_count.load(.monotonic));
 
     try store.announce(.{
         .info_hash = transitioned,
@@ -1103,6 +1137,7 @@ test "announce transition table preserves counts and validates completion" {
     try store.announce(base, &result);
     try std.testing.expectEqual(@as(u32, 0), result.complete);
     try std.testing.expectEqual(@as(u32, 1), result.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), store.seed_count.load(.monotonic));
 
     var completed = base;
     completed.event = .completed;
@@ -1112,10 +1147,12 @@ test "announce transition table preserves counts and validates completion" {
     try std.testing.expectEqual(@as(u32, 1), result.complete);
     try std.testing.expectEqual(@as(u32, 0), result.incomplete);
     try std.testing.expectEqual(@as(u64, 1), result.downloaded);
+    try std.testing.expectEqual(@as(usize, 1), store.seed_count.load(.monotonic));
 
     completed.now_seconds = 3;
     try store.announce(completed, &result);
     try std.testing.expectEqual(@as(u64, 1), result.downloaded);
+    try std.testing.expectEqual(@as(usize, 1), store.seed_count.load(.monotonic));
 
     var invalid = completed;
     invalid.left = 1;
@@ -1133,6 +1170,7 @@ test "announce transition table preserves counts and validates completion" {
     stopped.now_seconds = 5;
     try store.announce(stopped, &result);
     try std.testing.expectEqual(@as(usize, 0), store.peer_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), store.seed_count.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), result.downloaded);
 }
 
@@ -1246,6 +1284,10 @@ test "randomized announce model agrees across families and events" {
             expected_complete + expected_incomplete,
             store.peer_count.load(.monotonic),
         );
+        try std.testing.expectEqual(
+            expected_complete,
+            store.seed_count.load(.monotonic),
+        );
 
         if (operation % 100 == 0) {
             try expectUniqueSamples(&result);
@@ -1287,14 +1329,16 @@ test "small expiry budgets eventually visit every swarm" {
             .info_hash = hash,
             .source = .{ .v4 = .{ 10, 1, 0, @intCast(i) } },
             .port = @intCast(6000 + i),
-            .left = 1,
+            .left = if (i % 2 == 0) 0 else 1,
             .now_seconds = 1,
         }, &result);
     }
+    try std.testing.expectEqual(@as(usize, 64), store.seed_count.load(.monotonic));
     var removed: usize = 0;
     for (0..256) |_| removed += store.expire(100, 5);
     try std.testing.expectEqual(@as(usize, 128), removed);
     try std.testing.expectEqual(@as(usize, 0), store.peer_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), store.seed_count.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 128), store.swarm_count.load(.monotonic));
 }
 

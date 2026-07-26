@@ -136,6 +136,20 @@ POST /shutdown    (only when shutdown_enabled is true)
 The current release rejects non-loopback admin binds because an authenticated
 remote control plane is not yet implemented.
 
+`GET /metrics` is Prometheus text exposition and reports:
+
+- process/build/readiness and worker counts;
+- HTTP and UDP action totals plus the last completed one-second announce rate;
+- swarm, peer, seed, leecher, connection, and full-scrape gauges;
+- configured swarm, peer, per-swarm, connection, and full-scrape capacities;
+- rejection, rate-limit, reload, persistence, and protocol-error totals.
+
+For longer rate windows, derive rates from the counters, for example
+`rate(zopentracker_http_announces_total[5m])`. Labels are limited to fixed
+build metadata; torrent hashes, passkeys, peer IDs, and addresses are never
+published. There is intentionally no `/stats` route or tracker HTML page.
+`/metrics` and `/healthz` return 404 on the public tracker listener.
+
 Persistence stores swarm policy metadata and one aggregate completed counter,
 not live peers or raw credentials. Writes use buffered streaming encoding,
 incremental SHA-256, file synchronization, and atomic replacement.

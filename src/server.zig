@@ -11,7 +11,8 @@ const connection_token = @import("protocol/connection_token.zig");
 const address_boundary = @import("runtime/address.zig");
 const listener = @import("runtime/listener.zig");
 const shutdown = @import("runtime/shutdown.zig");
-const Metrics = @import("metrics.zig").Metrics;
+const metrics_mod = @import("metrics.zig");
+const Metrics = metrics_mod.Metrics;
 const persistence = @import("persistence.zig");
 const RateLimiter = @import("rate_limit.zig").RateLimiter;
 
@@ -32,8 +33,10 @@ pub const Server = struct {
     ready: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     active_full_scrapes: std.atomic.Value(u16) = .init(0),
+    started_at_seconds: u64 = 0,
 
     pub fn run(self: *Server) !void {
+        self.started_at_seconds = nowSeconds(self.io);
         const bind_address = try std.Io.net.IpAddress.parseIp6(
             self.config.network.bind,
             self.config.network.http_port,
@@ -247,8 +250,14 @@ pub const Server = struct {
         };
 
         switch (request) {
-            .announce => |announce_request| try self.handleHttpAnnounce(stream, source, announce_request),
-            .scrape => |scrape_request| try self.handleHttpScrape(stream, scrape_request),
+            .announce => |announce_request| {
+                _ = self.metrics.http_announces.fetchAdd(1, .monotonic);
+                try self.handleHttpAnnounce(stream, source, announce_request);
+            },
+            .scrape => |scrape_request| {
+                _ = self.metrics.http_scrapes.fetchAdd(1, .monotonic);
+                try self.handleHttpScrape(stream, scrape_request);
+            },
             .health, .metrics => try self.sendHttp(stream, "404 Not Found", "text/plain", "not found\n"),
         }
     }
@@ -626,9 +635,26 @@ pub const Server = struct {
 
     fn sweepTask(self: *Server) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
+        var previous_time = nowSeconds(self.io);
+        var previous_http = self.metrics.http_announces.load(.monotonic);
+        var previous_udp = self.metrics.udp_announces.load(.monotonic);
         while (true) {
             try self.io.sleep(.fromSeconds(1), .awake);
             const now = nowSeconds(self.io);
+            const elapsed = @max(now -| previous_time, 1);
+            const current_http = self.metrics.http_announces.load(.monotonic);
+            const current_udp = self.metrics.udp_announces.load(.monotonic);
+            self.metrics.http_announce_rate.store(
+                (current_http -| previous_http) / elapsed,
+                .monotonic,
+            );
+            self.metrics.udp_announce_rate.store(
+                (current_udp -| previous_udp) / elapsed,
+                .monotonic,
+            );
+            previous_time = now;
+            previous_http = current_http;
+            previous_udp = current_udp;
             _ = self.store.expire(now, 10_000);
             if (self.rate_limiter) |limiter| _ = limiter.prune(now -| 600, 128);
         }
@@ -691,14 +717,24 @@ pub const Server = struct {
         if (std.mem.eql(u8, line, "GET /metrics HTTP/1.1") or
             std.mem.eql(u8, line, "GET /metrics HTTP/1.0"))
         {
-            var body_buffer: [4096]u8 = undefined;
-            const body = try self.metrics.render(
-                &body_buffer,
-                self.store.swarm_count.load(.monotonic),
-                self.store.peer_count.load(.monotonic),
-                self.active_connections.load(.monotonic),
-                self.ready.load(.acquire),
-            );
+            const peers = self.store.peer_count.load(.monotonic);
+            var body_buffer: [8192]u8 = undefined;
+            const body = try self.metrics.render(&body_buffer, .{
+                .uptime_seconds = nowSeconds(self.io) -| self.started_at_seconds,
+                .swarms = self.store.swarm_count.load(.monotonic),
+                .peers = peers,
+                .seeds = @min(self.store.seed_count.load(.monotonic), peers),
+                .active_connections = self.active_connections.load(.monotonic),
+                .active_full_scrapes = self.active_full_scrapes.load(.monotonic),
+                .max_swarms = self.config.tracker.max_swarms,
+                .max_peers = self.config.tracker.max_peers,
+                .max_connections = self.config.network.max_connections,
+                .max_peers_per_swarm = self.config.tracker.max_peers_per_swarm,
+                .max_full_scrapes = self.config.tracker.full_scrape.max_concurrent,
+                .tcp_workers = self.config.network.tcp_workers,
+                .udp_workers = self.config.udp.workers,
+                .ready = self.ready.load(.acquire),
+            });
             return self.sendHttp(stream, "200 OK", "text/plain; version=0.0.4", body);
         }
         if (self.config.admin.shutdown_enabled and

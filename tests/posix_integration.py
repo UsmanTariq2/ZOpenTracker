@@ -68,6 +68,53 @@ def wait_healthy(process: subprocess.Popen[bytes], admin_port: int) -> None:
     raise AssertionError("tracker did not become healthy within 8 seconds")
 
 
+def check_admin_metrics(tracker_port: int, admin_port: int) -> None:
+    metrics_request = (
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    metrics = http_body(tcp_request(socket.AF_INET6, admin_port, metrics_request))
+    for fixture in (
+        b'zopentracker_build_info{version="0.1.0"',
+        b"zopentracker_process_uptime_seconds ",
+        b"zopentracker_http_announces_total 4\n",
+        b"zopentracker_http_scrapes_total 0\n",
+        b"zopentracker_udp_announces_total 4\n",
+        b"zopentracker_http_announce_rate_per_second ",
+        b"zopentracker_udp_announce_rate_per_second ",
+        b"zopentracker_swarms 4\n",
+        b"zopentracker_swarm_capacity 1000\n",
+        b"zopentracker_peers 8\n",
+        b"zopentracker_peer_capacity 1000\n",
+        b"zopentracker_seeds 0\n",
+        b"zopentracker_leechers 8\n",
+        b"zopentracker_connection_capacity 64\n",
+        b"zopentracker_peer_per_swarm_capacity 100\n",
+        b"zopentracker_full_scrape_capacity 1\n",
+        b"zopentracker_udp_workers 4\n",
+        b"zopentracker_ready 1\n",
+    ):
+        if fixture not in metrics:
+            raise AssertionError(f"administrative metrics omitted {fixture!r}")
+    for private_value in (b"info_hash", b"passkey", b"peer_id", b"address"):
+        if private_value in metrics:
+            raise AssertionError(
+                f"administrative metrics exposed forbidden value {private_value!r}"
+            )
+
+    stats_request = (
+        b"GET /stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    admin_stats = tcp_request(socket.AF_INET6, admin_port, stats_request)
+    if not admin_stats.startswith(b"HTTP/1.1 404 Not Found"):
+        raise AssertionError("administrative /stats endpoint unexpectedly exists")
+    if b"text/html" in admin_stats:
+        raise AssertionError("administrative endpoint unexpectedly served HTML")
+
+    public_metrics = tcp_request(socket.AF_INET6, tracker_port, metrics_request)
+    if not public_metrics.startswith(b"HTTP/1.1 404 Not Found"):
+        raise AssertionError("public tracker listener exposed administrative metrics")
+
+
 def announce_request(info_hash: bytes, peer_id: bytes, port: int) -> bytes:
     query = (
         "info_hash="
@@ -279,6 +326,7 @@ def run_dual_stack(executable: Path, root: Path, tracker_port: int, admin_port: 
             check_http_family(socket.AF_INET6, tracker_port, 0x32)
             check_udp_family(socket.AF_INET, tracker_port, 0x33)
             check_udp_family(socket.AF_INET6, tracker_port, 0x34)
+            check_admin_metrics(tracker_port, admin_port)
             stop_tracker(process, admin_port)
         finally:
             force_cleanup(process)
@@ -448,7 +496,8 @@ def main() -> None:
             raise
     print(
         "POSIX integration passed: one-socket dual-stack/IPv6-only HTTP+UDP, "
-        "partial-startup unwind, restart, admin shutdown, and SIGTERM."
+        "loopback-only metrics, partial-startup unwind, restart, admin shutdown, "
+        "and SIGTERM."
     )
 
 

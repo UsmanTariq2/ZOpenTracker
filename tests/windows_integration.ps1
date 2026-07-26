@@ -467,6 +467,7 @@ $announceRequest = "GET $announceQuery HTTP/1.1`r`nHost: localhost`r`nConnection
 $fullScrapeRequest = "GET /scrape HTTP/1.1`r`nHost: localhost`r`nConnection: close`r`n`r`n"
 $healthRequest = "GET /healthz HTTP/1.1`r`nHost: localhost`r`nConnection: close`r`n`r`n"
 $metricsRequest = "GET /metrics HTTP/1.1`r`nHost: localhost`r`nConnection: close`r`n`r`n"
+$statsRequest = "GET /stats HTTP/1.1`r`nHost: localhost`r`nConnection: close`r`n`r`n"
 
 $invalidTemp = Join-Path `
     ([System.IO.Path]::GetTempPath()) `
@@ -523,12 +524,16 @@ try {
     $fullScrape = Wait-ForHttp ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 16969 $fullScrapeRequest
     $health = Wait-ForHttp ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 19090 $healthRequest
     $metrics = Wait-ForHttp ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 19090 $metricsRequest
+    $adminStats = Invoke-TcpRequest ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 19090 $statsRequest
+    $publicMetrics = Invoke-TcpRequest ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 16969 $metricsRequest
 
     $v4Text = [System.Text.Encoding]::ASCII.GetString($v4Http)
     $v6Text = [System.Text.Encoding]::ASCII.GetString($v6Http)
     $fullScrapeText = [System.Text.Encoding]::ASCII.GetString($fullScrape)
     $healthText = [System.Text.Encoding]::ASCII.GetString($health)
     $metricsText = [System.Text.Encoding]::ASCII.GetString($metrics)
+    $adminStatsText = [System.Text.Encoding]::ASCII.GetString($adminStats)
+    $publicMetricsText = [System.Text.Encoding]::ASCII.GetString($publicMetrics)
     Assert-True $v4Text.StartsWith("HTTP/1.1 200 OK") "IPv4 HTTP announce failed"
     Assert-True $v6Text.StartsWith("HTTP/1.1 200 OK") "IPv6 HTTP announce failed"
     Assert-True $fullScrapeText.StartsWith("HTTP/1.1 200 OK") "Public full scrape failed"
@@ -537,8 +542,30 @@ try {
     Assert-True $fullScrapeText.EndsWith("ee") "Public full scrape was not closed bencode"
     Assert-True $healthText.Contains("`r`n`r`nok`n") "IPv6 health response failed"
     Assert-True $metricsText.Contains("zopentracker_ready 1") "Readiness gauge was not published"
+    Assert-True $metricsText.Contains("zopentracker_build_info{version=`"0.1.0`"") `
+        "Bounded build information was not published"
+    Assert-True $metricsText.Contains("zopentracker_http_announces_total 2") `
+        "HTTP announce total was not published"
+    Assert-True $metricsText.Contains("zopentracker_http_scrapes_total 1") `
+        "HTTP scrape total was not published"
+    Assert-True $metricsText.Contains("zopentracker_seeds 0") `
+        "Seed gauge was not published"
+    Assert-True $metricsText.Contains("zopentracker_leechers 2") `
+        "Leecher gauge was not published"
+    Assert-True $metricsText.Contains("zopentracker_swarm_capacity 10000") `
+        "Swarm capacity was not published"
+    Assert-True $metricsText.Contains("zopentracker_peer_capacity 100000") `
+        "Peer capacity was not published"
+    Assert-True $metricsText.Contains("zopentracker_connection_capacity 4") `
+        "Connection capacity was not published"
     Assert-True (-not $metricsText.Contains("AAAAAAAAAAAAAAAAAAAA")) `
         "Metrics exposed an attacker-controlled info hash"
+    Assert-True $adminStatsText.StartsWith("HTTP/1.1 404 Not Found") `
+        "Administrative /stats endpoint unexpectedly exists"
+    Assert-True (-not $adminStatsText.Contains("text/html")) `
+        "Administrative endpoint unexpectedly served HTML"
+    Assert-True $publicMetricsText.StartsWith("HTTP/1.1 404 Not Found") `
+        "Public tracker listener exposed administrative metrics"
 
     Invoke-UdpAnnounce ([System.Net.Sockets.AddressFamily]::InterNetwork) $ipv4 16969
     Invoke-UdpAnnounce ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 16969
@@ -828,4 +855,4 @@ finally {
     }
 }
 
-Write-Host "Windows integration passed: sockets, bounds, private reload/isolation, and graceful shutdown."
+Write-Host "Windows integration passed: sockets, bounds, loopback-only metrics, private reload/isolation, and graceful shutdown."

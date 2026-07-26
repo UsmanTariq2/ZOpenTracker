@@ -1,4 +1,5 @@
 pub const types = @import("types.zig");
+pub const version = @import("version.zig");
 pub const logging = @import("logging.zig");
 pub const config = @import("config.zig");
 pub const server = @import("server.zig");
@@ -19,6 +20,7 @@ pub const connection_token = @import("protocol/connection_token.zig");
 
 test {
     _ = types;
+    _ = version;
     _ = logging;
     _ = config;
     _ = server;

@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
         (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))))
     {
         std.debug.print(
-            \\ZOpenTracker 0.1.0-dev
+            \\ZOpenTracker {s}
             \\Usage: zopentracker --config <path>
             \\       zopentracker check-config --config <path>
             \\       zopentracker generate-passkey
@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
             \\One AF_INET6 socket serves mapped IPv4 plus native IPv6 in
             \\dual-stack mode, or native IPv6 only in ipv6_only mode.
             \\
-        , .{});
+        , .{zt.version.string});
         return;
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "generate-passkey")) {
