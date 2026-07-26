@@ -1,0 +1,31 @@
+name: ZOpenTracker CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0-dev.877+a3ae499dc
+      - run: zig build check
+      - run: zig build windows-integration
+      - run: zig build windows-soak
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0-dev.877+a3ae499dc
+      - run: python3 -m py_compile tests/posix_integration.py tests/posix_overload.py tests/transmission_interop.py bench/compare_udp.py bench/compare_http.py
+      - run: zig build check
+      - run: zig build posix-integration -Doptimize=ReleaseSafe
+      - run: zig build posix-overload -Doptimize=ReleaseSafe
+      - run: zig build -Dtarget=x86_64-linux -Doptimize=ReleaseSafe
+      - run: zig build -Dtarget=aarch64-linux -Doptimize=ReleaseSafe

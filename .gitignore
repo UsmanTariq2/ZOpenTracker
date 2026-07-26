@@ -1,0 +1,22 @@
+# Zig build products and caches
+/.zig-cache/
+/.zig-cache-*/
+/.zig-global-cache/
+/zig-out/
+/zig-out-*/
+
+# Python test artifacts
+__pycache__/
+*.py[cod]
+
+# Runtime-generated state and local operator files
+*.state
+*.state.tmp
+*.log
+/credentials.json
+/zopentracker.local.json
+
+# Platform/editor noise
+.DS_Store
+Thumbs.db
+*.pdb

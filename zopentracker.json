@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "network": {
+    "mode": "dual_stack",
+    "bind": "::",
+    "http_port": 6969,
+    "udp_port": 6969,
+    "tcp_backlog": 4096,
+    "tcp_workers": 0
+  },
+  "tracker": {
+    "shards": 1024,
+    "max_swarms": 2000000,
+    "max_peers": 20000000,
+    "max_peers_per_swarm": 200000,
+    "max_numwant": 200,
+    "announce_interval_seconds": 1800,
+    "peer_timeout_seconds": 2700,
+    "auto_register_public": true
+  },
+  "private": {
+    "enabled": false,
+    "allow_udp_bep41_announce": true
+  },
+  "udp": {
+    "connection_slice_seconds": 60,
+    "workers": 0,
+    "receive_buffer_bytes": 4194304,
+    "send_buffer_bytes": 4194304
+  },
+  "admin": {
+    "enabled": true,
+    "bind": "::1",
+    "port": 9090
+  },
+  "persistence": {
+    "enabled": false,
+    "snapshot_file": "zopentracker.state",
+    "interval_seconds": 300
+  },
+  "rate_limits": {
+    "enabled": true,
+    "requests_per_second": 20,
+    "burst": 80,
+    "max_prefixes": 100000
+  }
+}

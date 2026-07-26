@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "network": {
+    "mode": "dual_stack",
+    "bind": "::",
+    "http_port": 16969,
+    "udp_port": 16969,
+    "tcp_backlog": 128,
+    "max_connections": 4,
+    "header_timeout_seconds": 1,
+    "write_timeout_seconds": 1,
+    "shutdown_grace_seconds": 3
+  },
+  "tracker": {
+    "shards": 64,
+    "max_swarms": 10000,
+    "max_peers": 100000,
+    "max_peers_per_swarm": 10000,
+    "max_numwant": 200,
+    "announce_interval_seconds": 1800,
+    "peer_timeout_seconds": 2700,
+    "auto_register_public": true,
+    "full_scrape": {
+      "enabled": true,
+      "max_concurrent": 1,
+      "max_entries": 1000,
+      "max_response_bytes": 1048576
+    }
+  },
+  "private": {
+    "enabled": false,
+    "allow_udp_bep41_announce": true
+  },
+  "udp": {
+    "connection_slice_seconds": 60
+  },
+  "admin": {
+    "enabled": true,
+    "bind": "::1",
+    "port": 19090,
+    "shutdown_enabled": true
+  },
+  "persistence": {
+    "enabled": false
+  },
+  "rate_limits": {
+    "enabled": true,
+    "requests_per_second": 1000,
+    "burst": 2000,
+    "max_prefixes": 1000
+  }
+}

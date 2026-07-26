@@ -1,0 +1,916 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+const native_windows = builtin.os.tag == .windows;
+
+const WinSock = struct {
+    const Socket = usize;
+    const invalid_socket = std.math.maxInt(Socket);
+    const socket_error = -1;
+    const af_inet6 = 23;
+    const sock_stream = 1;
+    const sock_dgram = 2;
+    const ipproto_tcp = 6;
+    const ipproto_udp = 17;
+    const ipproto_ipv6 = 41;
+    const ipv6_v6only = 27;
+    const sol_socket = 0xffff;
+    const so_exclusiveaddruse: c_int = -5;
+    const so_sndbuf = 0x1001;
+    const so_rcvbuf = 0x1002;
+    const so_rcvtimeo = 0x1006;
+    const so_sndtimeo = 0x1005;
+    const wsa_flag_overlapped = 1;
+    const poll_read_normal = 0x0100;
+    const wsae_would_block = 10035;
+    const wsae_timed_out = 10060;
+
+    const PollFd = extern struct {
+        socket: Socket,
+        events: i16,
+        revents: i16,
+    };
+
+    const Address6 = extern struct {
+        family: u16 = af_inet6,
+        port: u16,
+        flow_info: u32 = 0,
+        bytes: [16]u8,
+        scope_id: u32 = 0,
+    };
+
+    extern "ws2_32" fn WSAStartup(version: u16, data: *anyopaque) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSASocketW(
+        af: c_int,
+        socket_type: c_int,
+        protocol: c_int,
+        protocol_info: ?*anyopaque,
+        group: u32,
+        flags: u32,
+    ) callconv(.winapi) Socket;
+    extern "ws2_32" fn setsockopt(
+        socket: Socket,
+        level: c_int,
+        option_name: c_int,
+        option_value: [*]const u8,
+        option_length: c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn getsockopt(
+        socket: Socket,
+        level: c_int,
+        option_name: c_int,
+        option_value: [*]u8,
+        option_length: *c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn bind(
+        socket: Socket,
+        address: *const anyopaque,
+        address_length: c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn listen(socket: Socket, backlog: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn accept(
+        socket: Socket,
+        address: *anyopaque,
+        address_length: *c_int,
+    ) callconv(.winapi) Socket;
+    extern "ws2_32" fn recv(
+        socket: Socket,
+        buffer: [*]u8,
+        length: c_int,
+        flags: c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn send(
+        socket: Socket,
+        buffer: [*]const u8,
+        length: c_int,
+        flags: c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn recvfrom(
+        socket: Socket,
+        buffer: [*]u8,
+        length: c_int,
+        flags: c_int,
+        source: *anyopaque,
+        source_length: *c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn sendto(
+        socket: Socket,
+        buffer: [*]const u8,
+        length: c_int,
+        flags: c_int,
+        destination: *const anyopaque,
+        destination_length: c_int,
+    ) callconv(.winapi) c_int;
+    extern "ws2_32" fn closesocket(socket: Socket) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAPoll(
+        descriptors: [*]PollFd,
+        count: u32,
+        timeout_milliseconds: c_int,
+    ) callconv(.winapi) c_int;
+
+    fn initialize() !void {
+        var data: [512]u8 align(@alignOf(usize)) = undefined;
+        if (WSAStartup(0x0202, &data) != 0) return error.WinSockStartupFailed;
+    }
+
+    fn create(
+        address: std.Io.net.IpAddress,
+        ipv6_only: bool,
+        socket_type: c_int,
+        protocol: c_int,
+    ) !Socket {
+        try initialize();
+        const ip6 = switch (address) {
+            .ip6 => |value| value,
+            .ip4 => return error.Ipv6AddressRequired,
+        };
+        const socket = WSASocketW(
+            af_inet6,
+            socket_type,
+            protocol,
+            null,
+            0,
+            wsa_flag_overlapped,
+        );
+        if (socket == invalid_socket) return error.WinSockSocketFailed;
+        errdefer _ = closesocket(socket);
+
+        var only: c_int = @intFromBool(ipv6_only);
+        if (setsockopt(
+            socket,
+            ipproto_ipv6,
+            ipv6_v6only,
+            @ptrCast(&only),
+            @sizeOf(c_int),
+        ) == socket_error) return error.WinSockSetOptionFailed;
+        var applied: [@sizeOf(c_int)]u8 = @splat(0);
+        var applied_len: c_int = applied.len;
+        if (getsockopt(
+            socket,
+            ipproto_ipv6,
+            ipv6_v6only,
+            &applied,
+            &applied_len,
+        ) == socket_error)
+            return error.WinSockGetOptionFailed;
+        if (applied_len <= 0 or applied_len > applied.len)
+            return error.WinSockOptionLengthMismatch;
+        var applied_enabled = false;
+        for (applied[0..@intCast(applied_len)]) |byte|
+            applied_enabled = applied_enabled or byte != 0;
+        if (applied_enabled != ipv6_only)
+            return error.WinSockOptionVerificationFailed;
+        var exclusive: c_int = 1;
+        if (setsockopt(
+            socket,
+            sol_socket,
+            so_exclusiveaddruse,
+            @ptrCast(&exclusive),
+            @sizeOf(c_int),
+        ) == socket_error) return error.WinSockSetOptionFailed;
+
+        const socket_address: Address6 = .{
+            .port = std.mem.nativeToBig(u16, ip6.port),
+            .bytes = ip6.bytes,
+            .scope_id = ip6.interface.index,
+        };
+        if (bind(socket, &socket_address, @sizeOf(Address6)) == socket_error)
+            return error.WinSockBindFailed;
+        return socket;
+    }
+
+    fn toIpAddress(address: Address6) std.Io.net.IpAddress {
+        return .{ .ip6 = .{
+            .port = std.mem.bigToNative(u16, address.port),
+            .bytes = address.bytes,
+            .flow = address.flow_info,
+            .interface = .{ .index = address.scope_id },
+        } };
+    }
+
+    fn fromIpAddress(address: std.Io.net.IpAddress) !Address6 {
+        const ip6 = switch (address) {
+            .ip6 => |value| value,
+            .ip4 => return error.Ipv6AddressRequired,
+        };
+        return .{
+            .port = std.mem.nativeToBig(u16, ip6.port),
+            .bytes = ip6.bytes,
+            .flow_info = ip6.flow,
+            .scope_id = ip6.interface.index,
+        };
+    }
+};
+
+fn bindLinux(
+    address: std.Io.net.IpAddress,
+    ipv6_only: bool,
+    socket_type: u32,
+    protocol: u32,
+) !std.Io.net.Socket {
+    if (comptime builtin.os.tag != .linux) unreachable;
+    const ip6 = switch (address) {
+        .ip6 => |value| value,
+        .ip4 => return error.Ipv6AddressRequired,
+    };
+    const raw = std.posix.system.socket(
+        std.posix.AF.INET6,
+        socket_type | std.posix.SOCK.CLOEXEC,
+        protocol,
+    );
+    const fd: std.posix.fd_t = switch (std.posix.errno(raw)) {
+        .SUCCESS => @intCast(raw),
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .NOBUFS, .NOMEM => return error.SystemResources,
+        else => return error.PosixSocketFailed,
+    };
+    errdefer _ = std.posix.system.close(fd);
+
+    var reuse: c_int = 1;
+    try std.posix.setsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.REUSEADDR,
+        std.mem.asBytes(&reuse),
+    );
+    var only: c_int = @intFromBool(ipv6_only);
+    try std.posix.setsockopt(
+        fd,
+        std.posix.IPPROTO.IPV6,
+        std.posix.IPV6.V6ONLY,
+        std.mem.asBytes(&only),
+    );
+    var applied: c_int = -1;
+    var applied_len: std.posix.socklen_t = @sizeOf(c_int);
+    const get_result = std.posix.system.getsockopt(
+        fd,
+        std.posix.IPPROTO.IPV6,
+        std.posix.IPV6.V6ONLY,
+        @ptrCast(&applied),
+        &applied_len,
+    );
+    if (std.posix.errno(get_result) != .SUCCESS or
+        applied_len != @sizeOf(c_int) or
+        applied != only)
+        return error.PosixOptionVerificationFailed;
+
+    var socket_address: std.posix.sockaddr.in6 = .{
+        .port = std.mem.nativeToBig(u16, ip6.port),
+        .flowinfo = ip6.flow,
+        .addr = ip6.bytes,
+        .scope_id = ip6.interface.index,
+    };
+    const bind_result = std.posix.system.bind(
+        fd,
+        @ptrCast(&socket_address),
+        @sizeOf(std.posix.sockaddr.in6),
+    );
+    return switch (std.posix.errno(bind_result)) {
+        .SUCCESS => .{ .handle = fd, .address = address },
+        .ADDRINUSE => error.AddressInUse,
+        .ADDRNOTAVAIL => error.AddressUnavailable,
+        .ACCES => error.AccessDenied,
+        else => error.PosixBindFailed,
+    };
+}
+
+fn waitReadable(
+    handle: union(enum) {
+        standard: std.Io.net.Socket,
+        windows: WinSock.Socket,
+    },
+    timeout_milliseconds: u31,
+) !bool {
+    return switch (handle) {
+        .standard => |socket| if (comptime !native_windows) blk: {
+            var descriptor = [1]std.posix.pollfd{.{
+                .fd = socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            break :blk (try std.posix.poll(
+                &descriptor,
+                @intCast(timeout_milliseconds),
+            )) != 0;
+        } else unreachable,
+        .windows => |socket| if (comptime native_windows) blk: {
+            var descriptor = [1]WinSock.PollFd{.{
+                .socket = socket,
+                .events = WinSock.poll_read_normal,
+                .revents = 0,
+            }};
+            const result = WinSock.WSAPoll(
+                &descriptor,
+                descriptor.len,
+                @intCast(timeout_milliseconds),
+            );
+            if (result == WinSock.socket_error) return error.WinSockPollFailed;
+            break :blk result != 0;
+        } else unreachable,
+    };
+}
+
+pub const TcpStream = struct {
+    source_address: std.Io.net.IpAddress,
+    handle: union(enum) {
+        standard: std.Io.net.Stream,
+        windows: WinSock.Socket,
+    },
+
+    pub fn read(self: TcpStream, io: std.Io, buffer: []u8) !usize {
+        return switch (self.handle) {
+            .standard => |stream| blk: {
+                if (comptime builtin.os.tag == .linux) {
+                    while (true) {
+                        const result = std.posix.system.recvfrom(
+                            stream.socket.handle,
+                            buffer.ptr,
+                            buffer.len,
+                            0,
+                            null,
+                            null,
+                        );
+                        switch (std.posix.errno(result)) {
+                            .SUCCESS => break :blk @intCast(result),
+                            .INTR => continue,
+                            .AGAIN => return error.ReceiveTimeout,
+                            .CONNRESET => return error.ConnectionResetByPeer,
+                            .NOBUFS, .NOMEM => return error.SystemResources,
+                            .NOTCONN => return error.SocketUnconnected,
+                            else => return error.PosixReceiveFailed,
+                        }
+                    }
+                }
+                var vectors = [_][]u8{buffer};
+                break :blk try stream.read(io, &vectors);
+            },
+            .windows => |socket| if (comptime native_windows) blk: {
+                const amount = WinSock.recv(
+                    socket,
+                    buffer.ptr,
+                    @intCast(@min(buffer.len, std.math.maxInt(c_int))),
+                    0,
+                );
+                if (amount == WinSock.socket_error) return error.WinSockReceiveFailed;
+                break :blk @intCast(amount);
+            } else unreachable,
+        };
+    }
+
+    pub fn writeAll(
+        self: TcpStream,
+        io: std.Io,
+        bytes: []const u8,
+        deadline: std.Io.Timestamp,
+    ) !void {
+        switch (self.handle) {
+            .standard => |stream| {
+                if (comptime builtin.os.tag == .linux) {
+                    var remaining = bytes;
+                    while (remaining.len != 0) {
+                        if (std.Io.Clock.awake.now(io).nanoseconds >=
+                            deadline.nanoseconds)
+                            return error.SendTimeout;
+                        const result = std.posix.system.sendto(
+                            stream.socket.handle,
+                            remaining.ptr,
+                            remaining.len,
+                            std.posix.MSG.NOSIGNAL,
+                            null,
+                            0,
+                        );
+                        switch (std.posix.errno(result)) {
+                            .SUCCESS => {
+                                if (result == 0) return error.EndOfStream;
+                                remaining = remaining[@intCast(result)..];
+                            },
+                            .INTR => continue,
+                            .AGAIN => return error.SendTimeout,
+                            .CONNRESET => return error.ConnectionResetByPeer,
+                            .PIPE => return error.BrokenPipe,
+                            .NOBUFS, .NOMEM => return error.SystemResources,
+                            .NOTCONN => return error.SocketUnconnected,
+                            else => return error.PosixSendFailed,
+                        }
+                    }
+                    return;
+                }
+                var write_buffer: [4096]u8 = undefined;
+                var writer = stream.writer(io, &write_buffer);
+                try writer.interface.writeAll(bytes);
+                try writer.interface.flush();
+            },
+            .windows => |socket| if (comptime native_windows) {
+                var remaining = bytes;
+                while (remaining.len != 0) {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >=
+                        deadline.nanoseconds)
+                        return error.SendTimeout;
+                    const amount = WinSock.send(
+                        socket,
+                        remaining.ptr,
+                        @intCast(@min(remaining.len, std.math.maxInt(c_int))),
+                        0,
+                    );
+                    if (amount == WinSock.socket_error or amount == 0)
+                        return error.WinSockSendFailed;
+                    remaining = remaining[@intCast(amount)..];
+                }
+            } else unreachable,
+        }
+    }
+
+    pub fn setReceiveTimeout(self: TcpStream, seconds: u32) !void {
+        switch (self.handle) {
+            .standard => |stream| if (comptime !native_windows) {
+                const timeout: std.posix.timeval = .{
+                    .sec = @intCast(seconds),
+                    .usec = 0,
+                };
+                try std.posix.setsockopt(
+                    stream.socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.RCVTIMEO,
+                    std.mem.asBytes(&timeout),
+                );
+            } else unreachable,
+            .windows => |socket| if (comptime native_windows) {
+                const milliseconds: u32 = std.math.mul(
+                    u32,
+                    seconds,
+                    std.time.ms_per_s,
+                ) catch std.math.maxInt(u32);
+                if (WinSock.setsockopt(
+                    socket,
+                    WinSock.sol_socket,
+                    WinSock.so_rcvtimeo,
+                    @ptrCast(&milliseconds),
+                    @sizeOf(u32),
+                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+            } else unreachable,
+        }
+    }
+
+    pub fn setSendTimeout(self: TcpStream, seconds: u32) !void {
+        switch (self.handle) {
+            .standard => |stream| if (comptime !native_windows) {
+                const timeout: std.posix.timeval = .{
+                    .sec = @intCast(seconds),
+                    .usec = 0,
+                };
+                try std.posix.setsockopt(
+                    stream.socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.SNDTIMEO,
+                    std.mem.asBytes(&timeout),
+                );
+            } else unreachable,
+            .windows => |socket| if (comptime native_windows) {
+                const milliseconds: u32 = std.math.mul(
+                    u32,
+                    seconds,
+                    std.time.ms_per_s,
+                ) catch std.math.maxInt(u32);
+                if (WinSock.setsockopt(
+                    socket,
+                    WinSock.sol_socket,
+                    WinSock.so_sndtimeo,
+                    @ptrCast(&milliseconds),
+                    @sizeOf(u32),
+                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+            } else unreachable,
+        }
+    }
+
+    pub fn close(self: TcpStream, io: std.Io) void {
+        switch (self.handle) {
+            .standard => |stream| stream.close(io),
+            .windows => |socket| if (comptime native_windows) {
+                _ = WinSock.closesocket(socket);
+            } else unreachable,
+        }
+    }
+};
+
+pub const TcpServer = struct {
+    handle: union(enum) {
+        standard: std.Io.net.Server,
+        windows: WinSock.Socket,
+    },
+
+    pub fn accept(self: *TcpServer, io: std.Io) !TcpStream {
+        return switch (self.handle) {
+            .standard => |*server| blk: {
+                const stream = try server.accept(io);
+                break :blk .{
+                    .source_address = stream.socket.address,
+                    .handle = .{ .standard = stream },
+                };
+            },
+            .windows => |socket| if (comptime native_windows) blk: {
+                var source: WinSock.Address6 = undefined;
+                var source_len: c_int = @sizeOf(WinSock.Address6);
+                const accepted = WinSock.accept(socket, &source, &source_len);
+                if (accepted == WinSock.invalid_socket) return error.WinSockAcceptFailed;
+                break :blk .{
+                    .source_address = WinSock.toIpAddress(source),
+                    .handle = .{ .windows = accepted },
+                };
+            } else unreachable,
+        };
+    }
+
+    pub fn acceptTimeout(
+        self: *TcpServer,
+        io: std.Io,
+        timeout_milliseconds: u31,
+    ) !?TcpStream {
+        const ready = switch (self.handle) {
+            .standard => |server| try waitReadable(
+                .{ .standard = server.socket },
+                timeout_milliseconds,
+            ),
+            .windows => |socket| try waitReadable(
+                .{ .windows = socket },
+                timeout_milliseconds,
+            ),
+        };
+        if (!ready) return null;
+        return try self.accept(io);
+    }
+
+    pub fn deinit(self: *TcpServer, io: std.Io) void {
+        switch (self.handle) {
+            .standard => |*server| server.deinit(io),
+            .windows => |socket| if (comptime native_windows) {
+                _ = WinSock.closesocket(socket);
+            } else unreachable,
+        }
+        self.* = undefined;
+    }
+};
+
+pub const IncomingDatagram = struct {
+    from: std.Io.net.IpAddress,
+    data: []u8,
+    truncated: bool,
+};
+
+fn receiveLinuxTimed(
+    socket: std.Io.net.Socket,
+    buffer: []u8,
+) !?IncomingDatagram {
+    if (comptime builtin.os.tag != .linux) unreachable;
+
+    var source: std.posix.sockaddr.in6 = undefined;
+    var source_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
+    while (true) {
+        const result = std.posix.system.recvfrom(
+            socket.handle,
+            buffer.ptr,
+            buffer.len,
+            std.posix.MSG.TRUNC,
+            @ptrCast(&source),
+            &source_len,
+        );
+        switch (std.posix.errno(result)) {
+            .SUCCESS => {
+                if (source_len < @sizeOf(std.posix.sockaddr.in6) or
+                    source.family != std.posix.AF.INET6)
+                    return error.InvalidSourceAddress;
+                const amount: usize = @intCast(result);
+                return .{
+                    .from = .{ .ip6 = .{
+                        .port = std.mem.bigToNative(u16, source.port),
+                        .bytes = source.addr,
+                        .flow = source.flowinfo,
+                        .interface = .{ .index = source.scope_id },
+                    } },
+                    .data = buffer[0..@min(amount, buffer.len)],
+                    .truncated = amount > buffer.len,
+                };
+            },
+            .INTR => continue,
+            // SO_RCVTIMEO bounds the blocking call and reports expiry as
+            // EAGAIN. Multiple workers block safely on the same socket.
+            .AGAIN => return null,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .NOTCONN => return error.SocketUnconnected,
+            .MSGSIZE => return error.MessageOversize,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .NETDOWN => return error.NetworkDown,
+            else => return error.PosixReceiveFailed,
+        }
+    }
+}
+
+fn sendLinuxNonBlocking(
+    socket: std.Io.net.Socket,
+    destination: std.Io.net.IpAddress,
+    bytes: []const u8,
+) !void {
+    if (comptime builtin.os.tag != .linux) unreachable;
+    const ip6 = switch (destination) {
+        .ip6 => |value| value,
+        .ip4 => return error.Ipv6AddressRequired,
+    };
+    const address: std.posix.sockaddr.in6 = .{
+        .port = std.mem.nativeToBig(u16, ip6.port),
+        .flowinfo = ip6.flow,
+        .addr = ip6.bytes,
+        .scope_id = ip6.interface.index,
+    };
+    while (true) {
+        const result = std.posix.system.sendto(
+            socket.handle,
+            bytes.ptr,
+            bytes.len,
+            std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL,
+            @ptrCast(&address),
+            @sizeOf(std.posix.sockaddr.in6),
+        );
+        switch (std.posix.errno(result)) {
+            .SUCCESS => {
+                if (result != bytes.len) return error.MessageOversize;
+                return;
+            },
+            .INTR => continue,
+            .AGAIN => return error.SendWouldBlock,
+            .ACCES => return error.AccessDenied,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .MSGSIZE => return error.MessageOversize,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .HOSTUNREACH => return error.HostUnreachable,
+            .NETUNREACH => return error.NetworkUnreachable,
+            .NETDOWN => return error.NetworkDown,
+            else => return error.PosixSendFailed,
+        }
+    }
+}
+
+pub const UdpSocket = struct {
+    handle: union(enum) {
+        standard: std.Io.net.Socket,
+        windows: WinSock.Socket,
+    },
+
+    pub fn receive(
+        self: UdpSocket,
+        io: std.Io,
+        buffer: []u8,
+    ) anyerror!IncomingDatagram {
+        return switch (self.handle) {
+            .standard => |socket| blk: {
+                if (comptime builtin.os.tag == .linux)
+                    break :blk (try receiveLinuxTimed(socket, buffer)) orelse
+                        error.ReceiveTimeout;
+                const incoming = try socket.receive(io, buffer);
+                break :blk .{
+                    .from = incoming.from,
+                    .data = incoming.data,
+                    .truncated = incoming.flags.trunc,
+                };
+            },
+            .windows => |socket| if (comptime native_windows) blk: {
+                var source: WinSock.Address6 = undefined;
+                var source_len: c_int = @sizeOf(WinSock.Address6);
+                const amount = WinSock.recvfrom(
+                    socket,
+                    buffer.ptr,
+                    @intCast(@min(buffer.len, std.math.maxInt(c_int))),
+                    0,
+                    &source,
+                    &source_len,
+                );
+                if (amount == WinSock.socket_error) {
+                    return switch (WinSock.WSAGetLastError()) {
+                        WinSock.wsae_would_block,
+                        WinSock.wsae_timed_out,
+                        => error.ReceiveTimeout,
+                        else => error.WinSockReceiveFailed,
+                    };
+                }
+                break :blk .{
+                    .from = WinSock.toIpAddress(source),
+                    .data = buffer[0..@intCast(amount)],
+                    .truncated = false,
+                };
+            } else unreachable,
+        };
+    }
+
+    pub fn setReceiveTimeoutMilliseconds(
+        self: UdpSocket,
+        milliseconds: u32,
+    ) !void {
+        switch (self.handle) {
+            .standard => |socket| if (comptime !native_windows) {
+                const timeout: std.posix.timeval = .{
+                    .sec = @intCast(milliseconds / std.time.ms_per_s),
+                    .usec = @intCast(
+                        (milliseconds % std.time.ms_per_s) *
+                            std.time.us_per_ms,
+                    ),
+                };
+                try std.posix.setsockopt(
+                    socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.RCVTIMEO,
+                    std.mem.asBytes(&timeout),
+                );
+            } else unreachable,
+            .windows => |socket| if (comptime native_windows) {
+                if (WinSock.setsockopt(
+                    socket,
+                    WinSock.sol_socket,
+                    WinSock.so_rcvtimeo,
+                    @ptrCast(&milliseconds),
+                    @sizeOf(u32),
+                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+            } else unreachable,
+        }
+    }
+
+    pub fn setBufferSizes(
+        self: UdpSocket,
+        receive_bytes: u32,
+        send_bytes: u32,
+    ) !void {
+        switch (self.handle) {
+            .standard => |socket| if (comptime !native_windows) {
+                var receive_size: c_int = @intCast(receive_bytes);
+                var send_size: c_int = @intCast(send_bytes);
+                try std.posix.setsockopt(
+                    socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.RCVBUF,
+                    std.mem.asBytes(&receive_size),
+                );
+                try std.posix.setsockopt(
+                    socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.SNDBUF,
+                    std.mem.asBytes(&send_size),
+                );
+            } else unreachable,
+            .windows => |socket| if (comptime native_windows) {
+                const receive_size: c_int = @intCast(receive_bytes);
+                const send_size: c_int = @intCast(send_bytes);
+                if (WinSock.setsockopt(
+                    socket,
+                    WinSock.sol_socket,
+                    WinSock.so_rcvbuf,
+                    @ptrCast(&receive_size),
+                    @sizeOf(c_int),
+                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+                if (WinSock.setsockopt(
+                    socket,
+                    WinSock.sol_socket,
+                    WinSock.so_sndbuf,
+                    @ptrCast(&send_size),
+                    @sizeOf(c_int),
+                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+            } else unreachable,
+        }
+    }
+
+    pub fn receiveTimeout(
+        self: UdpSocket,
+        io: std.Io,
+        buffer: []u8,
+        timeout_milliseconds: u31,
+    ) !?IncomingDatagram {
+        return switch (self.handle) {
+            .standard => |socket| blk: {
+                if (comptime builtin.os.tag == .linux)
+                    break :blk try receiveLinuxTimed(socket, buffer);
+                const ready = try waitReadable(
+                    .{ .standard = socket },
+                    timeout_milliseconds,
+                );
+                if (!ready) break :blk null;
+                break :blk try self.receive(io, buffer);
+            },
+            .windows => |socket| blk: {
+                const ready = try waitReadable(
+                    .{ .windows = socket },
+                    timeout_milliseconds,
+                );
+                if (!ready) break :blk null;
+                break :blk try self.receive(io, buffer);
+            },
+        };
+    }
+
+    pub fn send(
+        self: UdpSocket,
+        io: std.Io,
+        destination: *const std.Io.net.IpAddress,
+        bytes: []const u8,
+    ) !void {
+        switch (self.handle) {
+            .standard => |socket| {
+                if (comptime builtin.os.tag == .linux)
+                    return sendLinuxNonBlocking(socket, destination.*, bytes);
+                try socket.send(io, destination, bytes);
+            },
+            .windows => |socket| if (comptime native_windows) {
+                const address = try WinSock.fromIpAddress(destination.*);
+                const amount = WinSock.sendto(
+                    socket,
+                    bytes.ptr,
+                    @intCast(@min(bytes.len, std.math.maxInt(c_int))),
+                    0,
+                    &address,
+                    @sizeOf(WinSock.Address6),
+                );
+                if (amount == WinSock.socket_error or amount != bytes.len)
+                    return error.WinSockSendFailed;
+            } else unreachable,
+        }
+    }
+
+    pub fn close(self: UdpSocket, io: std.Io) void {
+        switch (self.handle) {
+            .standard => |socket| socket.close(io),
+            .windows => |socket| if (comptime native_windows) {
+                _ = WinSock.closesocket(socket);
+            } else unreachable,
+        }
+    }
+};
+
+pub fn bindUdp(
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    ipv6_only: bool,
+) !UdpSocket {
+    if (address != .ip6) return error.Ipv6AddressRequired;
+    if (comptime native_windows) {
+        return .{ .handle = .{ .windows = try WinSock.create(
+            address,
+            ipv6_only,
+            WinSock.sock_dgram,
+            WinSock.ipproto_udp,
+        ) } };
+    } else if (comptime builtin.os.tag == .linux) {
+        return .{ .handle = .{ .standard = try bindLinux(
+            address,
+            ipv6_only,
+            std.posix.SOCK.DGRAM,
+            std.posix.IPPROTO.UDP,
+        ) } };
+    } else {
+        return .{ .handle = .{ .standard = try address.bind(io, .{
+            .ip6_only = ipv6_only,
+            .mode = .dgram,
+            .protocol = .udp,
+        }) } };
+    }
+}
+
+pub fn listenTcp(
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    ipv6_only: bool,
+    backlog: u31,
+) !TcpServer {
+    if (address != .ip6) return error.Ipv6AddressRequired;
+    if (comptime native_windows) {
+        const socket = try WinSock.create(
+            address,
+            ipv6_only,
+            WinSock.sock_stream,
+            WinSock.ipproto_tcp,
+        );
+        errdefer _ = WinSock.closesocket(socket);
+        if (WinSock.listen(socket, @intCast(backlog)) == WinSock.socket_error)
+            return error.WinSockListenFailed;
+        return .{ .handle = .{ .windows = socket } };
+    } else {
+        const socket = if (comptime builtin.os.tag == .linux)
+            try bindLinux(
+                address,
+                ipv6_only,
+                std.posix.SOCK.STREAM,
+                std.posix.IPPROTO.TCP,
+            )
+        else
+            try address.bind(io, .{
+                .ip6_only = ipv6_only,
+                .mode = .stream,
+                .protocol = .tcp,
+            });
+        errdefer socket.close(io);
+        while (true) switch (std.posix.errno(std.posix.system.listen(socket.handle, backlog))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            .ADDRINUSE => return error.AddressInUse,
+            else => return error.ListenFailed,
+        };
+        return .{ .handle = .{ .standard = .{ .socket = socket, .options = undefined } } };
+    }
+}

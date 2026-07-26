@@ -1,0 +1,39 @@
+pub const types = @import("types.zig");
+pub const logging = @import("logging.zig");
+pub const config = @import("config.zig");
+pub const server = @import("server.zig");
+pub const metrics = @import("metrics.zig");
+pub const persistence = @import("persistence.zig");
+pub const rate_limit = @import("rate_limit.zig");
+pub const runtime_address = @import("runtime/address.zig");
+pub const runtime_listener = @import("runtime/listener.zig");
+pub const runtime_shutdown = @import("runtime/shutdown.zig");
+pub const peer_set = @import("core/peer_set.zig");
+pub const store = @import("core/store.zig");
+pub const policy = @import("core/policy.zig");
+pub const query = @import("protocol/query.zig");
+pub const bencode = @import("protocol/bencode.zig");
+pub const http = @import("protocol/http.zig");
+pub const udp = @import("protocol/udp.zig");
+pub const connection_token = @import("protocol/connection_token.zig");
+
+test {
+    _ = types;
+    _ = logging;
+    _ = config;
+    _ = server;
+    _ = metrics;
+    _ = persistence;
+    _ = rate_limit;
+    _ = runtime_address;
+    _ = runtime_listener;
+    _ = runtime_shutdown;
+    _ = peer_set;
+    _ = store;
+    _ = policy;
+    _ = query;
+    _ = bencode;
+    _ = http;
+    _ = udp;
+    _ = connection_token;
+}
