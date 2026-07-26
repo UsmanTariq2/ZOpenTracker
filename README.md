@@ -80,7 +80,8 @@ hiding is required. Neither mode exposes private peers or counts publicly.
 
 - Compact HTTP/1.0 and HTTP/1.1 GET announce and multi-scrape.
 - BEP 15 UDP connect, announce, and scrape.
-- BEP 41 URLData parsing for authenticated private UDP announce.
+- BEP 41 URLData parsing for canonical public `/announce` and authenticated
+  private UDP announce.
 - One AF_INET6 TCP socket and one AF_INET6 UDP socket:
   `IPV6_V6ONLY=0` in `dual_stack`, `=1` in `ipv6_only`.
 - Immediate IPv4-mapped normalization with family-correct compact responses.

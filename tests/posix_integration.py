@@ -126,7 +126,11 @@ def udp_announce(
     transaction: int,
     marker: int,
     announced_port: int,
+    url_data: bytes = b"",
 ) -> bytes:
+    if len(url_data) > 255:
+        raise AssertionError("BEP 41 URLData chunk is too long")
+    options = b"" if not url_data else bytes((2, len(url_data))) + url_data + b"\x00"
     packet = struct.pack(
         ">QII20s20sQQQIIIiH",
         connection_id,
@@ -142,7 +146,7 @@ def udp_announce(
         transaction,
         -1,
         announced_port,
-    )
+    ) + options
     client.sendto(packet, endpoint(client.family, port))
     response, _ = client.recvfrom(2048)
     if len(response) < 20:
@@ -158,7 +162,15 @@ def check_udp_family(family: int, port: int, marker: int) -> None:
         client.settimeout(2.0)
         client.bind(endpoint(family, 0))
         connection_id = udp_connect(client, port, 0x11000000 + marker)
-        udp_announce(client, port, connection_id, 0x22000000 + marker, marker, 7000)
+        udp_announce(
+            client,
+            port,
+            connection_id,
+            0x22000000 + marker,
+            marker,
+            7000,
+            b"/announce",
+        )
         response = udp_announce(
             client,
             port,

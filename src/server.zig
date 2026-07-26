@@ -604,7 +604,7 @@ pub const Server = struct {
     }
 
     fn udpRequestClass(self: *Server, url_data: []const u8) ?types.RequestClass {
-        if (url_data.len == 0) return .public;
+        if (url_data.len == 0 or std.mem.eql(u8, url_data, "/announce")) return .public;
         if (!self.config.private.allow_udp_bep41_announce) return null;
         if (url_data.len != 1 + 64 + "/announce".len or url_data[0] != '/') return null;
         if (!std.mem.eql(u8, url_data[65..], "/announce")) return null;

@@ -542,6 +542,17 @@ try {
 
     Invoke-UdpAnnounce ([System.Net.Sockets.AddressFamily]::InterNetwork) $ipv4 16969
     Invoke-UdpAnnounce ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 16969
+    Invoke-UdpAnnounce `
+        ([System.Net.Sockets.AddressFamily]::InterNetworkV6) `
+        $ipv6 16969 `
+        -UrlData "/announce" `
+        -InfoHashByte 0x21
+    Invoke-UdpAnnounce `
+        ([System.Net.Sockets.AddressFamily]::InterNetworkV6) `
+        $ipv6 16969 `
+        -UrlData "/not-announce" `
+        -InfoHashByte 0x22 `
+        -ExpectSuccess $false
     Invoke-UdpScrape ([System.Net.Sockets.AddressFamily]::InterNetworkV6) $ipv6 16969
     Test-ConnectionBound 16969
     Test-SlowHeaderTimeout 16969
