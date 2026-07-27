@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const zt = @import("zopentracker");
 const log = zt.logging;
 
@@ -6,6 +7,7 @@ var cli_output_options: zt.management_output.Options = .{};
 var cli_profile_directory: ?[]const u8 = null;
 
 pub fn main(init: std.process.Init) !void {
+    configureWindowsUtf8Console(init);
     const arena = init.arena.allocator();
     const allocator = std.heap.smp_allocator;
     const raw_args = try init.minimal.args.toSlice(arena);
@@ -579,6 +581,33 @@ fn configureLogging(init: std.process.Init) void {
         );
     log.configure(human, color);
 }
+
+fn configureWindowsUtf8Console(init: std.process.Init) void {
+    if (comptime builtin.os.tag != .windows) return;
+
+    const stdout_is_terminal =
+        std.Io.File.stdout().isTty(init.io) catch false;
+    const stderr_is_terminal =
+        std.Io.File.stderr().isTty(init.io) catch false;
+    if (!stdout_is_terminal and !stderr_is_terminal) return;
+
+    // Native Windows processes inherit the console code page independently
+    // of PowerShell's own text encoding. Match the UTF-8 bytes emitted by the
+    // human renderer so Windows Terminal decodes symbols and box drawing
+    // characters correctly.
+    _ = SetConsoleOutputCP(windows_utf8_code_page);
+    _ = SetConsoleCP(windows_utf8_code_page);
+}
+
+const windows_utf8_code_page: c_uint = 65001;
+
+extern "kernel32" fn SetConsoleOutputCP(
+    code_page: c_uint,
+) callconv(.winapi) c_int;
+
+extern "kernel32" fn SetConsoleCP(
+    code_page: c_uint,
+) callconv(.winapi) c_int;
 
 fn runInit(
     init: std.process.Init,
@@ -4664,7 +4693,6 @@ fn profileDirectory(
     init: std.process.Init,
     allocator: std.mem.Allocator,
 ) ![]u8 {
-    const builtin = @import("builtin");
     if (cli_profile_directory) |path| {
         if (!std.fs.path.isAbsolute(path))
             return error.ProfileDirectoryMustBeAbsolute;

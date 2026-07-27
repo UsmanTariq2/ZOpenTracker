@@ -189,7 +189,9 @@ text such as `✓`, `⚠`, and box-drawing characters. Color uses ANSI/VT SGR
 control sequences; ZOpenTracker uses modern 24-bit RGB colors when color is
 enabled. PowerShell 7 hosted in Windows Terminal and common modern Unix
 terminal emulators support this presentation. `--no-color` removes color
-without removing UTF-8 text.
+without removing UTF-8 text. On Windows, ZOpenTracker configures its attached
+native console for UTF-8 rather than relying on the console code page inherited
+from PowerShell.
 
 The local management transport is restricted to the loopback admin listener.
 The optional remote management transport is a separate TLS-only AF_INET6
