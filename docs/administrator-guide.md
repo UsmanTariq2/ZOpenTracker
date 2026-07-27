@@ -1,0 +1,680 @@
+# ZOpenTracker administrator guide
+
+This guide covers production operation of one ZOpenTracker process. Complete
+command and feature inventories are in
+[administrator-facing features](administrator-features.md).
+
+## 1. Production model
+
+One process owns:
+
+- one AF_INET6 TCP tracker socket;
+- one AF_INET6 UDP tracker socket;
+- one authenticated AF_INET6 loopback management socket;
+- optionally, one separate AF_INET6 TLS remote-management socket;
+- an in-memory sharded live-peer store;
+- one SQLite control/accounting database and bounded accounting pipeline.
+
+In `dual_stack` mode, the two tracker sockets accept both native IPv6 and
+IPv4-mapped connections. In `ipv6_only` mode, they accept native IPv6 only.
+ZOpenTracker does not create parallel IPv4 sockets.
+
+Live peers are soft state and reannounce after restart. Users, passkeys,
+torrent policy, groups, bans, settings, accounting, enforcement state,
+administrator identity, idempotency records, and audit records are durable.
+
+## 2. Files and ownership
+
+A normal initialized data directory contains:
+
+| File | Purpose | Backup requirement |
+|---|---|---|
+| `zopentracker.json` | Static ZOpenTracker 0.2 runtime configuration | Required |
+| `zopentracker.db` | Durable control and accounting state | Required |
+| `accounting-history.key` | Stable protected accounting-history identity | Required |
+| `tls/tracker-chain.pem` | Tracker certificate chain | Required or reproducible |
+| `tls/tracker-key.pem` | Tracker private key | Required and secret |
+
+If remote management uses different certificate paths, include those files as
+well.
+
+Run ZOpenTracker under a dedicated unprivileged operating-system account. That
+account needs:
+
+- read access to configuration and certificate chain;
+- private read access to TLS keys and the accounting history key;
+- read/write/create access to the SQLite database directory;
+- permission to bind the configured non-privileged ports.
+
+Do not give the tracker account interactive administrator privileges merely to
+open firewall ports. Configure firewall and service supervision separately.
+
+## 3. Static configuration reference
+
+All paths in the JSON file are resolved relative to the configuration file
+unless they are absolute. Unknown and duplicate fields are errors.
+The [complete checked-in example](../../ZOpenTracker/zopentracker.json)
+spells out the normal production defaults; `init` emits a smaller equivalent
+file and relies on validated defaults for omitted fields.
+
+### `version`
+
+Must be `2`. Runtime configuration version 1 is not accepted.
+
+### `data`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `database_file` | `zopentracker.db` | SQLite control/accounting database |
+
+### `network`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `mode` | `dual_stack` | `dual_stack` or `ipv6_only` |
+| `bind` | `::` | IPv6 bind address; dual-stack requires `::` |
+| `tracker_tcp_port` | `6969` | HTTPS or explicit HTTP tracker port |
+| `tracker_udp_port` | `6969` | BEP 15 UDP tracker port |
+| `tcp_backlog` | `4096` | Kernel TCP listen backlog |
+| `tcp_workers` | `0` | `0` selects `min(CPUs, 8, max_connections)` |
+| `max_connections` | `50000` | Bounded simultaneous tracker TCP connections |
+| `header_timeout_seconds` | `10` | Complete-request-header deadline |
+| `write_timeout_seconds` | `10` | Response write deadline |
+| `shutdown_grace_seconds` | `20` | Maximum graceful drain interval |
+
+Explicit TCP worker counts may be 1–64 and cannot exceed connection capacity.
+The header, write, and TLS handshake timeouts must fit inside the shutdown
+deadline.
+
+### `tracker_tcp`
+
+`transport` is `tls` by default and may be set to `plaintext`.
+
+TLS fields:
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `certificate_chain_file` | required | PEM server certificate plus intermediates |
+| `private_key_file` | required | Matching PEM private key |
+| `minimum_version` | `tls1_2` | `tls1_2` or `tls1_3` |
+| `handshake_timeout_seconds` | `5` | Bounded TLS handshake deadline |
+| `max_concurrent_handshakes` | `512` | TLS handshake concurrency capacity |
+
+TLS failure never falls back to plaintext. Plaintext must be explicit.
+
+### `tracker`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `shards` | `1024` | Power-of-two swarm partitions |
+| `max_swarms` | `2000000` | Process-wide live swarm capacity |
+| `max_peers` | `20000000` | Process-wide endpoint capacity |
+| `max_peers_per_swarm` | `200000` | Endpoint capacity for one swarm |
+| `max_sessions` | `20000000` | Process-wide logical-session capacity |
+| `max_sessions_per_swarm` | `200000` | Logical sessions for one swarm |
+| `max_endpoints_per_session` | `4` | Addresses retained for one logical session |
+| `max_endpoints_per_family` | `2` | Addresses retained per IP family |
+| `max_numwant` | `200` | Maximum peers returned per announce |
+| `announce_interval_seconds` | `1800` | Client reannounce interval |
+| `peer_timeout_seconds` | `2700` | Live-peer expiry |
+| `empty_swarm_timeout_seconds` | `86400` | Empty public swarm expiry |
+| `auto_register_public` | `true` | Allow unknown public hashes to create swarms |
+
+`shards` must be a power of two from 4 through 65536.
+`peer_timeout_seconds` cannot be shorter than the announce interval.
+
+`full_scrape` is disabled by default:
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `false` | Permit public `GET /scrape` without hashes |
+| `max_concurrent` | `1` | Concurrent streamed full scrapes |
+| `max_entries` | `1000000` | Maximum public swarm entries per response |
+| `max_response_bytes` | `134217728` | Maximum encoded response size |
+
+Full scrape never exposes private swarms. It is rejected while torrent bans
+make unrestricted enumeration unsafe.
+
+### `private`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `false` | Enable private users, passkeys, accounting, and policy |
+| `allow_udp_bep41_announce` | `false` | Accept private UDP passkeys through BEP 41 |
+| `allow_insecure_plaintext` | `false` | Explicitly acknowledge private HTTP without TLS |
+
+Private operation requires accounting. Private plaintext needs both
+`tracker_tcp.transport="plaintext"` and
+`private.allow_insecure_plaintext=true`.
+
+### `udp`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `connection_secret_file` | generated in memory if absent | Optional persistent HMAC token secret |
+| `connection_slice_seconds` | `60` | UDP connection-ID time slice, 10–600 seconds |
+| `workers` | `0` | `0` selects `min(CPUs, 8)` |
+| `receive_buffer_bytes` | `4194304` | Requested kernel receive buffer |
+| `send_buffer_bytes` | `4194304` | Requested kernel send buffer |
+
+Explicit UDP worker counts may be 1–64. UDP connection IDs are short-lived,
+source-bound HMAC values; they are not transport encryption.
+
+### `admin`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Enable local management |
+| `bind` | `::1` | Must remain IPv6 loopback |
+| `port` | `9090` | Local authenticated management port |
+
+All local management resources require an administrator token. There are no
+legacy unauthenticated health or metrics routes.
+
+### `management`
+
+Remote management is disabled by default. When enabled it is a separate
+TLS-only listener.
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `remote_enabled` | `false` | Enable remote management |
+| `bind` | `::` | AF_INET6 bind address |
+| `port` | `9443` | Remote management port |
+| `network_mode` | `dual_stack` | `dual_stack` or `ipv6_only` |
+| `tcp_backlog` | `128` | Management listen backlog |
+| `workers` | `2` | Fixed management workers, maximum 16 |
+| `max_connections` | `64` | Management connection capacity, maximum 1024 |
+| `header_timeout_seconds` | `5` | Request-header deadline |
+| `write_timeout_seconds` | `5` | Response deadline |
+| `requests_per_second` | `10` | Per-source-prefix management rate |
+| `burst` | `40` | Per-source-prefix burst |
+| `max_source_prefixes` | `4096` | Bounded source limiter state |
+| `principal_requests_per_second` | `20` | Per-admin rate |
+| `principal_burst` | `80` | Per-admin burst |
+| `max_principals` | `1024` | Bounded principal limiter state |
+| `tls` | required when enabled | Same TLS fields as tracker TLS |
+
+Remote health and metrics are intentionally available to authenticated
+administrators because they are part of the management API.
+
+### `rate_limits`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Enable early data-plane source limiting |
+| `requests_per_second` | `20` | Sustained requests per source prefix |
+| `burst` | `80` | Token-bucket burst |
+| `max_prefixes` | `100000` | Bounded limiter cardinality |
+
+IPv4 is grouped by `/24`; IPv6 is grouped by `/64`. These are anti-abuse and
+bounded-state controls, not process-wide throughput limits. Raise them only
+after observing legitimate-client behavior and memory use.
+
+### `accounting`
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Durable private accounting pipeline |
+| `history_key_file` | `accounting-history.key` | Protected stable history key |
+| `queue_capacity` | `4096` | Power-of-two observation capacity |
+| `maximum_batch` | `4096` | Maximum SQLite reduction batch |
+| `commit_interval_milliseconds` | `100` | Maximum normal batching delay |
+| `database_busy_timeout_milliseconds` | `100` | SQLite busy wait |
+| `seed_grace_seconds` | `120` | Grace used for seed-presence evaluation |
+| `wal_checkpoint_bytes` | `67108864` | WAL size checkpoint trigger |
+| `wal_checkpoint_interval_seconds` | `60` | Periodic checkpoint trigger |
+
+The queue is bounded from 64 through 65536. Private correctness is fail-closed:
+when required accounting work cannot be reserved, a new private announce is
+refused rather than silently losing accounting data.
+
+### `reachability`
+
+Optional private-peer TCP reachability sampling is disabled by default.
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `false` | Probe observed private endpoints |
+| `queue_capacity_per_worker` | `64` | Power-of-two queue per announce worker |
+| `workers` | `2` | Probe workers, maximum 16 |
+| `connect_timeout_milliseconds` | `1500` | Probe timeout |
+| `prefix_interval_seconds` | `300` | Minimum probe interval per prefix |
+| `max_prefixes` | `16384` | Bounded probe-prefix state |
+
+Reachability requires both private operation and accounting. A failed probe is
+evidence, not automatic proof that a user is malicious or unreachable.
+
+## 4. Configuration change model
+
+There are three different update paths:
+
+1. **Management mutations** update SQLite transactionally and publish a new
+   immutable control generation immediately.
+2. **`zopentracker reload`** rebuilds and republishes control state from the
+   existing database. It does not reread `zopentracker.json`.
+3. **Static JSON changes** require a graceful process restart.
+
+Tracker certificate files are the exception:
+
+```text
+zopentracker tls reload
+```
+
+This validates a complete candidate certificate/key generation before
+publication. Existing TLS connections finish on the old generation. If the
+candidate is invalid, the old generation remains active.
+
+Remote-management certificate replacement does not have transactional live
+reload. Replace those files during a planned restart while retaining local SSH
+or console access.
+
+## 5. Local and remote administration
+
+Prefer local administration over SSH or an equivalent secure host channel:
+
+```text
+http://[::1]:9090
+```
+
+The HTTP transport is acceptable here because the kernel loopback boundary is
+local and the request is still bearer-token authenticated.
+
+To enable remote management, add a complete `management` block:
+
+```json
+"management": {
+  "remote_enabled": true,
+  "bind": "::",
+  "port": 9443,
+  "network_mode": "dual_stack",
+  "workers": 2,
+  "max_connections": 64,
+  "tls": {
+    "certificate_chain_file": "tls/management-chain.pem",
+    "private_key_file": "tls/management-key.pem",
+    "minimum_version": "tls1_3",
+    "handshake_timeout_seconds": 5,
+    "max_concurrent_handshakes": 32
+  }
+}
+```
+
+Validate and restart. Then create a CLI profile:
+
+```powershell
+$token | .\zopentracker.exe auth login `
+  --endpoint "https://admin.tracker.example.com:9443" `
+  --token-stdin `
+  --profile production `
+  --ca C:\Certificates\management-ca.pem
+```
+
+Omit `--ca` only when the certificate chains to a CA trusted by the operating
+system. The CLI validates the certificate and refuses credential-bearing or
+ambiguous endpoint URLs.
+
+Restrict the remote-management port with a network firewall even though the
+application also enforces authentication, connection caps, TLS handshake
+caps, source-prefix limits, and administrator-principal limits.
+
+### Startup and terminal presentation
+
+Interactive startup uses descriptive UTF-8 status lines instead of raw JSON.
+Information, warnings, errors, and the final ready state have distinct
+symbols and semantic colors. The success line is emitted only after the
+configured tracker and management listeners and their worker groups have
+started successfully.
+
+UTF-8 text encoding and terminal color are independent. Color uses ANSI/VT
+control sequences and 24-bit RGB values. Automatic color is limited to a
+compatible terminal; `--plain` or `--no-color` keeps readable UTF-8 text
+without styling, and `--json` forces structured output. Redirected standard
+error defaults to bounded JSON so service managers and log collectors retain
+a stable machine-readable stream.
+
+## 6. Administrator and token lifecycle
+
+Administrators are equal full administrators; there is no hidden higher role.
+Use separate named administrators for human accountability:
+
+```text
+zopentracker admin add --name bob
+zopentracker admin token issue bob --label workstation --expires 90d
+zopentracker admin list
+zopentracker admin token list
+```
+
+Raw issued or rotated tokens are shown once. Store them securely.
+
+Disable a compromised administrator:
+
+```text
+zopentracker admin disable bob
+```
+
+Or revoke only one device token:
+
+```text
+zopentracker admin token revoke <token-id>
+```
+
+Rotate a token when the old profile can be replaced in a controlled session:
+
+```text
+zopentracker admin token rotate <token-id>
+```
+
+Keep at least one independently tested local administrator credential. Do not
+disable or revoke the last usable access path before verifying its replacement.
+
+## 7. Users, passkeys, and groups
+
+HTTP and UDP passkeys are distinct credential namespaces. A raw passkey is
+64 lowercase hexadecimal characters and is shown only when issued or rotated.
+
+```text
+zopentracker user add --name alice --issue-http-passkey
+zopentracker user passkey issue alice --channel udp
+zopentracker user passkey list
+```
+
+Use rotation with a grace period to update clients without interruption:
+
+```text
+zopentracker user passkey rotate alice --channel http --grace 24h
+```
+
+Use immediate revocation for confirmed disclosure:
+
+```text
+zopentracker user passkey revoke <credential-id>
+```
+
+Groups provide private-torrent authorization:
+
+```text
+zopentracker group add --name staff
+zopentracker user group add alice staff
+zopentracker torrent group add <hash> staff
+```
+
+A private user must be enabled, have a valid channel passkey, and satisfy the
+torrent/group/access policy. Public torrents do not require a user.
+
+## 8. Torrent lifecycle
+
+Register from metainfo whenever possible:
+
+```text
+zopentracker torrent add --torrent-file example.torrent --access private
+```
+
+The bounded parser supports v1, v2, and hybrid metainfo and derives the
+20-byte tracker hash and total size. An explicit source is also available:
+
+```text
+zopentracker torrent add \
+  --info-hash <40-hex-characters> \
+  --size <bytes> \
+  --access public
+```
+
+Access classes:
+
+- `public`: available through public announce/scrape routes;
+- `private`: passkey and optional group authorization required;
+- `denied`: all tracker access refused.
+
+Changing access publishes policy atomically and evicts incompatible live
+state. `torrent remove` is a soft administrative removal: it disables the
+durable torrent and removes it from active publication without deleting its
+historical accounting.
+
+## 9. Accounting and enforcement
+
+ZOpenTracker records bounded private announce observations and reduces
+monotonic client counters into:
+
+- raw and credited upload;
+- raw and charged download;
+- seed time;
+- session history;
+- completed downloads/snatches;
+- per-user, per-torrent, and user/torrent totals.
+
+Torrent upload/download multipliers use exact decimal factors:
+
+```text
+zopentracker torrent multiplier set <hash> \
+  --upload 2.0 --download 0.5
+```
+
+Ratio policies can be global or per-user and include download/account-age
+grace, maximum hit-and-runs, temporary or until-recovered restriction, and
+seed-only recovery.
+
+Seed policies define minimum seed time or ratio, completion grace, obligation
+deadline, and allowed active violations. Operators can inspect, waive, or
+reset hit-and-run records with an audited reason.
+
+Bonus policy can accrue points for qualifying seed time, cap balances, and
+optionally perform automatic upload-credit redemption. Manual adjustment and
+redemption are audited.
+
+Use:
+
+```text
+zopentracker accounting reconcile --dry-run
+```
+
+to check derived accounting consistency without changing data.
+
+## 10. Access and abuse policy
+
+Bans may target:
+
+- user;
+- IP address or network prefix;
+- credential ID;
+- torrent hash;
+- client peer-ID prefix.
+
+Client rules independently classify a peer-ID prefix and/or HTTP User-Agent
+as `allow`, `deny`, or `warn`. Every rule and ban requires an operator reason
+and may have an expiration.
+
+Anomaly features provide:
+
+- explicit plausible-rate and identity-cardinality limits;
+- durable anomaly evidence;
+- per-kind enablement, point values, and caps;
+- decaying user evidence scores;
+- staged warn, throttle, hold-credit, quarantine, and restrict-leech
+  responses;
+- manual review, resolution, dismissal, and held-credit restoration.
+
+Automated evidence is bounded and reversible. Treat it as an operational aid,
+not an infallible determination of abuse.
+
+## 11. Monitoring
+
+All operational reads are authenticated:
+
+```text
+zopentracker health
+zopentracker ready
+zopentracker status
+zopentracker metrics
+```
+
+Status includes only logical `peers`, `seeds`, and `leechers`; it does not
+expose retained, skipped, or multi-endpoint implementation details. Seed and
+leecher totals never count multiple addresses from the same correlated client
+session.
+
+Metrics are Prometheus-compatible text with plain-English comments and a
+human-readable uptime comment alongside numeric uptime seconds. They include:
+
+- HTTP and UDP actions, failures, rates, and rate limiting;
+- swarms, peers, sessions, seeders, and leechers;
+- active and rejected connections and full scrapes;
+- capacity ceilings and worker counts;
+- control reload and TLS status;
+- accounting queue/commit/recovery state;
+- local and remote management authentication, overload, and request counters;
+- reachability state when enabled.
+
+No metric label contains passkeys, peer IDs, IP addresses, or torrent hashes.
+There is no public `/stats` or HTML status page.
+
+Alert at minimum on:
+
+- readiness becoming false;
+- accounting queue saturation or writer failure;
+- control publication/reload failure;
+- capacity rejections;
+- sustained rate limiting;
+- TLS handshake or certificate reload failure;
+- remote-management authentication or connection-capacity spikes;
+- disk space and SQLite WAL growth.
+
+## 12. Backups, migration, and recovery
+
+Create and verify an SQLite backup:
+
+```text
+zopentracker backup create --data-dir <data-dir> --out <new-backup-path>
+zopentracker backup verify <backup-path>
+```
+
+The destination must not already exist. This protects against accidental
+overwrite and verifies the produced backup.
+
+Also back up configuration, accounting-history key, and TLS material using
+your normal protected secret-backup system. The SQLite backup alone is not a
+complete host recovery set.
+
+Before upgrading:
+
+1. Create and verify a backup.
+2. Gracefully stop the old process.
+3. Preserve the complete data directory.
+4. Run `database check`.
+5. Run `database migrate` with the new binary if needed.
+6. Run `check-config`.
+7. Start and verify health, readiness, status, and a test announce.
+
+There is no live `restore` command. For disaster recovery, stop the tracker,
+verify the backup, preserve the failed database for analysis, place the
+verified database at the configured path, and start under supervision.
+Never replace the live database file while the process is running.
+
+The `import-v1 --dry-run` command only validates old JSON credential/torrent
+files. It does not change SQLite or convert runtime configuration.
+
+## 13. Graceful shutdown and service supervision
+
+Preferred shutdown:
+
+```text
+zopentracker shutdown
+```
+
+The CLI automatically supplies an idempotency key. The process clears
+readiness, stops new admission, drains bounded work, flushes accounting, and
+closes listeners within the configured grace interval. SIGINT, SIGTERM, and
+the Windows console event path request the same lifecycle.
+
+ZOpenTracker does not bundle a Windows-service installer or a Linux unit file.
+Use the platform service manager or an approved wrapper to:
+
+- start the binary with one explicit `--config` path;
+- run as the dedicated account;
+- set the data directory as a stable local path;
+- restart on unexpected failure with backoff;
+- preserve stdout/stderr logs;
+- send a graceful termination signal rather than killing immediately.
+
+## 14. Performance and capacity
+
+Start with automatic TCP/UDP workers. Increase explicit worker counts only
+after measuring live throughput, latency, CPU distribution, and contention.
+
+Capacity values are reservations and admission ceilings, not performance
+targets. Large limits increase the possible memory footprint. Monitor actual
+peer/session counts and leave headroom for hash-table growth, connection
+buffers, TLS state, control generations, accounting queues, and the OS.
+
+Scaling properties:
+
+- unrelated info hashes distribute across keyed store shards;
+- TCP workers handle established connections in parallel;
+- UDP workers share one datagram socket;
+- tracker requests perform no SQLite query;
+- management, accounting, reachability, and maintenance use bounded separate
+  work;
+- one extremely hot swarm still contends on its owning shard.
+
+For scale beyond one process, ZOpenTracker currently provides no built-in
+cluster replication. DNS or load balancing alone creates independent swarm
+views and is not a transparent cluster. Treat multi-instance distribution as
+an explicit architectural decision.
+
+## 15. Troubleshooting checklist
+
+### Tracker does not start
+
+1. Run `check-config`.
+2. Run `database check`.
+3. Verify certificate/key pairing.
+4. Confirm configured ports are free.
+5. Confirm the bind address exists and dual-stack uses `::`.
+6. Check filesystem access to database, history key, and TLS key.
+
+### HTTPS tracker fails but UDP works
+
+- Check certificate hostname, chain, expiry, and client trust.
+- Confirm TCP 6969 is allowed through the firewall.
+- Inspect TLS status and logs.
+- Verify the client URL uses `https://`, not `http://`.
+
+### Private HTTP says “tracker sent a failure message”
+
+- Confirm `private.enabled=true`.
+- Confirm the torrent is registered as private.
+- Confirm the user and credential are enabled and unexpired.
+- Confirm the URL contains the HTTP-channel passkey.
+- Check user group, ban, ratio, session, and client-rule policy.
+- Check accounting readiness and capacity.
+
+### Private UDP fails
+
+- Confirm the client supports BEP 41 URLData.
+- Confirm `allow_udp_bep41_announce=true`.
+- Use a UDP-channel passkey, not an HTTP passkey.
+- Remember that private UDP scrape is unsupported.
+- Check UDP firewall and IPv6 routing.
+
+### Client finds peers but transfer is slow
+
+The tracker only introduces peers; it does not relay payload data. Once peers
+are discovered, transfer speed is primarily determined by the BitTorrent
+clients, disk I/O, encryption, choking, piece availability, and network path.
+Look for announce failures or constantly disappearing peers before treating
+transfer speed as a tracker issue.
+
+### Management CLI cannot connect
+
+- Verify the selected profile and endpoint.
+- For local use, verify `[::1]:9090` and that the process is running.
+- For remote use, verify management TLS trust, firewall, and port 9443.
+- Confirm the administrator and token are enabled and unexpired.
+- Re-login only after deliberately removing the old named profile.
+
+### Readiness is false
+
+Inspect status, metrics, and logs for control-publication, accounting,
+database, TLS, or startup-component failure. Health can remain true while
+readiness is false; that means the process is alive but should not receive new
+tracker traffic.
