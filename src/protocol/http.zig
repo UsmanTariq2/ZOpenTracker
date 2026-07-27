@@ -20,6 +20,8 @@ pub const Announce = struct {
     event: types.Event,
     numwant: u16,
     key: u32,
+    key_present: bool,
+    user_agent: ?[]const u8 = null,
 };
 
 pub const Scrape = struct {
@@ -27,6 +29,7 @@ pub const Scrape = struct {
     hashes: [max_scrape_hashes]types.InfoHash = undefined,
     hashes_len: u8 = 0,
     full: bool = false,
+    user_agent: ?[]const u8 = null,
 };
 
 pub const Request = union(enum) {
@@ -66,7 +69,7 @@ pub fn parseHead(head: []const u8) ParseError!Request {
     if (!std.mem.eql(u8, method, "GET")) return error.UnsupportedMethod;
     if (!std.mem.eql(u8, version, "HTTP/1.0") and !std.mem.eql(u8, version, "HTTP/1.1"))
         return error.UnsupportedVersion;
-    try validateHeaders(head[line_end + 2 .. head.len - 2]);
+    const user_agent = try parseHeaders(head[line_end + 2 .. head.len - 2]);
 
     const question = std.mem.findScalar(u8, target, '?') orelse target.len;
     const path = target[0..question];
@@ -76,12 +79,25 @@ pub fn parseHead(head: []const u8) ParseError!Request {
 
     const route = try classifyRoute(path);
     return switch (route.action) {
-        .announce => .{ .announce = try parseAnnounce(route.class, encoded_query) },
-        .scrape => .{ .scrape = try parseScrape(route.class, encoded_query) },
+        .announce => .{
+            .announce = try parseAnnounce(
+                route.class,
+                encoded_query,
+                user_agent,
+            ),
+        },
+        .scrape => .{
+            .scrape = try parseScrape(
+                route.class,
+                encoded_query,
+                user_agent,
+            ),
+        },
     };
 }
 
-fn validateHeaders(headers: []const u8) ParseError!void {
+fn parseHeaders(headers: []const u8) ParseError!?[]const u8 {
+    var user_agent: ?[]const u8 = null;
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -100,7 +116,13 @@ fn validateHeaders(headers: []const u8) ParseError!void {
             const length = parseUnsigned(u64, value) catch return error.MalformedHeader;
             if (length != 0) return error.BodyNotAllowed;
         }
+        if (std.ascii.eqlIgnoreCase(name, "user-agent")) {
+            if (user_agent != null) return error.DuplicateField;
+            if (value.len > 512) return error.MalformedHeader;
+            user_agent = value;
+        }
     }
+    return user_agent;
 }
 
 fn isHeaderToken(byte: u8) bool {
@@ -135,7 +157,11 @@ fn classifyRoute(path: []const u8) ParseError!Classified {
     return error.InvalidPath;
 }
 
-fn parseAnnounce(class: RouteClass, encoded_query: []const u8) ParseError!Announce {
+fn parseAnnounce(
+    class: RouteClass,
+    encoded_query: []const u8,
+    user_agent: ?[]const u8,
+) ParseError!Announce {
     var result: Announce = .{
         .route_class = class,
         .info_hash = undefined,
@@ -147,6 +173,8 @@ fn parseAnnounce(class: RouteClass, encoded_query: []const u8) ParseError!Announ
         .event = .none,
         .numwant = 50,
         .key = 0,
+        .key_present = false,
+        .user_agent = user_agent,
     };
     var seen: packed struct(u16) {
         info_hash: bool = false,
@@ -203,6 +231,7 @@ fn parseAnnounce(class: RouteClass, encoded_query: []const u8) ParseError!Announ
             seen.key = true;
             result.key = parseUnsigned(u32, field.value) catch
                 @truncate(std.hash.Wyhash.hash(0, field.value));
+            result.key_present = true;
         } else if (std.mem.eql(u8, field.name, "compact")) {
             if (seen.compact) return error.DuplicateField;
             seen.compact = true;
@@ -214,8 +243,15 @@ fn parseAnnounce(class: RouteClass, encoded_query: []const u8) ParseError!Announ
     return result;
 }
 
-fn parseScrape(class: RouteClass, encoded_query: []const u8) ParseError!Scrape {
-    var result: Scrape = .{ .route_class = class };
+fn parseScrape(
+    class: RouteClass,
+    encoded_query: []const u8,
+    user_agent: ?[]const u8,
+) ParseError!Scrape {
+    var result: Scrape = .{
+        .route_class = class,
+        .user_agent = user_agent,
+    };
     var fields: query.FieldIterator = .{ .remaining = encoded_query };
     while (fields.next()) |field| {
         if (!std.mem.eql(u8, field.name, "info_hash")) continue;
@@ -350,11 +386,16 @@ test "announce field and duplicate matrix" {
     try std.testing.expectEqual(types.Event.completed, parsed.event);
     try std.testing.expectEqual(@as(u16, 0), parsed.numwant);
     try std.testing.expectEqual(std.math.maxInt(u32), parsed.key);
+    try std.testing.expect(parsed.key_present);
 
     const base =
         "GET /announce?info_hash=abcdefghijklmnopqrst" ++
         "&peer_id=ABCDEFGHIJKLMNOPQRST&port=1" ++
         "&uploaded=0&downloaded=0&left=1";
+    const without_key = (try parseHead(
+        base ++ " HTTP/1.1\r\nHost: x\r\n\r\n",
+    )).announce;
+    try std.testing.expect(!without_key.key_present);
     const duplicates = [_][]const u8{
         "info_hash=ABCDEFGHIJKLMNOPQRST",
         "peer_id=abcdefghijklmnopqrst",

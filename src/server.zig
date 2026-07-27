@@ -10,11 +10,24 @@ const udp = @import("protocol/udp.zig");
 const connection_token = @import("protocol/connection_token.zig");
 const address_boundary = @import("runtime/address.zig");
 const listener = @import("runtime/listener.zig");
+const transport = @import("runtime/transport.zig");
+const tls = @import("tls/mbedtls.zig");
 const shutdown = @import("runtime/shutdown.zig");
 const metrics_mod = @import("metrics.zig");
 const Metrics = metrics_mod.Metrics;
-const persistence = @import("persistence.zig");
+const management_protocol = @import("management/protocol.zig");
+const management_service = @import("management/service.zig");
+const accounting_observation = @import("accounting/observation.zig");
+const accounting_pipeline = @import("accounting/pipeline.zig");
+const control_cache = @import("control/cache.zig");
 const RateLimiter = @import("rate_limit.zig").RateLimiter;
+const reachability = @import("reachability.zig");
+const ConnectionQueue = std.Io.Queue(*transport.Stream);
+
+const ManagementOrigin = enum {
+    local,
+    remote,
+};
 
 pub const Server = struct {
     io: std.Io,
@@ -22,24 +35,121 @@ pub const Server = struct {
     config: config_mod.Config,
     store: *store_mod.Store,
     policy: *policy_mod.Policy,
+    management: ?*management_service.Service = null,
+    accounting: ?*accounting_pipeline.Pipeline = null,
+    reachability: ?*reachability.Manager = null,
     rate_limiter: ?*RateLimiter,
+    handshake_rate_limiter: ?*RateLimiter = null,
+    management_rate_limiter: ?*RateLimiter = null,
+    management_principal_rate_limiter: ?*RateLimiter = null,
     connection_tokens: connection_token.ConnectionTokens,
     metrics: Metrics = .{},
     background_tasks: std.Io.Group = .init,
+    handshake_tasks: std.Io.Group = .init,
     connection_tasks: std.Io.Group = .init,
+    accounting_tasks: std.Io.Group = .init,
+    reachability_tasks: std.Io.Group = .init,
+    management_handshake_tasks: std.Io.Group = .init,
+    management_connection_tasks: std.Io.Group = .init,
+    connection_queue: ?*ConnectionQueue = null,
+    management_connection_queue: ?*ConnectionQueue = null,
     tcp_accept_mutex: std.Io.Mutex = .init,
+    management_accept_mutex: std.Io.Mutex = .init,
     active_connections: std.atomic.Value(usize) = .init(0),
     background_started: std.atomic.Value(usize) = .init(0),
     ready: std.atomic.Value(bool) = .init(false),
+    control_ready: std.atomic.Value(bool) = .init(true),
     stopping: std.atomic.Value(bool) = .init(false),
     active_full_scrapes: std.atomic.Value(u16) = .init(0),
+    active_tls_handshakes: std.atomic.Value(usize) = .init(0),
+    active_management_connections: std.atomic.Value(usize) = .init(0),
+    active_management_tls_handshakes: std.atomic.Value(usize) = .init(0),
+    tls_gate: std.Io.RwLock = .init,
+    tls_server: ?*tls.SharedServer = null,
+    tls_generation: std.atomic.Value(u64) = .init(0),
     started_at_seconds: u64 = 0,
 
     pub fn run(self: *Server) !void {
         self.started_at_seconds = nowSeconds(self.io);
+        var configured_tls: ?*tls.SharedServer = null;
+        if (self.config.tcpTransport() == .tls) {
+            const tls_config = self.config.tracker_tcp.tls.?;
+            const certificate_path = try self.allocator.dupeSentinel(
+                u8,
+                tls_config.certificate_chain_file,
+                0,
+            );
+            defer self.allocator.free(certificate_path);
+            const private_key_path = try self.allocator.dupeSentinel(
+                u8,
+                tls_config.private_key_file,
+                0,
+            );
+            defer self.allocator.free(private_key_path);
+            var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
+            configured_tls = tls.SharedServer.create(
+                self.allocator,
+                certificate_path,
+                private_key_path,
+                switch (tls_config.minimum_version) {
+                    .tls1_2 => .tls1_2,
+                    .tls1_3 => .tls1_3,
+                },
+                &error_buffer,
+            ) catch |err| {
+                log.err(
+                    "TLS configuration failed: {s}: {s}",
+                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+                );
+                return err;
+            };
+            self.tls_server = configured_tls.?;
+            self.tls_generation.store(1, .release);
+        }
+        defer {
+            self.tls_gate.lockUncancelable(self.io);
+            const active_tls = self.tls_server;
+            self.tls_server = null;
+            self.tls_gate.unlock(self.io);
+            if (active_tls) |server| server.release();
+        }
+        var management_tls_server: ?*tls.SharedServer = null;
+        if (self.config.management.remote_enabled) {
+            const tls_config = self.config.management.tls.?;
+            const certificate_path = try self.allocator.dupeSentinel(
+                u8,
+                tls_config.certificate_chain_file,
+                0,
+            );
+            defer self.allocator.free(certificate_path);
+            const private_key_path = try self.allocator.dupeSentinel(
+                u8,
+                tls_config.private_key_file,
+                0,
+            );
+            defer self.allocator.free(private_key_path);
+            var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
+            management_tls_server = tls.SharedServer.create(
+                self.allocator,
+                certificate_path,
+                private_key_path,
+                switch (tls_config.minimum_version) {
+                    .tls1_2 => .tls1_2,
+                    .tls1_3 => .tls1_3,
+                },
+                &error_buffer,
+            ) catch |err| {
+                log.err(
+                    "remote management TLS configuration failed: {s}: {s}",
+                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+                );
+                return err;
+            };
+        }
+        defer if (management_tls_server) |server| server.release();
         const bind_address = try std.Io.net.IpAddress.parseIp6(
             self.config.network.bind,
-            self.config.network.http_port,
+            self.config.trackerTcpPort(),
         );
         const ipv6_only = self.config.network.mode == .ipv6_only;
         var tcp_server = try listener.listenTcp(
@@ -51,7 +161,7 @@ pub const Server = struct {
         defer tcp_server.deinit(self.io);
 
         var udp_address = bind_address;
-        udp_address.setPort(self.config.network.udp_port);
+        udp_address.setPort(self.config.trackerUdpPort());
         const udp_socket = try listener.bindUdp(self.io, udp_address, ipv6_only);
         defer udp_socket.close(self.io);
         try udp_socket.setBufferSizes(
@@ -68,28 +178,122 @@ pub const Server = struct {
             break :blk try listener.listenTcp(self.io, address, true, 128);
         } else null;
         defer if (admin_server) |*admin| admin.deinit(self.io);
+        var management_server: ?listener.TcpServer =
+            if (self.config.management.remote_enabled) blk: {
+                const address = try std.Io.net.IpAddress.parseIp6(
+                    self.config.management.bind,
+                    self.config.management.port,
+                );
+                break :blk try listener.listenTcp(
+                    self.io,
+                    address,
+                    self.config.management.network_mode == .ipv6_only,
+                    self.config.management.tcp_backlog,
+                );
+            } else null;
+        defer if (management_server) |*server| server.deinit(self.io);
+
+        const handshake_workers: usize = if (self.config.tracker_tcp.tls) |tls_config|
+            @min(self.config.network.tcp_workers, tls_config.max_concurrent_handshakes)
+        else
+            self.config.network.tcp_workers;
+        const queue_capacity = @max(
+            @as(usize, self.config.network.tcp_workers) * 4,
+            handshake_workers,
+        );
+        const queue_buffer = try self.allocator.alloc(
+            *transport.Stream,
+            queue_capacity,
+        );
+        defer self.allocator.free(queue_buffer);
+        var connection_queue = ConnectionQueue.init(queue_buffer);
+        self.connection_queue = &connection_queue;
+        defer self.connection_queue = null;
+        var management_queue_buffer: ?[]*transport.Stream = null;
+        var management_connection_queue: ConnectionQueue = undefined;
+        if (management_server != null) {
+            management_queue_buffer = try self.allocator.alloc(
+                *transport.Stream,
+                self.config.management.max_connections,
+            );
+            management_connection_queue = ConnectionQueue.init(
+                management_queue_buffer.?,
+            );
+            self.management_connection_queue = &management_connection_queue;
+        }
+        defer {
+            self.management_connection_queue = null;
+            if (management_queue_buffer) |buffer|
+                self.allocator.free(buffer);
+        }
 
         errdefer self.background_tasks.cancel(self.io);
+        errdefer self.handshake_tasks.cancel(self.io);
         errdefer self.connection_tasks.cancel(self.io);
-        for (0..self.config.network.tcp_workers) |_|
-            try self.connection_tasks.concurrent(
+        errdefer self.accounting_tasks.cancel(self.io);
+        errdefer self.reachability_tasks.cancel(self.io);
+        errdefer self.management_handshake_tasks.cancel(self.io);
+        errdefer self.management_connection_tasks.cancel(self.io);
+        errdefer connection_queue.close(self.io);
+        errdefer if (management_server != null)
+            management_connection_queue.close(self.io);
+        for (0..handshake_workers) |_|
+            try self.handshake_tasks.concurrent(
                 self.io,
                 tcpWorkerTask,
                 .{ self, &tcp_server },
             );
-        for (0..self.config.udp.workers) |_|
-            try self.background_tasks.concurrent(self.io, udpTask, .{ self, udp_socket });
+        for (0..self.config.network.tcp_workers) |worker_index|
+            try self.connection_tasks.concurrent(
+                self.io,
+                httpWorkerTask,
+                .{ self, worker_index },
+            );
+        for (0..self.config.udp.workers) |worker_index|
+            try self.background_tasks.concurrent(self.io, udpTask, .{
+                self,
+                udp_socket,
+                @as(usize, self.config.network.tcp_workers) + worker_index,
+            });
+        if (self.accounting != null)
+            try self.accounting_tasks.concurrent(
+                self.io,
+                accountingWriterTask,
+                .{self},
+            );
+        if (self.reachability != null)
+            for (0..self.config.reachability.workers) |worker_index|
+                try self.reachability_tasks.concurrent(
+                    self.io,
+                    reachabilityWorkerTask,
+                    .{ self, worker_index },
+                );
         try self.background_tasks.concurrent(self.io, sweepTask, .{self});
-        if (self.config.persistence.enabled)
-            try self.background_tasks.concurrent(self.io, persistenceTask, .{self});
         if (admin_server) |*admin|
             try self.background_tasks.concurrent(self.io, adminTask, .{ self, admin });
+        if (management_server) |*remote|
+            for (0..self.config.management.workers) |_| {
+                try self.management_handshake_tasks.concurrent(
+                    self.io,
+                    remoteManagementHandshakeTask,
+                    .{ self, remote, management_tls_server.? },
+                );
+                try self.management_connection_tasks.concurrent(
+                    self.io,
+                    remoteManagementWorkerTask,
+                    .{self},
+                );
+            };
 
         const expected_background: usize =
+            handshake_workers +
             self.config.network.tcp_workers +
             self.config.udp.workers + 1 +
-            @intFromBool(self.config.persistence.enabled) +
-            @intFromBool(admin_server != null);
+            self.config.reachability.workers *
+                @intFromBool(self.reachability != null) +
+            @intFromBool(admin_server != null) +
+            @as(usize, self.config.management.workers) * 2 *
+                @intFromBool(management_server != null);
         const startup_deadline = std.Io.Clock.awake.now(self.io).addDuration(
             .fromSeconds(5),
         );
@@ -103,15 +307,55 @@ pub const Server = struct {
         defer self.ready.store(false, .release);
 
         log.info(
-            "tracker listening on [{s}] HTTP/{d} UDP/{d} mode={s} tcp_workers={d} udp_workers={d}",
+            "TCP tracker ready on [{s}]:{d} using {s}",
             .{
                 self.config.network.bind,
-                self.config.network.http_port,
-                self.config.network.udp_port,
-                @tagName(self.config.network.mode),
+                self.config.trackerTcpPort(),
+                if (self.config.tcpTransport() == .tls) "HTTPS" else "HTTP",
+            },
+        );
+        log.info(
+            "UDP tracker ready on [{s}]:{d} using BEP 15",
+            .{
+                self.config.network.bind,
+                self.config.trackerUdpPort(),
+            },
+        );
+        log.info(
+            "Network mode: {s}; workers: {d} TCP and {d} UDP",
+            .{
+                if (self.config.network.mode == .dual_stack)
+                    "dual-stack IPv4/IPv6"
+                else
+                    "IPv6-only",
                 self.config.network.tcp_workers,
                 self.config.udp.workers,
             },
+        );
+        if (admin_server != null)
+            log.info(
+                "Local management ready at http://[{s}]:{d}",
+                .{
+                    self.config.admin.bind,
+                    self.config.admin.port,
+                },
+            );
+        if (management_server != null)
+            log.info(
+                "Remote management ready at https://[{s}]:{d} ({s}, {d} workers)",
+                .{
+                    self.config.management.bind,
+                    self.config.management.port,
+                    if (self.config.management.network_mode == .dual_stack)
+                        "dual-stack IPv4/IPv6"
+                    else
+                        "IPv6-only",
+                    self.config.management.workers,
+                },
+            );
+        log.success(
+            "ZOpenTracker started successfully and is ready to accept peers.",
+            .{},
         );
 
         while (!self.shouldStop()) {
@@ -120,11 +364,19 @@ pub const Server = struct {
 
         self.ready.store(false, .release);
         self.background_tasks.cancel(self.io);
+        self.reachability_tasks.cancel(self.io);
+        self.management_handshake_tasks.cancel(self.io);
+        try self.handshake_tasks.await(self.io);
+        try self.reachability_tasks.await(self.io);
+        connection_queue.close(self.io);
+        if (management_server != null)
+            management_connection_queue.close(self.io);
 
         const drain_deadline = std.Io.Clock.awake.now(self.io).addDuration(
             .fromSeconds(self.config.network.shutdown_grace_seconds),
         );
-        while (self.active_connections.load(.acquire) != 0 and
+        while ((self.active_connections.load(.acquire) != 0 or
+            self.active_management_connections.load(.acquire) != 0) and
             std.Io.Clock.awake.now(self.io).nanoseconds < drain_deadline.nanoseconds)
         {
             self.io.sleep(.fromMilliseconds(10), .awake) catch break;
@@ -134,15 +386,19 @@ pub const Server = struct {
         } else {
             self.connection_tasks.cancel(self.io);
         }
-
-        if (self.config.persistence.enabled) {
-            try persistence.save(
-                self.io,
-                self.allocator,
-                self.store,
-                self.config.persistence.snapshot_file,
-            );
+        if (self.active_management_connections.load(.acquire) == 0) {
+            try self.management_connection_tasks.await(self.io);
+        } else {
+            self.management_connection_tasks.cancel(self.io);
+            self.drainManagementConnections();
         }
+        if (self.accounting) |pipeline| {
+            pipeline.requestStop();
+            try self.accounting_tasks.await(self.io);
+            if (pipeline.state() == .failed)
+                return error.AccountingDrainFailed;
+        }
+
         log.info("tracker stopped cleanly", .{});
     }
 
@@ -170,6 +426,20 @@ pub const Server = struct {
                 stream.close(self.io);
                 return;
             }
+            if (self.handshake_rate_limiter) |limiter| {
+                const source = address_boundary.fromSocket(
+                    stream.source_address,
+                );
+                if (!limiter.allow(source, nowSeconds(self.io))) {
+                    stream.close(self.io);
+                    _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+                    _ = self.metrics.tls_handshake_rejected.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    continue;
+                }
+            }
             stream.setReceiveTimeout(self.config.network.header_timeout_seconds) catch {
                 stream.close(self.io);
                 _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
@@ -185,7 +455,21 @@ pub const Server = struct {
                 _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
                 continue;
             }
-            try self.connectionTask(stream);
+            const established = self.establishConnection(stream) orelse
+                continue;
+            self.connection_queue.?.putOne(
+                self.io,
+                established,
+            ) catch |err| switch (err) {
+                error.Canceled => {
+                    self.destroyConnection(established);
+                    return error.Canceled;
+                },
+                error.Closed => {
+                    self.destroyConnection(established);
+                    return;
+                },
+            };
         }
     }
 
@@ -198,12 +482,183 @@ pub const Server = struct {
         return false;
     }
 
-    fn connectionTask(self: *Server, stream: listener.TcpStream) std.Io.Cancelable!void {
-        defer _ = self.active_connections.fetchSub(1, .monotonic);
-        self.handleConnection(stream) catch |err| {
-            _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-            log.debug("HTTP connection ended: {s}", .{@errorName(err)});
+    fn isReady(self: *const Server) bool {
+        return self.ready.load(.acquire) and
+            self.control_ready.load(.acquire) and
+            (self.accounting == null or self.accounting.?.isHealthy());
+    }
+
+    fn accountingWriterTask(self: *Server) std.Io.Cancelable!void {
+        const pipeline = self.accounting orelse return;
+        try pipeline.run();
+    }
+
+    fn reachabilityWorkerTask(
+        self: *Server,
+        worker_index: usize,
+    ) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        const manager = self.reachability orelse return;
+        while (!self.stopping.load(.acquire)) {
+            const target = manager.popForWorker(worker_index) orelse {
+                try self.io.sleep(.fromMilliseconds(10), .awake);
+                continue;
+            };
+            _ = manager.attempted_total.fetchAdd(1, .monotonic);
+            const destination = address_boundary.toSocket(
+                target.source,
+                target.port,
+            );
+            const connected = destination.connect(self.io, .{
+                .mode = .stream,
+                .timeout = .{ .duration = .{
+                    .raw = .fromMilliseconds(
+                        self.config.reachability.connect_timeout_milliseconds,
+                    ),
+                    .clock = .awake,
+                } },
+            }) catch {
+                if (self.stopping.load(.acquire)) return;
+                _ = manager.failed_total.fetchAdd(1, .monotonic);
+                if (self.management) |service|
+                    service.recordReachabilityFailure(
+                        target,
+                        realNowSeconds(self.io),
+                    ) catch {
+                        _ = manager.evidence_failure_total.fetchAdd(
+                            1,
+                            .monotonic,
+                        );
+                    };
+                continue;
+            };
+            connected.close(self.io);
+            _ = manager.succeeded_total.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn establishConnection(
+        self: *Server,
+        plain: listener.TcpStream,
+    ) ?*transport.Stream {
+        const stream = self.allocator.create(transport.Stream) catch {
+            plain.close(self.io);
+            _ = self.active_connections.fetchSub(1, .monotonic);
+            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+            return null;
         };
+        stream.* = transport.Stream.initPlain(
+            self.io,
+            plain,
+            self.config.network.write_timeout_seconds,
+        );
+        var retained = false;
+        defer if (!retained) self.destroyConnection(stream);
+        if (self.config.tracker_tcp.tls) |tls_config| {
+            {
+                var active = self.active_tls_handshakes.load(.monotonic);
+                while (active < tls_config.max_concurrent_handshakes) {
+                    if (self.active_tls_handshakes.cmpxchgWeak(
+                        active,
+                        active + 1,
+                        .monotonic,
+                        .monotonic,
+                    )) |observed| {
+                        active = observed;
+                    } else break;
+                } else {
+                    _ = self.metrics.connection_rejected.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    _ = self.metrics.tls_handshake_rejected.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    return null;
+                }
+                defer _ = self.active_tls_handshakes.fetchSub(1, .monotonic);
+                plain.setReceiveTimeout(
+                    tls_config.handshake_timeout_seconds,
+                ) catch return null;
+                {
+                    self.tls_gate.lockSharedUncancelable(self.io);
+                    defer self.tls_gate.unlockShared(self.io);
+                    const tls_server = self.tls_server orelse return null;
+                    stream.prepareTls(tls_server) catch |err| {
+                        _ = self.metrics.tls_handshake_failures.fetchAdd(
+                            1,
+                            .monotonic,
+                        );
+                        log.err(
+                            "TLS session setup failed: {s}: {s}",
+                            .{ @errorName(err), stream.tlsError() },
+                        );
+                        _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
+                        return null;
+                    };
+                }
+                stream.handshakeTls() catch |err| {
+                    _ = self.metrics.tls_handshake_failures.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    log.debug(
+                        "TLS handshake ended: {s}: {s}",
+                        .{ @errorName(err), stream.tlsError() },
+                    );
+                    _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
+                    return null;
+                };
+                _ = self.metrics.tls_handshakes.fetchAdd(1, .monotonic);
+            }
+            plain.setReceiveTimeout(
+                self.config.network.header_timeout_seconds,
+            ) catch return null;
+        }
+        retained = true;
+        return stream;
+    }
+
+    fn httpWorkerTask(
+        self: *Server,
+        worker_index: usize,
+    ) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        while (true) {
+            const stream = self.connection_queue.?.getOne(
+                self.io,
+            ) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => return,
+            };
+            self.processConnection(stream, worker_index);
+        }
+    }
+
+    fn processConnection(
+        self: *Server,
+        stream: *transport.Stream,
+        worker_index: usize,
+    ) void {
+        defer self.destroyConnection(stream);
+        self.handleConnection(stream, worker_index) catch |err| {
+            _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
+            if (stream.tlsError().len != 0) {
+                log.debug(
+                    "HTTP connection ended: {s}: {s}",
+                    .{ @errorName(err), stream.tlsError() },
+                );
+            } else {
+                log.debug("HTTP connection ended: {s}", .{@errorName(err)});
+            }
+        };
+    }
+
+    fn destroyConnection(self: *Server, stream: *transport.Stream) void {
+        stream.close(self.io);
+        self.allocator.destroy(stream);
+        _ = self.active_connections.fetchSub(1, .monotonic);
     }
 
     fn reserveConnection(self: *Server) bool {
@@ -223,8 +678,11 @@ pub const Server = struct {
         return false;
     }
 
-    fn handleConnection(self: *Server, stream: listener.TcpStream) !void {
-        defer stream.close(self.io);
+    fn handleConnection(
+        self: *Server,
+        stream: *transport.Stream,
+        worker_index: usize,
+    ) !void {
         _ = self.metrics.http_requests.fetchAdd(1, .monotonic);
 
         var request_buffer: [8192]u8 = undefined;
@@ -237,54 +695,80 @@ pub const Server = struct {
         }
         const end = std.mem.indexOf(u8, request_buffer[0..request_len], "\r\n\r\n").? + 4;
         if (request_len != end)
-            return self.sendHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
-        const source = address_boundary.fromSocket(stream.source_address);
+            return self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
+        const source = address_boundary.fromSocket(stream.sourceAddress());
         if (self.rate_limiter) |limiter| {
             if (!limiter.allow(source, nowSeconds(self.io))) {
                 _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
-                return self.sendHttp(stream, "429 Too Many Requests", "text/plain", "rate limited\n");
+                return self.sendTrackerHttp(stream, "429 Too Many Requests", "text/plain", "rate limited\n");
             }
         }
         const request = http.parseHead(request_buffer[0..end]) catch {
-            return self.sendHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
+            return self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
         };
 
         switch (request) {
             .announce => |announce_request| {
                 _ = self.metrics.http_announces.fetchAdd(1, .monotonic);
-                try self.handleHttpAnnounce(stream, source, announce_request);
+                try self.handleHttpAnnounce(
+                    stream,
+                    source,
+                    announce_request,
+                    worker_index,
+                );
             },
             .scrape => |scrape_request| {
                 _ = self.metrics.http_scrapes.fetchAdd(1, .monotonic);
-                try self.handleHttpScrape(stream, scrape_request);
+                try self.handleHttpScrape(stream, source, scrape_request);
             },
-            .health, .metrics => try self.sendHttp(stream, "404 Not Found", "text/plain", "not found\n"),
+            .health, .metrics => try self.sendTrackerHttp(stream, "404 Not Found", "text/plain", "not found\n"),
         }
-    }
-
-    fn requestClass(self: *Server, route: http.RouteClass) ?types.RequestClass {
-        return switch (route) {
-            .public => .public,
-            .private => |token| if (self.policy.authenticateLocked(token)) |principal|
-                .{ .private = principal }
-            else
-                null,
-        };
     }
 
     fn handleHttpAnnounce(
         self: *Server,
-        stream: listener.TcpStream,
+        stream: *transport.Stream,
         source: types.IpAddress,
         parsed: http.Announce,
+        worker_index: usize,
     ) !void {
         var result: types.AnnounceResult = .{};
+        var leech_restricted = false;
+        var probe_target: ?reachability.Target = null;
         {
-            if (self.config.private.enabled) self.policy.lockShared();
-            defer if (self.config.private.enabled) self.policy.unlockShared();
-            const class = self.requestClass(parsed.route_class) orelse
+            self.policy.lockShared();
+            defer self.policy.unlockShared();
+            const identity: ?policy_mod.Policy.TrackerIdentity =
+                switch (parsed.route_class) {
+                    .public => null,
+                    .private => |token| if (!self.control_ready.load(.acquire))
+                        return self.sendTrackerFailure(
+                            stream,
+                            "request unavailable",
+                        )
+                    else
+                        self.policy.identifyHttpLocked(token) orelse
+                            return self.sendTrackerFailure(
+                                stream,
+                                "request unavailable",
+                            ),
+                };
+            const decision = self.policy.decideLocked(identity, .{
+                .source = source,
+                .torrent = parsed.info_hash,
+                .peer_id = parsed.peer_id,
+                .user_agent = parsed.user_agent,
+                .stopped = parsed.event == .stopped,
+            });
+            if (!decision.allowed)
                 return self.sendTrackerFailure(stream, "request unavailable");
-            self.store.announce(.{
+            leech_restricted = decision.leech_restricted and
+                parsed.left != 0 and parsed.event != .stopped;
+            const class: types.RequestClass = if (identity) |value|
+                .{ .private = value.principal }
+            else
+                .public;
+            const announce_request: types.AnnounceRequest = .{
                 .info_hash = parsed.info_hash,
                 .peer_id = parsed.peer_id,
                 .source = source,
@@ -294,39 +778,189 @@ pub const Server = struct {
                 .downloaded = parsed.downloaded,
                 .uploaded = parsed.uploaded,
                 .key = parsed.key,
-                .numwant = parsed.numwant,
+                .key_present = parsed.key_present,
+                .numwant = if (leech_restricted) 0 else parsed.numwant,
                 .request_class = class,
+                .principal_limits = if (identity) |value|
+                    self.policy.applyHeuristicThrottleLocked(
+                        value.limits,
+                        decision.throttle,
+                    )
+                else
+                    .{},
+                .quarantine_new_endpoints = decision.quarantine,
                 .response_mode = .mixed,
+                .visible = !leech_restricted,
                 .now_seconds = nowSeconds(self.io),
-            }, &result) catch |err| {
-                if (err == error.CapacityExceeded)
-                    _ = self.metrics.capacity_rejected.fetchAdd(1, .monotonic);
-                return self.sendTrackerFailure(stream, "request unavailable");
             };
+            if (identity != null and self.accounting != null) {
+                const private_identity = identity.?;
+                const pipeline = self.accounting.?;
+                const context = self.policy.accountingContextLocked(
+                    private_identity,
+                    parsed.info_hash,
+                ) orelse return self.sendTrackerFailure(
+                    stream,
+                    "request unavailable",
+                );
+                var reservation_optional = (if (parsed.event == .stopped)
+                    pipeline.reserveCleanup(worker_index)
+                else
+                    pipeline.reserve(worker_index)) catch
+                    return self.sendTrackerFailure(
+                        stream,
+                        "request unavailable",
+                    );
+                if (reservation_optional == null and
+                    parsed.event != .stopped)
+                    return self.sendTrackerFailure(
+                        stream,
+                        "request unavailable",
+                    );
+                var transition: ?store_mod.AnnounceTransition = null;
+                self.store.announceWithTransition(
+                    announce_request,
+                    &result,
+                    &transition,
+                ) catch |err| {
+                    if (reservation_optional) |*reservation| {
+                        if (!self.publishRejectedAccountingEvidence(
+                            reservation,
+                            announce_request,
+                            context.credential_id,
+                            context.torrent_id,
+                            context.policy_generation,
+                            err,
+                        ))
+                            reservation.cancel();
+                    }
+                    self.recordStoreRejection(err);
+                    return self.sendTrackerFailure(
+                        stream,
+                        "request unavailable",
+                    );
+                };
+                if (reservation_optional == null and transition != null)
+                    _ = pipeline.unpersisted_stops_total.fetchAdd(
+                        1,
+                        .release,
+                    );
+                if (reservation_optional) |*reservation| {
+                    if (transition) |accepted| {
+                        const observation =
+                            accounting_observation.Observation.fromTransition(
+                                .{
+                                    .observation_id = reservation.observation_id,
+                                    .transition = accepted,
+                                    .request = announce_request,
+                                    .credential_id = context.credential_id,
+                                    .torrent_id = context.torrent_id,
+                                    .observed_wall_seconds = realNowSeconds(self.io),
+                                    .policy_generation = context.policy_generation,
+                                    .upload_multiplier_bp = context.upload_multiplier_bp,
+                                    .download_multiplier_bp = context.download_multiplier_bp,
+                                    .client_classification = if (decision.warn)
+                                        .warned
+                                    else
+                                        .none,
+                                    .hold_credit = decision.hold_credit,
+                                    .fingerprint_secret = pipeline.fingerprint_secret,
+                                },
+                            ) catch unreachable;
+                        reservation.publish(observation);
+                    } else {
+                        reservation.cancel();
+                    }
+                }
+                if (self.reachability != null and
+                    parsed.event != .stopped)
+                    probe_target = reachability.Target.fromObservedSource(
+                        source,
+                        parsed.port,
+                        private_identity.principal.id,
+                        context.torrent_id,
+                        realNowSeconds(self.io),
+                    ) catch null;
+            } else {
+                self.store.announce(
+                    announce_request,
+                    &result,
+                ) catch |err| {
+                    self.recordStoreRejection(err);
+                    return self.sendTrackerFailure(
+                        stream,
+                        "request unavailable",
+                    );
+                };
+            }
         }
+        if (probe_target) |target|
+            _ = self.reachability.?.enqueue(
+                worker_index,
+                target,
+                nowSeconds(self.io),
+            );
+        if (leech_restricted)
+            return self.sendTrackerFailure(stream, "leeching disabled");
         var body_buffer: [8192]u8 = undefined;
         const body = try bencode.announce(&body_buffer, &result);
-        try self.sendHttp(stream, "200 OK", "text/plain", body);
+        try self.sendTrackerHttp(stream, "200 OK", "text/plain", body);
     }
 
     fn handleHttpScrape(
         self: *Server,
-        stream: listener.TcpStream,
+        stream: *transport.Stream,
+        source: types.IpAddress,
         parsed: http.Scrape,
     ) !void {
         var stats: [http.max_scrape_hashes]?types.ScrapeStats = @splat(null);
         {
-            if (self.config.private.enabled) self.policy.lockShared();
-            defer if (self.config.private.enabled) self.policy.unlockShared();
-            const class = self.requestClass(parsed.route_class) orelse
+            self.policy.lockShared();
+            defer self.policy.unlockShared();
+            const identity: ?policy_mod.Policy.TrackerIdentity =
+                switch (parsed.route_class) {
+                    .public => null,
+                    .private => |token| if (!self.control_ready.load(.acquire))
+                        return self.sendTrackerFailure(
+                            stream,
+                            "request unavailable",
+                        )
+                    else
+                        self.policy.identifyHttpLocked(token) orelse
+                            return self.sendTrackerFailure(
+                                stream,
+                                "request unavailable",
+                            ),
+                };
+            const overall_decision = self.policy.decideLocked(identity, .{
+                .source = source,
+                .user_agent = parsed.user_agent,
+            });
+            if (!overall_decision.allowed or
+                overall_decision.leech_restricted)
                 return self.sendTrackerFailure(stream, "request unavailable");
+            const class: types.RequestClass = if (identity) |value|
+                .{ .private = value.principal }
+            else
+                .public;
             if (parsed.full) {
-                if (class != .public or !self.config.tracker.full_scrape.enabled)
+                if (class != .public or
+                    !self.config.tracker.full_scrape.enabled or
+                    self.policy.hasTorrentBansLocked())
                     return self.sendTrackerFailure(stream, "request unavailable");
                 return self.handleFullScrape(stream);
             }
             for (parsed.hashes[0..parsed.hashes_len], 0..) |hash, i| {
-                stats[i] = self.store.scrape(hash, class);
+                const decision = self.policy.decideLocked(identity, .{
+                    .source = source,
+                    .torrent = hash,
+                    .user_agent = parsed.user_agent,
+                });
+                stats[i] = if (decision.allowed and
+                    !decision.leech_restricted)
+                    self.store.scrape(hash, class)
+                else
+                    null;
             }
         }
         var body_buffer: [32 * 1024]u8 = undefined;
@@ -335,16 +969,16 @@ pub const Server = struct {
             parsed.hashes[0..parsed.hashes_len],
             stats[0..parsed.hashes_len],
         );
-        try self.sendHttp(stream, "200 OK", "text/plain", body);
+        try self.sendTrackerHttp(stream, "200 OK", "text/plain", body);
     }
 
-    fn handleFullScrape(self: *Server, stream: listener.TcpStream) !void {
+    fn handleFullScrape(self: *Server, stream: *transport.Stream) !void {
         var future = self.io.concurrent(fullScrapeWorker, .{ self, stream }) catch
             return self.sendTrackerFailure(stream, "request unavailable");
         return try future.await(self.io);
     }
 
-    fn fullScrapeWorker(self: *Server, stream: listener.TcpStream) !void {
+    fn fullScrapeWorker(self: *Server, stream: *transport.Stream) !void {
         var active = self.active_full_scrapes.load(.monotonic);
         while (active < self.config.tracker.full_scrape.max_concurrent) {
             if (self.active_full_scrapes.cmpxchgWeak(
@@ -430,15 +1064,15 @@ pub const Server = struct {
         try self.writeBeforeDeadline(stream, write_deadline, suffix);
     }
 
-    fn sendTrackerFailure(self: *Server, stream: listener.TcpStream, reason: []const u8) !void {
+    fn sendTrackerFailure(self: *Server, stream: *transport.Stream, reason: []const u8) !void {
         var body_buffer: [256]u8 = undefined;
         const body = try bencode.failure(&body_buffer, reason);
-        try self.sendHttp(stream, "200 OK", "text/plain", body);
+        try self.sendTrackerHttp(stream, "200 OK", "text/plain", body);
     }
 
-    fn sendHttp(
+    fn sendTrackerHttp(
         self: *Server,
-        stream: listener.TcpStream,
+        stream: *transport.Stream,
         status: []const u8,
         content_type: []const u8,
         body: []const u8,
@@ -458,7 +1092,7 @@ pub const Server = struct {
 
     fn writeBeforeDeadline(
         self: *Server,
-        stream: listener.TcpStream,
+        stream: *transport.Stream,
         deadline: std.Io.Timestamp,
         bytes: []const u8,
     ) !void {
@@ -467,7 +1101,11 @@ pub const Server = struct {
         try stream.writeAll(self.io, bytes, deadline);
     }
 
-    fn udpTask(self: *Server, socket: listener.UdpSocket) std.Io.Cancelable!void {
+    fn udpTask(
+        self: *Server,
+        socket: listener.UdpSocket,
+        worker_index: usize,
+    ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         var packet_buffer: [2048]u8 = undefined;
         while (!self.stopping.load(.acquire)) {
@@ -487,7 +1125,12 @@ pub const Server = struct {
                 _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
                 continue;
             }
-            self.handleUdp(socket, incoming.from, incoming.data) catch {
+            self.handleUdp(
+                socket,
+                incoming.from,
+                incoming.data,
+                worker_index,
+            ) catch {
                 _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
             };
         }
@@ -498,6 +1141,7 @@ pub const Server = struct {
         socket: listener.UdpSocket,
         source_socket: std.Io.net.IpAddress,
         packet: []const u8,
+        worker_index: usize,
     ) !void {
         const source = address_boundary.fromSocket(source_socket);
         const now = nowSeconds(self.io);
@@ -510,7 +1154,7 @@ pub const Server = struct {
         const source_port = address_boundary.sourcePort(source_socket);
         const destination = address_boundary.toSocket(source, source_port);
         const request = try udp.parse(packet);
-        var output: [1472]u8 = undefined;
+        var output: [udp.max_response_datagram]u8 = undefined;
 
         switch (request) {
             .connect => |connect| {
@@ -530,16 +1174,18 @@ pub const Server = struct {
                     now,
                 )) return;
                 const family = source.family();
-                const family_max: u16 = if (family == .v4) 200 else 66;
-                const requested: u16 = if (announce_request.numwant < 0)
-                    50
-                else
-                    @intCast(@min(@as(i32, family_max), announce_request.numwant));
+                const requested = udp.boundedNumwant(
+                    family,
+                    announce_request.numwant,
+                    self.config.tracker.max_numwant,
+                );
                 var result: types.AnnounceResult = .{};
+                var leech_restricted = false;
+                var probe_target: ?reachability.Target = null;
                 {
-                    if (self.config.private.enabled) self.policy.lockShared();
-                    defer if (self.config.private.enabled) self.policy.unlockShared();
-                    const class = self.udpRequestClass(
+                    self.policy.lockShared();
+                    defer self.policy.unlockShared();
+                    const identity = self.udpIdentity(
                         announce_request.url_data[0..announce_request.url_data_len],
                     ) orelse return self.sendUdpError(
                         socket,
@@ -547,7 +1193,29 @@ pub const Server = struct {
                         announce_request.header.transaction_id,
                         "request unavailable",
                     );
-                    self.store.announce(.{
+                    const decision = self.policy.decideLocked(
+                        if (identity.public) null else identity.private,
+                        .{
+                            .source = source,
+                            .torrent = announce_request.info_hash,
+                            .peer_id = announce_request.peer_id,
+                            .stopped = announce_request.event == .stopped,
+                        },
+                    );
+                    if (!decision.allowed) return self.sendUdpError(
+                        socket,
+                        &destination,
+                        announce_request.header.transaction_id,
+                        "request unavailable",
+                    );
+                    leech_restricted = decision.leech_restricted and
+                        announce_request.left != 0 and
+                        announce_request.event != .stopped;
+                    const class: types.RequestClass = if (identity.public)
+                        .public
+                    else
+                        .{ .private = identity.private.?.principal };
+                    const tracker_request: types.AnnounceRequest = .{
                         .info_hash = announce_request.info_hash,
                         .peer_id = announce_request.peer_id,
                         .source = source,
@@ -557,21 +1225,146 @@ pub const Server = struct {
                         .downloaded = announce_request.downloaded,
                         .uploaded = announce_request.uploaded,
                         .key = announce_request.key,
-                        .numwant = @min(requested, self.config.tracker.max_numwant),
+                        .key_present = true,
+                        .numwant = if (leech_restricted) 0 else requested,
                         .request_class = class,
+                        .principal_limits = if (identity.private) |value|
+                            self.policy.applyHeuristicThrottleLocked(
+                                value.limits,
+                                decision.throttle,
+                            )
+                        else
+                            .{},
+                        .quarantine_new_endpoints = decision.quarantine,
                         .response_mode = .same_family,
+                        .visible = !leech_restricted,
                         .now_seconds = now,
-                    }, &result) catch |err| {
-                        if (err == error.CapacityExceeded)
-                            _ = self.metrics.capacity_rejected.fetchAdd(1, .monotonic);
-                        return self.sendUdpError(
+                    };
+                    if (!identity.public and self.accounting != null) {
+                        const private_identity = identity.private.?;
+                        const pipeline = self.accounting.?;
+                        const context = self.policy.accountingContextLocked(
+                            private_identity,
+                            announce_request.info_hash,
+                        ) orelse return self.sendUdpError(
                             socket,
                             &destination,
                             announce_request.header.transaction_id,
                             "request unavailable",
                         );
-                    };
+                        var reservation_optional =
+                            (if (announce_request.event == .stopped)
+                                pipeline.reserveCleanup(worker_index)
+                            else
+                                pipeline.reserve(worker_index)) catch
+                                return self.sendUdpError(
+                                    socket,
+                                    &destination,
+                                    announce_request.header.transaction_id,
+                                    "request unavailable",
+                                );
+                        if (reservation_optional == null and
+                            announce_request.event != .stopped)
+                            return self.sendUdpError(
+                                socket,
+                                &destination,
+                                announce_request.header.transaction_id,
+                                "request unavailable",
+                            );
+                        var transition: ?store_mod.AnnounceTransition = null;
+                        self.store.announceWithTransition(
+                            tracker_request,
+                            &result,
+                            &transition,
+                        ) catch |err| {
+                            if (reservation_optional) |*reservation| {
+                                if (!self.publishRejectedAccountingEvidence(
+                                    reservation,
+                                    tracker_request,
+                                    context.credential_id,
+                                    context.torrent_id,
+                                    context.policy_generation,
+                                    err,
+                                ))
+                                    reservation.cancel();
+                            }
+                            self.recordStoreRejection(err);
+                            return self.sendUdpError(
+                                socket,
+                                &destination,
+                                announce_request.header.transaction_id,
+                                "request unavailable",
+                            );
+                        };
+                        if (reservation_optional == null and transition != null)
+                            _ = pipeline.unpersisted_stops_total.fetchAdd(
+                                1,
+                                .release,
+                            );
+                        if (reservation_optional) |*reservation| {
+                            if (transition) |accepted| {
+                                const observation =
+                                    accounting_observation.Observation.fromTransition(
+                                        .{
+                                            .observation_id = reservation.observation_id,
+                                            .transition = accepted,
+                                            .request = tracker_request,
+                                            .credential_id = context.credential_id,
+                                            .torrent_id = context.torrent_id,
+                                            .observed_wall_seconds = realNowSeconds(self.io),
+                                            .policy_generation = context.policy_generation,
+                                            .upload_multiplier_bp = context.upload_multiplier_bp,
+                                            .download_multiplier_bp = context.download_multiplier_bp,
+                                            .client_classification = if (decision.warn)
+                                                .warned
+                                            else
+                                                .none,
+                                            .hold_credit = decision.hold_credit,
+                                            .fingerprint_secret = pipeline.fingerprint_secret,
+                                        },
+                                    ) catch unreachable;
+                                reservation.publish(observation);
+                            } else {
+                                reservation.cancel();
+                            }
+                        }
+                        if (self.reachability != null and
+                            announce_request.event != .stopped)
+                            probe_target =
+                                reachability.Target.fromObservedSource(
+                                    source,
+                                    announce_request.port,
+                                    private_identity.principal.id,
+                                    context.torrent_id,
+                                    realNowSeconds(self.io),
+                                ) catch null;
+                    } else {
+                        self.store.announce(
+                            tracker_request,
+                            &result,
+                        ) catch |err| {
+                            self.recordStoreRejection(err);
+                            return self.sendUdpError(
+                                socket,
+                                &destination,
+                                announce_request.header.transaction_id,
+                                "request unavailable",
+                            );
+                        };
+                    }
                 }
+                if (probe_target) |target|
+                    _ = self.reachability.?.enqueue(
+                        worker_index,
+                        target,
+                        nowSeconds(self.io),
+                    );
+                if (leech_restricted) return self.sendUdpError(
+                    socket,
+                    &destination,
+                    announce_request.header.transaction_id,
+                    "leeching disabled",
+                );
                 const body = try udp.encodeAnnounce(
                     &output,
                     announce_request.header.transaction_id,
@@ -589,17 +1382,35 @@ pub const Server = struct {
                 )) return;
                 var stats: [udp.max_scrape_hashes]types.ScrapeStats = undefined;
                 {
-                    if (self.config.private.enabled) self.policy.lockShared();
-                    defer if (self.config.private.enabled) self.policy.unlockShared();
+                    self.policy.lockShared();
+                    defer self.policy.unlockShared();
+                    if (!self.policy.decideLocked(null, .{
+                        .source = source,
+                    }).allowed) return self.sendUdpError(
+                        socket,
+                        &destination,
+                        scrape_request.header.transaction_id,
+                        "request unavailable",
+                    );
                     for (
                         scrape_request.hashes[0..scrape_request.hashes_len],
                         0..,
                     ) |hash, i| {
-                        stats[i] = self.store.scrape(hash, .public) orelse .{
-                            .complete = 0,
-                            .incomplete = 0,
-                            .downloaded = 0,
-                        };
+                        stats[i] = if (self.policy.decideLocked(null, .{
+                            .source = source,
+                            .torrent = hash,
+                        }).allowed)
+                            self.store.scrape(hash, .public) orelse .{
+                                .complete = 0,
+                                .incomplete = 0,
+                                .downloaded = 0,
+                            }
+                        else
+                            .{
+                                .complete = 0,
+                                .incomplete = 0,
+                                .downloaded = 0,
+                            };
                     }
                 }
                 const body = try udp.encodeScrape(
@@ -612,13 +1423,22 @@ pub const Server = struct {
         }
     }
 
-    fn udpRequestClass(self: *Server, url_data: []const u8) ?types.RequestClass {
-        if (url_data.len == 0 or std.mem.eql(u8, url_data, "/announce")) return .public;
+    const UdpIdentity = struct {
+        public: bool,
+        private: ?policy_mod.Policy.TrackerIdentity = null,
+    };
+
+    fn udpIdentity(self: *Server, url_data: []const u8) ?UdpIdentity {
+        if (url_data.len == 0 or std.mem.eql(u8, url_data, "/announce"))
+            return .{ .public = true };
         if (!self.config.private.allow_udp_bep41_announce) return null;
         if (url_data.len != 1 + 64 + "/announce".len or url_data[0] != '/') return null;
         if (!std.mem.eql(u8, url_data[65..], "/announce")) return null;
-        const principal = self.policy.authenticateLocked(url_data[1..65]) orelse return null;
-        return .{ .private = principal };
+        if (!self.control_ready.load(.acquire)) return null;
+        const identity = self.policy.identifyUdpLocked(
+            url_data[1..65],
+        ) orelse return null;
+        return .{ .public = false, .private = identity };
     }
 
     fn sendUdpError(
@@ -631,6 +1451,72 @@ pub const Server = struct {
         var output: [256]u8 = undefined;
         const body = try udp.encodeError(&output, transaction_id, reason);
         try socket.send(self.io, destination, body);
+    }
+
+    fn recordStoreRejection(self: *Server, err: store_mod.StoreError) void {
+        switch (err) {
+            error.CapacityExceeded,
+            error.ActivityCapacityExceeded,
+            => {
+                _ = self.metrics.capacity_rejected.fetchAdd(1, .monotonic);
+            },
+            error.PrincipalSessionLimit,
+            error.PrincipalLeechTorrentLimit,
+            error.PrincipalSeedTorrentLimit,
+            error.PrincipalTorrentSessionLimit,
+            error.PrincipalSourcePrefixLimit,
+            error.PrincipalRateLimit,
+            error.PrincipalMinimumInterval,
+            => {
+                _ = self.metrics.principal_limit_rejected.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+                if (err == error.PrincipalRateLimit)
+                    _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+            },
+            else => {},
+        }
+    }
+
+    fn publishRejectedAccountingEvidence(
+        self: *Server,
+        reservation: *accounting_pipeline.Pipeline.Reservation,
+        request: types.AnnounceRequest,
+        credential_id: u64,
+        torrent_id: u64,
+        policy_generation: u64,
+        err: store_mod.StoreError,
+    ) bool {
+        const evidence = directEvidenceForStoreError(err) orelse return false;
+        const item = accounting_observation.Observation.fromRejection(.{
+            .observation_id = reservation.observation_id,
+            .request = request,
+            .credential_id = credential_id,
+            .torrent_id = torrent_id,
+            .observed_wall_seconds = realNowSeconds(self.io),
+            .policy_generation = policy_generation,
+            .evidence = evidence,
+            .fingerprint_secret = reservation.pipeline.fingerprint_secret,
+        }) catch return false;
+        reservation.publish(item);
+        return true;
+    }
+
+    fn directEvidenceForStoreError(
+        err: store_mod.StoreError,
+    ) ?accounting_observation.DirectEvidence {
+        return switch (err) {
+            error.PrincipalSessionLimit => .principal_session_limit,
+            error.PrincipalLeechTorrentLimit => .principal_leech_torrent_limit,
+            error.PrincipalSeedTorrentLimit => .principal_seed_torrent_limit,
+            error.PrincipalTorrentSessionLimit => .principal_torrent_session_limit,
+            error.PrincipalSourcePrefixLimit => .principal_source_prefix_limit,
+            error.PrincipalRateLimit => .principal_rate_limit,
+            error.PrincipalMinimumInterval => .principal_minimum_interval,
+            error.InvalidCompletion => .invalid_completion,
+            else => null,
+        };
     }
 
     fn sweepTask(self: *Server) std.Io.Cancelable!void {
@@ -657,6 +1543,105 @@ pub const Server = struct {
             previous_udp = current_udp;
             _ = self.store.expire(now, 10_000);
             if (self.rate_limiter) |limiter| _ = limiter.prune(now -| 600, 128);
+            if (self.handshake_rate_limiter) |limiter|
+                _ = limiter.prune(now -| 600, 128);
+            const wall_now = realNowSeconds(self.io);
+            if (self.management) |service| {
+                _ = service.evaluateBonusAccrual(
+                    256,
+                    wall_now,
+                    @as(u64, self.config.tracker.announce_interval_seconds) +
+                        self.config.accounting.seed_grace_seconds,
+                ) catch |err| {
+                    _ = self.metrics.reload_failure.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    log.err(
+                        "bonus accrual evaluation failed: {s}",
+                        .{@errorName(err)},
+                    );
+                };
+                _ = service.evaluateSeedObligations(
+                    256,
+                    wall_now,
+                ) catch |err| {
+                    _ = self.metrics.reload_failure.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    log.err(
+                        "seeding obligation evaluation failed: {s}",
+                        .{@errorName(err)},
+                    );
+                    continue;
+                };
+                const heuristic_evaluation =
+                    service.evaluateHeuristicResponses(
+                        256,
+                        256,
+                        wall_now,
+                    ) catch |err| {
+                        _ = self.metrics.reload_failure.fetchAdd(
+                            1,
+                            .monotonic,
+                        );
+                        log.err(
+                            "heuristic response evaluation failed: {s}",
+                            .{@errorName(err)},
+                        );
+                        continue;
+                    };
+                const evaluation = service.evaluateRatioEnforcement(
+                    256,
+                    wall_now,
+                ) catch |err| {
+                    _ = self.metrics.reload_failure.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    log.err(
+                        "ratio enforcement evaluation failed: {s}",
+                        .{@errorName(err)},
+                    );
+                    continue;
+                };
+                if (heuristic_evaluation.generation != null or
+                    evaluation.generation != null or
+                    !self.control_ready.load(.acquire))
+                {
+                    self.publishControlState() catch |err| {
+                        self.control_ready.store(false, .release);
+                        self.ready.store(false, .release);
+                        _ = self.metrics.reload_failure.fetchAdd(
+                            1,
+                            .monotonic,
+                        );
+                        log.err(
+                            "enforcement generation could not be published: {s}",
+                            .{@errorName(err)},
+                        );
+                        continue;
+                    };
+                    _ = self.metrics.reload_success.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                }
+            }
+            if (self.policy.expirationDue(wall_now)) {
+                self.publishControlState() catch |err| {
+                    self.control_ready.store(false, .release);
+                    self.ready.store(false, .release);
+                    _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
+                    log.err(
+                        "expired control generation could not be republished: {s}",
+                        .{@errorName(err)},
+                    );
+                    continue;
+                };
+                _ = self.metrics.reload_success.fetchAdd(1, .monotonic);
+            }
         }
     }
 
@@ -682,111 +1667,4359 @@ pub const Server = struct {
         }
     }
 
-    fn persistenceTask(self: *Server) std.Io.Cancelable!void {
+    fn remoteManagementHandshakeTask(
+        self: *Server,
+        management_server: *listener.TcpServer,
+        tls_server: *tls.SharedServer,
+    ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
-        while (true) {
-            try self.io.sleep(
-                .fromSeconds(@intCast(self.config.persistence.interval_seconds)),
-                .awake,
-            );
-            persistence.save(
+        const tls_config = self.config.management.tls.?;
+        while (!self.stopping.load(.acquire)) {
+            self.management_accept_mutex.lockUncancelable(self.io);
+            if (self.stopping.load(.acquire)) {
+                self.management_accept_mutex.unlock(self.io);
+                return;
+            }
+            const accepted = management_server.acceptTimeout(
                 self.io,
-                self.allocator,
-                self.store,
-                self.config.persistence.snapshot_file,
+                100,
             ) catch |err| {
-                _ = self.metrics.snapshot_failure.fetchAdd(1, .monotonic);
-                log.err("snapshot failed: {s}", .{@errorName(err)});
+                self.management_accept_mutex.unlock(self.io);
+                if (self.stopping.load(.acquire)) return;
+                if (err == error.Canceled) return error.Canceled;
+                continue;
+            };
+            self.management_accept_mutex.unlock(self.io);
+            const plain = accepted orelse continue;
+            const source = address_boundary.fromSocket(plain.source_address);
+            if (self.management_rate_limiter) |limiter|
+                if (!limiter.allow(source, nowSeconds(self.io))) {
+                    plain.close(self.io);
+                    _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+                    _ = self.metrics.management_source_rate_limited.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    continue;
+                };
+            if (!self.reserveManagementConnection()) {
+                plain.close(self.io);
+                _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+                _ = self.metrics.management_connection_rejected.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+                continue;
+            }
+            const stream = self.establishRemoteManagementConnection(
+                plain,
+                tls_config,
+                tls_server,
+            ) orelse continue;
+            self.management_connection_queue.?.putOne(
+                self.io,
+                stream,
+            ) catch |err| switch (err) {
+                error.Canceled => {
+                    self.destroyManagementConnection(stream);
+                    return error.Canceled;
+                },
+                error.Closed => {
+                    self.destroyManagementConnection(stream);
+                    return;
+                },
             };
         }
     }
 
-    fn handleAdmin(self: *Server, stream: listener.TcpStream) !void {
-        defer stream.close(self.io);
-        var request: [1024]u8 = undefined;
-        const read = try stream.read(self.io, &request);
-        const line_end = std.mem.indexOf(u8, request[0..read], "\r\n") orelse
-            return self.sendHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
-        const line = request[0..line_end];
-        if (std.mem.eql(u8, line, "GET /healthz HTTP/1.1") or
-            std.mem.eql(u8, line, "GET /healthz HTTP/1.0"))
-            return if (self.ready.load(.acquire))
-                self.sendHttp(stream, "200 OK", "text/plain", "ok\n")
-            else
-                self.sendHttp(stream, "503 Service Unavailable", "text/plain", "stopping\n");
-        if (std.mem.eql(u8, line, "GET /metrics HTTP/1.1") or
-            std.mem.eql(u8, line, "GET /metrics HTTP/1.0"))
+    fn establishRemoteManagementConnection(
+        self: *Server,
+        plain: listener.TcpStream,
+        tls_config: config_mod.Tls,
+        tls_server: *tls.SharedServer,
+    ) ?*transport.Stream {
+        plain.setReceiveTimeout(
+            tls_config.handshake_timeout_seconds,
+        ) catch {
+            plain.close(self.io);
+            _ = self.active_management_connections.fetchSub(1, .monotonic);
+            return null;
+        };
+        plain.setSendTimeout(
+            self.config.management.write_timeout_seconds,
+        ) catch {
+            plain.close(self.io);
+            _ = self.active_management_connections.fetchSub(1, .monotonic);
+            return null;
+        };
+        const stream = self.allocator.create(transport.Stream) catch {
+            plain.close(self.io);
+            _ = self.active_management_connections.fetchSub(1, .monotonic);
+            _ = self.metrics.management_connection_rejected.fetchAdd(
+                1,
+                .monotonic,
+            );
+            return null;
+        };
+        stream.* = transport.Stream.initPlain(
+            self.io,
+            plain,
+            self.config.management.write_timeout_seconds,
+        );
+        var retained = false;
+        defer if (!retained) self.destroyManagementConnection(stream);
         {
-            const peers = self.store.peer_count.load(.monotonic);
-            var body_buffer: [8192]u8 = undefined;
+            _ = self.active_management_tls_handshakes.fetchAdd(
+                1,
+                .monotonic,
+            );
+            defer _ = self.active_management_tls_handshakes.fetchSub(
+                1,
+                .monotonic,
+            );
+            stream.enableTls(tls_server) catch {
+                _ = self.metrics.management_tls_handshake_failures.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+                return null;
+            };
+            _ = self.metrics.management_tls_handshakes.fetchAdd(
+                1,
+                .monotonic,
+            );
+        }
+        plain.setReceiveTimeout(
+            self.config.management.header_timeout_seconds,
+        ) catch return null;
+        retained = true;
+        return stream;
+    }
+
+    fn remoteManagementWorkerTask(
+        self: *Server,
+    ) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        while (true) {
+            const stream = self.management_connection_queue.?.getOne(
+                self.io,
+            ) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => return,
+            };
+            self.handleManagement(stream, .remote) catch {};
+            self.destroyManagementConnection(stream);
+        }
+    }
+
+    fn destroyManagementConnection(
+        self: *Server,
+        stream: *transport.Stream,
+    ) void {
+        stream.close(self.io);
+        self.allocator.destroy(stream);
+        _ = self.active_management_connections.fetchSub(1, .monotonic);
+    }
+
+    fn drainManagementConnections(self: *Server) void {
+        const queue = self.management_connection_queue orelse return;
+        while (true) {
+            var streams: [1]*transport.Stream = undefined;
+            const received = queue.getUncancelable(
+                self.io,
+                &streams,
+                0,
+            ) catch return;
+            if (received == 0) return;
+            self.destroyManagementConnection(streams[0]);
+        }
+    }
+
+    fn reserveManagementConnection(self: *Server) bool {
+        var active = self.active_management_connections.load(.monotonic);
+        while (active < self.config.management.max_connections) {
+            if (self.active_management_connections.cmpxchgWeak(
+                active,
+                active + 1,
+                .monotonic,
+                .monotonic,
+            )) |observed| {
+                active = observed;
+            } else return true;
+        }
+        return false;
+    }
+
+    fn handleAdmin(self: *Server, plain: listener.TcpStream) !void {
+        var stream = transport.Stream.initPlain(
+            self.io,
+            plain,
+            self.config.network.write_timeout_seconds,
+        );
+        defer stream.close(self.io);
+        return self.handleManagement(&stream, .local);
+    }
+
+    fn handleManagement(
+        self: *Server,
+        stream: *transport.Stream,
+        origin: ManagementOrigin,
+    ) !void {
+        if (origin == .remote)
+            _ = self.metrics.management_requests.fetchAdd(1, .monotonic);
+        var bytes: [management_protocol.max_request_bytes]u8 = undefined;
+        var used: usize = 0;
+        var required: ?usize = null;
+        while (required == null or used < required.?) {
+            if (used == bytes.len)
+                return self.sendManagementError(
+                    stream,
+                    "413 Payload Too Large",
+                    "request_too_large",
+                );
+            const amount = stream.read(self.io, bytes[used..]) catch
+                return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "malformed_request",
+                );
+            if (amount == 0)
+                return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "incomplete_request",
+                );
+            used += amount;
+            if (required == null) {
+                const state = management_protocol.requiredLength(
+                    bytes[0..used],
+                ) catch return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "malformed_request",
+                );
+                if (state) |complete| required = complete.total_length;
+            }
+            if (required) |total| {
+                if (used > total)
+                    return self.sendManagementError(
+                        stream,
+                        "400 Bad Request",
+                        "trailing_request_data",
+                    );
+            }
+        }
+        const request = management_protocol.parse(bytes[0..used]) catch
+            return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "malformed_request",
+            );
+        if (!std.mem.startsWith(u8, request.path, "/admin/v1/"))
+            return self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "not_found",
+            );
+        const token = management_protocol.bearerToken(
+            request.authorization,
+        ) orelse {
+            if (origin == .remote)
+                _ = self.metrics.management_auth_failures.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+            return self.sendManagementError(
+                stream,
+                "401 Unauthorized",
+                "unauthenticated",
+            );
+        };
+        const service = self.management orelse
+            return self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "management_unavailable",
+            );
+        var principal = (service.authenticate(
+            token,
+            realNowSeconds(self.io),
+        ) catch null) orelse {
+            if (origin == .remote)
+                _ = self.metrics.management_auth_failures.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+            return self.sendManagementError(
+                stream,
+                "401 Unauthorized",
+                "unauthenticated",
+            );
+        };
+        if (origin == .remote) {
+            if (self.management_principal_rate_limiter) |limiter|
+                if (!limiter.allowPrincipal(
+                    @intCast(principal.token_id),
+                    nowSeconds(self.io),
+                )) {
+                    _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+                    _ = self.metrics.management_principal_rate_limited.fetchAdd(
+                        1,
+                        .monotonic,
+                    );
+                    return self.sendManagementError(
+                        stream,
+                        "429 Too Many Requests",
+                        "rate_limited",
+                    );
+                };
+            principal.remote_fingerprint = fingerprintManagementSource(
+                token,
+                address_boundary.fromSocket(stream.sourceAddress()),
+            );
+        }
+        if (request.method == .post and
+            (std.mem.eql(
+                u8,
+                request.path,
+                "/admin/v1/shutdown",
+            ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/reload",
+                )))
+        {
+            return self.handleServiceAction(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and
+            std.mem.eql(u8, request.path, "/admin/v1/tls-reload"))
+        {
+            return self.handleTlsReload(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and
+            (std.mem.eql(u8, request.path, "/admin/v1/bans") or
+                std.mem.eql(u8, request.path, "/admin/v1/ban-remove") or
+                std.mem.eql(u8, request.path, "/admin/v1/client-rules") or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/client-rule-remove",
+                )))
+        {
+            return self.handleAccessPolicyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and
+            (std.mem.eql(u8, request.path, "/admin/v1/admins") or
+                std.mem.eql(u8, request.path, "/admin/v1/admin-state") or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/admin-token-issue",
+                ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/admin-token-revoke",
+                ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/admin-token-rotate",
+                )))
+        {
+            return self.handleAdminMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and
+            std.mem.eql(u8, request.path, "/admin/v1/users"))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const AddUserBody = struct {
+                name: []const u8,
+                issue_http_passkey: bool = false,
+            };
+            const parsed = std.json.parseFromSlice(
+                AddUserBody,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.addUser(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.name,
+                parsed.value.issue_http_passkey,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.InvalidDisplayName => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_user_name",
+                ),
+                error.DatabaseConstraintOrWriteFailed => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "user_already_exists",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            self.publishControlState() catch |err| {
+                self.control_ready.store(false, .release);
+                self.ready.store(false, .release);
+                log.err(
+                    "committed management generation could not be published: {s}",
+                    .{@errorName(err)},
+                );
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "publication_failed",
+                );
+            };
+            return self.sendHttp(
+                stream,
+                if (response.status == 201) "201 Created" else "200 OK",
+                "application/json",
+                response.json,
+            );
+        }
+        if (request.method == .post and
+            std.mem.eql(u8, request.path, "/admin/v1/user-passkeys"))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const IssueBody = struct {
+                user: []const u8,
+                channel: management_service.CredentialChannel,
+            };
+            const parsed = std.json.parseFromSlice(
+                IssueBody,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.issuePasskey(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.user,
+                parsed.value.channel,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.UserNotFoundOrDisabled => return self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found_or_disabled",
+                ),
+                error.LiveCredentialLimitReached => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "live_credential_limit_reached",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            self.publishControlState() catch |err| {
+                self.control_ready.store(false, .release);
+                self.ready.store(false, .release);
+                log.err(
+                    "committed management generation could not be published: {s}",
+                    .{@errorName(err)},
+                );
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "publication_failed",
+                );
+            };
+            return self.sendHttp(
+                stream,
+                if (response.status == 201) "201 Created" else "200 OK",
+                "application/json",
+                response.json,
+            );
+        }
+        if (request.method == .post and
+            std.mem.eql(
+                u8,
+                request.path,
+                "/admin/v1/user-passkey-rotate",
+            ))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const Body = struct {
+                user: []const u8,
+                channel: management_service.CredentialChannel,
+                grace_seconds: u64,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.rotatePasskey(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.user,
+                parsed.value.channel,
+                parsed.value.grace_seconds,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.UserNotFoundOrDisabled => return self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found_or_disabled",
+                ),
+                error.InvalidCredentialGrace,
+                error.TimestampOverflow,
+                => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_grace",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (request.method == .post and
+            std.mem.eql(
+                u8,
+                request.path,
+                "/admin/v1/user-passkey-expire",
+            ))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const Body = struct {
+                credential_id: u64,
+                expires_in_seconds: u64,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.expirePasskey(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.credential_id,
+                parsed.value.expires_in_seconds,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.CredentialNotFound => return self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "credential_not_found",
+                ),
+                error.InvalidCredentialId,
+                error.InvalidExpiration,
+                => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_credential_expiry",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (request.method == .post and
+            std.mem.eql(
+                u8,
+                request.path,
+                "/admin/v1/user-passkey-revoke",
+            ))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const Body = struct { credential_id: u64 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.revokePasskey(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.credential_id,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.CredentialNotFound => return self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "credential_not_found",
+                ),
+                error.InvalidCredentialId => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_credential_id",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (request.method == .post and
+            std.mem.eql(u8, request.path, "/admin/v1/user-state"))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const StateBody = struct {
+                user: []const u8,
+                state: management_service.ManagedUserState,
+            };
+            const parsed = std.json.parseFromSlice(
+                StateBody,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.setUserState(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.user,
+                parsed.value.state,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.UserNotFound => return self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            self.publishControlState() catch |err| {
+                self.control_ready.store(false, .release);
+                self.ready.store(false, .release);
+                log.err(
+                    "committed management generation could not be published: {s}",
+                    .{@errorName(err)},
+                );
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "publication_failed",
+                );
+            };
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                response.json,
+            );
+        }
+        if (request.method == .post and
+            (std.mem.eql(u8, request.path, "/admin/v1/groups") or
+                std.mem.eql(u8, request.path, "/admin/v1/user-groups")))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = if (std.mem.eql(
+                u8,
+                request.path,
+                "/admin/v1/groups",
+            )) group: {
+                const Body = struct { name: []const u8 };
+                const parsed = std.json.parseFromSlice(
+                    Body,
+                    self.allocator,
+                    request.body,
+                    .{
+                        .ignore_unknown_fields = false,
+                        .duplicate_field_behavior = .@"error",
+                    },
+                ) catch return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "invalid_json",
+                );
+                defer parsed.deinit();
+                break :group service.addGroup(
+                    principal,
+                    request_id,
+                    request_digest,
+                    parsed.value.name,
+                    realNowSeconds(self.io),
+                ) catch |err| switch (err) {
+                    error.IdempotencyConflict => return self.sendManagementError(
+                        stream,
+                        "409 Conflict",
+                        "idempotency_conflict",
+                    ),
+                    error.ActiveGroupLimitReached => return self.sendManagementError(
+                        stream,
+                        "409 Conflict",
+                        "active_group_limit_reached",
+                    ),
+                    error.DatabaseConstraintOrWriteFailed => return self.sendManagementError(
+                        stream,
+                        "409 Conflict",
+                        "group_already_exists",
+                    ),
+                    else => return self.sendManagementError(
+                        stream,
+                        "503 Service Unavailable",
+                        "mutation_failed",
+                    ),
+                };
+            } else membership: {
+                const Body = struct {
+                    user: []const u8,
+                    group: []const u8,
+                    action: management_service.MembershipAction,
+                };
+                const parsed = std.json.parseFromSlice(
+                    Body,
+                    self.allocator,
+                    request.body,
+                    .{
+                        .ignore_unknown_fields = false,
+                        .duplicate_field_behavior = .@"error",
+                    },
+                ) catch return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "invalid_json",
+                );
+                defer parsed.deinit();
+                break :membership service.setUserGroup(
+                    principal,
+                    request_id,
+                    request_digest,
+                    parsed.value.user,
+                    parsed.value.group,
+                    parsed.value.action,
+                    realNowSeconds(self.io),
+                ) catch |err| switch (err) {
+                    error.IdempotencyConflict => return self.sendManagementError(
+                        stream,
+                        "409 Conflict",
+                        "idempotency_conflict",
+                    ),
+                    error.NamedObjectNotFound => return self.sendManagementError(
+                        stream,
+                        "404 Not Found",
+                        "user_or_group_not_found",
+                    ),
+                    error.DatabaseConstraintOrWriteFailed => return self.sendManagementError(
+                        stream,
+                        "409 Conflict",
+                        "membership_already_exists",
+                    ),
+                    else => return self.sendManagementError(
+                        stream,
+                        "503 Service Unavailable",
+                        "mutation_failed",
+                    ),
+                };
+            };
+            defer response.deinit();
+            self.publishControlState() catch |err| {
+                self.control_ready.store(false, .release);
+                self.ready.store(false, .release);
+                log.err(
+                    "committed management generation could not be published: {s}",
+                    .{@errorName(err)},
+                );
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "publication_failed",
+                );
+            };
+            return self.sendHttp(
+                stream,
+                if (response.status == 201) "201 Created" else "200 OK",
+                "application/json",
+                response.json,
+            );
+        }
+        if (request.method == .post and
+            std.mem.eql(u8, request.path, "/admin/v1/group-delete"))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const Body = struct { name: []const u8 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.deleteGroup(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.name,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.NamedObjectNotFound => return self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "group_not_found",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (request.method == .post and
+            std.mem.eql(u8, request.path, "/admin/v1/settings"))
+        {
+            const request_id = request.idempotency_key orelse
+                return self.sendManagementError(
+                    stream,
+                    "428 Precondition Required",
+                    "idempotency_key_required",
+                );
+            const Body = struct {
+                key: []const u8,
+                value: []const u8,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var request_digest: [32]u8 = undefined;
+            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            request_hasher.update("POST\x00");
+            request_hasher.update(request.path);
+            request_hasher.update("\x00");
+            request_hasher.update(request.body);
+            request_hasher.final(&request_digest);
+            var response = service.setSetting(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.key,
+                parsed.value.value,
+                realNowSeconds(self.io),
+            ) catch |err| switch (err) {
+                error.IdempotencyConflict => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "idempotency_conflict",
+                ),
+                error.InvalidSetting => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_setting",
+                ),
+                else => return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "mutation_failed",
+                ),
+            };
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (request.method == .post and
+            (std.mem.eql(u8, request.path, "/admin/v1/torrents") or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/torrent-access",
+                ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/torrent-groups",
+                ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/torrent-multipliers",
+                ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/torrent-seed-policy",
+                ) or
+                std.mem.eql(
+                    u8,
+                    request.path,
+                    "/admin/v1/torrent-remove",
+                )))
+        {
+            return self.handleTorrentMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/accounting/adjust",
+        )) {
+            return self.handleAccountingAdjustment(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/ratio-policy",
+        )) {
+            return self.handleRatioPolicyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/user-limits",
+        )) {
+            return self.handlePrincipalLimitsMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/anomaly-policy",
+        )) {
+            return self.handleAnomalyPolicyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/heuristic-policy",
+        )) {
+            return self.handleHeuristicPolicyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/anomaly-kind-policy",
+        )) {
+            return self.handleAnomalyKindPolicyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/anomalies",
+        )) {
+            return self.handleAnomalyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/held-credits/restore",
+        )) {
+            return self.handleHeldCreditRestore(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/hit-and-run",
+        )) {
+            return self.handleObligationMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/bonus",
+        )) {
+            return self.handleBonusMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method == .post and std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/bonus-policy",
+        )) {
+            return self.handleBonusPolicyMutation(
+                stream,
+                service,
+                principal,
+                &request,
+            );
+        }
+        if (request.method != .get)
+            return self.sendManagementError(
+                stream,
+                "405 Method Not Allowed",
+                "method_not_allowed",
+            );
+
+        if (std.mem.eql(u8, request.path, "/admin/v1/whoami")) {
+            var body_buffer: [512]u8 = undefined;
+            const body = try std.fmt.bufPrint(
+                &body_buffer,
+                "{{\"ok\":true,\"admin\":{{\"id\":{d},\"name\":\"{s}\"}},\"token_id\":{d}}}",
+                .{ principal.admin_id, principal.name(), principal.token_id },
+            );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/admins")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listAdmins(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/admin-tokens")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listAdminTokens(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/users")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listUsers(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/ratio-policy")) {
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showRatioPolicy(
+                null,
+                &body_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "query_failed",
+            );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/user-limits")) {
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showPrincipalLimits(
+                null,
+                &body_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "query_failed",
+            );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/anomaly-policy")) {
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showAnomalyPolicy(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/heuristic-policy")) {
+            var body_buffer: [32 * 1024]u8 = undefined;
+            const body = service.showHeuristicPolicy(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/anomalies")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listAnomalies(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const anomaly_prefix = "/admin/v1/anomalies/";
+        if (std.mem.startsWith(u8, request.path, anomaly_prefix)) {
+            const id = std.fmt.parseInt(
+                i64,
+                request.path[anomaly_prefix.len..],
+                10,
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_anomaly_identifier",
+            );
+            var body_buffer: [16 * 1024]u8 = undefined;
+            const body = service.showAnomaly(id, &body_buffer) catch |err|
+                return switch (err) {
+                    error.InvalidAnomalyIdentifier => self.sendManagementError(
+                        stream,
+                        "400 Bad Request",
+                        "invalid_anomaly_identifier",
+                    ),
+                    error.AnomalyNotFound => self.sendManagementError(
+                        stream,
+                        "404 Not Found",
+                        "anomaly_not_found",
+                    ),
+                    else => self.sendManagementError(
+                        stream,
+                        "503 Service Unavailable",
+                        "query_failed",
+                    ),
+                };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/held-credits")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listHeldCredits(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/bonus-policy")) {
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showBonusPolicy(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const ratio_user_prefix = "/admin/v1/ratio-policy/users/";
+        if (std.mem.startsWith(u8, request.path, ratio_user_prefix)) {
+            var identifier_buffer: [128]u8 = undefined;
+            const identifier = decodeManagementPathSegment(
+                request.path[ratio_user_prefix.len..],
+                &identifier_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_user_identifier",
+            );
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showRatioPolicy(
+                identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidUserIdentifier => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_user_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const limits_user_prefix = "/admin/v1/user-limits/users/";
+        if (std.mem.startsWith(u8, request.path, limits_user_prefix)) {
+            var identifier_buffer: [128]u8 = undefined;
+            const identifier = decodeManagementPathSegment(
+                request.path[limits_user_prefix.len..],
+                &identifier_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_user_identifier",
+            );
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showPrincipalLimits(
+                identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidUserIdentifier => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_user_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const bonus_user_prefix = "/admin/v1/bonus/users/";
+        if (std.mem.startsWith(u8, request.path, bonus_user_prefix)) {
+            var identifier_buffer: [128]u8 = undefined;
+            const identifier = decodeManagementPathSegment(
+                request.path[bonus_user_prefix.len..],
+                &identifier_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_user_identifier",
+            );
+            var body_buffer: [4096]u8 = undefined;
+            const body = service.showBonus(
+                identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidUserIdentifier => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_user_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const accounting_user_torrent_prefix =
+            "/admin/v1/accounting/user-torrents/";
+        if (std.mem.startsWith(
+            u8,
+            request.path,
+            accounting_user_torrent_prefix,
+        )) {
+            const identifiers =
+                request.path[accounting_user_torrent_prefix.len..];
+            const separator = std.mem.findScalar(u8, identifiers, '/') orelse
+                return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "invalid_accounting_identifier",
+                );
+            if (separator == 0 or separator + 1 >= identifiers.len)
+                return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "invalid_accounting_identifier",
+                );
+            var user_buffer: [128]u8 = undefined;
+            const user_identifier = decodeManagementPathSegment(
+                identifiers[0..separator],
+                &user_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_accounting_identifier",
+            );
+            const torrent_identifier = identifiers[separator + 1 ..];
+            var body_buffer: [16 * 1024]u8 = undefined;
+            const body = service.showUserTorrentAccounting(
+                user_identifier,
+                torrent_identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidUserIdentifier,
+                error.InvalidTorrentIdentifier,
+                => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_accounting_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "accounting_subject_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const accounting_user_prefix = "/admin/v1/accounting/users/";
+        if (std.mem.startsWith(u8, request.path, accounting_user_prefix)) {
+            var identifier_buffer: [128]u8 = undefined;
+            const identifier = decodeManagementPathSegment(
+                request.path[accounting_user_prefix.len..],
+                &identifier_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_accounting_identifier",
+            );
+            var body_buffer: [16 * 1024]u8 = undefined;
+            const body = service.showUserAccounting(
+                identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidUserIdentifier => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_user_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "user_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        const accounting_torrent_prefix =
+            "/admin/v1/accounting/torrents/";
+        if (std.mem.startsWith(
+            u8,
+            request.path,
+            accounting_torrent_prefix,
+        )) {
+            const identifier =
+                request.path[accounting_torrent_prefix.len..];
+            var body_buffer: [16 * 1024]u8 = undefined;
+            const body = service.showTorrentAccounting(
+                identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidTorrentIdentifier => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_torrent_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "torrent_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/accounting/sessions",
+        )) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listAccountingSessions(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/accounting/snatches",
+        )) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listAccountingSnatches(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/accounting/reconcile",
+        )) {
+            var body_buffer: [4096]u8 = undefined;
+            if (self.accounting) |pipeline| {
+                var barrier = pipeline.beginReconciliation() catch
+                    return self.sendManagementError(
+                        stream,
+                        "409 Conflict",
+                        "reconciliation_already_active",
+                    );
+                defer barrier.deinit();
+                barrier.waitUntilDrained(5) catch
+                    return self.sendManagementError(
+                        stream,
+                        "503 Service Unavailable",
+                        "reconciliation_barrier_failed",
+                    );
+                const body = service.reconcileAccounting(
+                    0,
+                    &body_buffer,
+                ) catch return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+                barrier.deinit();
+                return self.sendHttp(
+                    stream,
+                    "200 OK",
+                    "application/json",
+                    body,
+                );
+            }
+            const body = service.reconcileAccounting(
+                0,
+                &body_buffer,
+            ) catch return self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "query_failed",
+            );
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/user-passkeys")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listPasskeys(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/groups")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listGroups(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/settings")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listSettings(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/audit")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listAudit(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/tls-status")) {
+            var body_buffer: [512]u8 = undefined;
+            const body = if (self.config.tracker_tcp.tls) |tls_config|
+                try std.fmt.bufPrint(
+                    &body_buffer,
+                    "{{\"ok\":true,\"tls\":{{\"enabled\":true," ++
+                        "\"minimum_version\":\"{s}\",\"generation\":{d}," ++
+                        "\"library\":\"{s}\"}}}}",
+                    .{
+                        @tagName(tls_config.minimum_version),
+                        self.tls_generation.load(.acquire),
+                        tls.version(),
+                    },
+                )
+            else
+                "{\"ok\":true,\"tls\":{\"enabled\":false,\"generation\":0}}";
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/torrents")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listTorrents(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        const torrent_show_prefix = "/admin/v1/torrents/";
+        if (std.mem.startsWith(u8, request.path, torrent_show_prefix)) {
+            const identifier = request.path[torrent_show_prefix.len..];
+            if (identifier.len == 0)
+                return self.sendManagementError(
+                    stream,
+                    "400 Bad Request",
+                    "invalid_torrent_identifier",
+                );
+            var body_buffer: [16 * 1024]u8 = undefined;
+            const body = service.showTorrent(
+                identifier,
+                &body_buffer,
+            ) catch |err| return switch (err) {
+                error.InvalidTorrentIdentifier => self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_torrent_identifier",
+                ),
+                error.NamedObjectNotFound => self.sendManagementError(
+                    stream,
+                    "404 Not Found",
+                    "torrent_not_found",
+                ),
+                else => self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                ),
+            };
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/bans")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listBans(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/client-rules")) {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listClientRules(&body_buffer) catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "query_failed",
+                );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/health")) {
+            const accounting_state = if (self.accounting) |pipeline|
+                @tagName(pipeline.state())
+            else
+                "disabled";
+            var health_buffer: [128]u8 = undefined;
+            const health = try std.fmt.bufPrint(
+                &health_buffer,
+                "{{\"ok\":true,\"healthy\":true," ++
+                    "\"accounting\":\"{s}\"}}",
+                .{accounting_state},
+            );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                health,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/ready")) {
+            const is_ready = self.isReady();
+            return self.sendHttp(
+                stream,
+                if (is_ready) "200 OK" else "503 Service Unavailable",
+                "application/json",
+                if (is_ready)
+                    "{\"ok\":true,\"ready\":true}"
+                else
+                    "{\"ok\":false,\"ready\":false}",
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/status")) {
+            const sessions = self.store.session_count.load(.monotonic);
+            const logical_counts = logicalPeerCounts(
+                sessions,
+                self.store.seed_count.load(.monotonic),
+            );
+            var logical_counts_buffer: [64]u8 = undefined;
+            const logical_counts_json = try std.fmt.bufPrint(
+                &logical_counts_buffer,
+                "\"seeds\":{d},\"leechers\":{d}",
+                .{ logical_counts.seeds, logical_counts.leechers },
+            );
+            var body_buffer: [1024]u8 = undefined;
+            const body = try std.fmt.bufPrint(
+                &body_buffer,
+                "{{\"ok\":true,\"version\":\"{s}\",\"uptime_seconds\":{d}," ++
+                    "\"ready\":{s},\"transport\":\"{s}\"," ++
+                    "\"network_mode\":\"{s}\",\"swarms\":{d}," ++
+                    "\"peers\":{d},{s}," ++
+                    "\"active_connections\":{d}," ++
+                    "\"accounting\":{{\"enabled\":{s},\"state\":\"{s}\"," ++
+                    "\"pending\":{d},\"committed\":{d}," ++
+                    "\"queue_full\":{d},\"rejected\":{d}," ++
+                    "\"reconciliation_rejected\":{d}," ++
+                    "\"unpersisted_stops\":{d}," ++
+                    "\"incident_persist_failures\":{d}," ++
+                    "\"commit_failures\":{d},\"batches\":{d}," ++
+                    "\"last_batch_size\":{d}," ++
+                    "\"last_commit_nanoseconds\":{d}," ++
+                    "\"wal_bytes\":{d},\"checkpoints\":{d}," ++
+                    "\"checkpoint_failures\":{d}," ++
+                    "\"last_checkpoint_age_seconds\":{d}," ++
+                    "\"evidence_pruned\":{d}," ++
+                    "\"evidence_prune_failures\":{d}," ++
+                    "\"last_evidence_prune_age_seconds\":{d}}}}}",
+                .{
+                    @import("version.zig").string,
+                    nowSeconds(self.io) -| self.started_at_seconds,
+                    if (self.isReady()) "true" else "false",
+                    @tagName(self.config.tcpTransport()),
+                    @tagName(self.config.network.mode),
+                    self.store.swarm_count.load(.monotonic),
+                    sessions,
+                    logical_counts_json,
+                    self.active_connections.load(.monotonic),
+                    if (self.accounting != null) "true" else "false",
+                    if (self.accounting) |pipeline|
+                        @tagName(pipeline.state())
+                    else
+                        "disabled",
+                    if (self.accounting) |pipeline|
+                        pipeline.pendingApprox()
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.committed_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.queue_full_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.reservation_rejected_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.reconciliation_rejected_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.unpersisted_stops_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.incident_persist_failure_total.load(
+                            .monotonic,
+                        )
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.commit_failure_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.batches_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.last_batch_size.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.last_commit_nanoseconds.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.wal_bytes.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.checkpoint_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.checkpoint_failure_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline| blk: {
+                        const last = pipeline.last_checkpoint_wall_seconds.load(
+                            .acquire,
+                        );
+                        break :blk if (last <= 0)
+                            0
+                        else
+                            @as(u64, @intCast(@max(
+                                realNowSeconds(self.io) - last,
+                                0,
+                            )));
+                    } else 0,
+                    if (self.accounting) |pipeline|
+                        pipeline.evidence_pruned_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline|
+                        pipeline.evidence_prune_failure_total.load(.monotonic)
+                    else
+                        0,
+                    if (self.accounting) |pipeline| blk: {
+                        const last =
+                            pipeline.last_evidence_prune_wall_seconds.load(
+                                .acquire,
+                            );
+                        break :blk if (last <= 0)
+                            0
+                        else
+                            @as(u64, @intCast(@max(
+                                realNowSeconds(self.io) - last,
+                                0,
+                            )));
+                    } else 0,
+                },
+            );
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                body,
+            );
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/metrics")) {
+            const sessions = self.store.session_count.load(.monotonic);
+            var body_buffer: [16 * 1024]u8 = undefined;
             const body = try self.metrics.render(&body_buffer, .{
                 .uptime_seconds = nowSeconds(self.io) -| self.started_at_seconds,
                 .swarms = self.store.swarm_count.load(.monotonic),
-                .peers = peers,
-                .seeds = @min(self.store.seed_count.load(.monotonic), peers),
+                .peers = sessions,
+                .seeds = @min(
+                    self.store.seed_count.load(.monotonic),
+                    sessions,
+                ),
                 .active_connections = self.active_connections.load(.monotonic),
+                .active_tls_handshakes = self.active_tls_handshakes.load(
+                    .monotonic,
+                ),
                 .active_full_scrapes = self.active_full_scrapes.load(.monotonic),
                 .max_swarms = self.config.tracker.max_swarms,
                 .max_peers = self.config.tracker.max_peers,
+                .max_sessions = self.config.tracker.max_sessions,
                 .max_connections = self.config.network.max_connections,
+                .max_tls_handshakes = if (self.config.tracker_tcp.tls) |tls_config|
+                    tls_config.max_concurrent_handshakes
+                else
+                    0,
                 .max_peers_per_swarm = self.config.tracker.max_peers_per_swarm,
+                .max_sessions_per_swarm = self.config.tracker.max_sessions_per_swarm,
+                .max_endpoints_per_session = self.config.tracker.max_endpoints_per_session,
                 .max_full_scrapes = self.config.tracker.full_scrape.max_concurrent,
                 .tcp_workers = self.config.network.tcp_workers,
                 .udp_workers = self.config.udp.workers,
-                .ready = self.ready.load(.acquire),
+                .ready = self.isReady(),
+                .accounting_enabled = self.accounting != null,
+                .accounting_healthy = self.accounting == null or
+                    self.accounting.?.isHealthy(),
+                .accounting_pending = if (self.accounting) |pipeline|
+                    pipeline.pendingApprox()
+                else
+                    0,
+                .accounting_queue_capacity = if (self.accounting) |pipeline|
+                    pipeline.queues.len * pipeline.options.queue_capacity
+                else
+                    0,
+                .accounting_committed = if (self.accounting) |pipeline|
+                    pipeline.committed_total.load(.monotonic)
+                else
+                    0,
+                .accounting_queue_full = if (self.accounting) |pipeline|
+                    pipeline.queue_full_total.load(.monotonic)
+                else
+                    0,
+                .accounting_rejected = if (self.accounting) |pipeline|
+                    pipeline.reservation_rejected_total.load(.monotonic)
+                else
+                    0,
+                .accounting_reconciliation_rejected = if (self.accounting) |pipeline|
+                    pipeline.reconciliation_rejected_total.load(.monotonic)
+                else
+                    0,
+                .accounting_unpersisted_stops = if (self.accounting) |pipeline|
+                    pipeline.unpersisted_stops_total.load(.monotonic)
+                else
+                    0,
+                .accounting_incident_persist_failures = if (self.accounting) |pipeline|
+                    pipeline.incident_persist_failure_total.load(.monotonic)
+                else
+                    0,
+                .accounting_commit_failures = if (self.accounting) |pipeline|
+                    pipeline.commit_failure_total.load(.monotonic)
+                else
+                    0,
+                .accounting_batches = if (self.accounting) |pipeline|
+                    pipeline.batches_total.load(.monotonic)
+                else
+                    0,
+                .accounting_last_batch_size = if (self.accounting) |pipeline|
+                    pipeline.last_batch_size.load(.monotonic)
+                else
+                    0,
+                .accounting_last_commit_nanoseconds = if (self.accounting) |pipeline|
+                    pipeline.last_commit_nanoseconds.load(.monotonic)
+                else
+                    0,
+                .accounting_last_commit_age_seconds = if (self.accounting) |pipeline| blk: {
+                    const last = pipeline.last_commit_wall_seconds.load(
+                        .acquire,
+                    );
+                    break :blk if (last <= 0)
+                        0
+                    else
+                        @intCast(@max(
+                            realNowSeconds(self.io) - last,
+                            0,
+                        ));
+                } else 0,
+                .accounting_wal_bytes = if (self.accounting) |pipeline|
+                    pipeline.wal_bytes.load(.monotonic)
+                else
+                    0,
+                .accounting_checkpoints = if (self.accounting) |pipeline|
+                    pipeline.checkpoint_total.load(.monotonic)
+                else
+                    0,
+                .accounting_checkpoint_failures = if (self.accounting) |pipeline|
+                    pipeline.checkpoint_failure_total.load(.monotonic)
+                else
+                    0,
+                .accounting_last_checkpoint_age_seconds = if (self.accounting) |pipeline| blk: {
+                    const last = pipeline.last_checkpoint_wall_seconds.load(
+                        .acquire,
+                    );
+                    break :blk if (last <= 0)
+                        0
+                    else
+                        @intCast(@max(
+                            realNowSeconds(self.io) - last,
+                            0,
+                        ));
+                } else 0,
+                .accounting_evidence_pruned = if (self.accounting) |pipeline|
+                    pipeline.evidence_pruned_total.load(.monotonic)
+                else
+                    0,
+                .accounting_evidence_prune_failures = if (self.accounting) |pipeline|
+                    pipeline.evidence_prune_failure_total.load(.monotonic)
+                else
+                    0,
+                .accounting_last_evidence_prune_age_seconds = if (self.accounting) |pipeline| blk: {
+                    const last =
+                        pipeline.last_evidence_prune_wall_seconds.load(
+                            .acquire,
+                        );
+                    break :blk if (last <= 0)
+                        0
+                    else
+                        @intCast(@max(
+                            realNowSeconds(self.io) - last,
+                            0,
+                        ));
+                } else 0,
+                .reachability_enabled = self.reachability != null,
+                .reachability_workers = if (self.reachability) |manager|
+                    manager.probe_workers
+                else
+                    0,
+                .reachability_queue_depth = if (self.reachability) |manager|
+                    manager.pendingApprox()
+                else
+                    0,
+                .reachability_queue_capacity = if (self.reachability) |manager|
+                    manager.queues.len *
+                        self.config.reachability.queue_capacity_per_worker
+                else
+                    0,
+                .reachability_attempted = if (self.reachability) |manager|
+                    manager.attempted_total.load(.monotonic)
+                else
+                    0,
+                .reachability_succeeded = if (self.reachability) |manager|
+                    manager.succeeded_total.load(.monotonic)
+                else
+                    0,
+                .reachability_failed = if (self.reachability) |manager|
+                    manager.failed_total.load(.monotonic)
+                else
+                    0,
+                .reachability_queue_full = if (self.reachability) |manager|
+                    manager.queue_full_total.load(.monotonic)
+                else
+                    0,
+                .reachability_prefix_limited = if (self.reachability) |manager|
+                    manager.prefix_limited_total.load(.monotonic)
+                else
+                    0,
+                .reachability_evidence_failures = if (self.reachability) |manager|
+                    manager.evidence_failure_total.load(.monotonic)
+                else
+                    0,
+                .management_remote_enabled = self.config.management.remote_enabled,
+                .management_active_connections = self.active_management_connections.load(.monotonic),
+                .management_active_tls_handshakes = self.active_management_tls_handshakes.load(.monotonic),
+                .management_max_connections = if (self.config.management.remote_enabled)
+                    self.config.management.max_connections
+                else
+                    0,
+                .management_max_tls_handshakes = if (self.config.management.remote_enabled)
+                    @min(
+                        @as(
+                            usize,
+                            self.config.management.workers,
+                        ),
+                        self.config.management.tls.?
+                            .max_concurrent_handshakes,
+                    )
+                else
+                    0,
+                .management_workers = if (self.config.management.remote_enabled)
+                    self.config.management.workers
+                else
+                    0,
             });
-            return self.sendHttp(stream, "200 OK", "text/plain; version=0.0.4", body);
+            return self.sendHttp(
+                stream,
+                "200 OK",
+                "text/plain; version=0.0.4",
+                body,
+            );
         }
-        if (self.config.admin.shutdown_enabled and
-            (std.mem.eql(u8, line, "POST /shutdown HTTP/1.1") or
-                std.mem.eql(u8, line, "POST /shutdown HTTP/1.0")))
-        {
-            try self.sendHttp(stream, "202 Accepted", "text/plain", "stopping\n");
-            self.stopping.store(true, .release);
-            return;
-        }
-        if (self.config.admin.reload_enabled and
-            self.config.private.policy_file != null and
-            (std.mem.eql(u8, line, "POST /reload HTTP/1.1") or
-                std.mem.eql(u8, line, "POST /reload HTTP/1.0")))
-        {
-            var future = self.io.concurrent(reloadPolicyTask, .{self}) catch {
-                _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
-                return self.sendHttp(
-                    stream,
-                    "503 Service Unavailable",
-                    "text/plain",
-                    "reload failed\n",
-                );
-            };
-            future.await(self.io) catch |err| {
-                _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
-                log.err("policy reload failed: {s}", .{@errorName(err)});
-                return self.sendHttp(
-                    stream,
-                    "503 Service Unavailable",
-                    "text/plain",
-                    "reload failed\n",
-                );
-            };
-            _ = self.metrics.reload_success.fetchAdd(1, .monotonic);
-            return self.sendHttp(stream, "200 OK", "text/plain", "reloaded\n");
-        }
-        return self.sendHttp(stream, "404 Not Found", "text/plain", "not found\n");
-    }
-
-    fn reloadPolicyTask(self: *Server) !void {
-        try self.policy.reload(
-            self.allocator,
-            self.store,
-            self.config.private.credentials_file,
-            self.config.private.policy_file.?,
-            nowSeconds(self.io),
+        return self.sendManagementError(
+            stream,
+            "404 Not Found",
+            "not_found",
         );
     }
+
+    fn handleAccessPolicyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+
+        var response = if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/bans",
+        )) add_ban: {
+            const Body = struct {
+                subject_type: management_service.BanSubjectType,
+                subject: []const u8,
+                reason: []const u8,
+                expires_in_seconds: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            break :add_ban service.addBan(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.subject_type,
+                parsed.value.subject,
+                parsed.value.reason,
+                parsed.value.expires_in_seconds,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAccessPolicyMutationError(
+                stream,
+                err,
+            );
+        } else if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/ban-remove",
+        )) remove_ban: {
+            const Body = struct { ban_id: u64 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            break :remove_ban service.removeBan(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.ban_id,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAccessPolicyMutationError(
+                stream,
+                err,
+            );
+        } else if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/client-rules",
+        )) add_rule: {
+            const Body = struct {
+                action: management_service.ClientRuleAction,
+                peer_id_prefix: ?[]const u8 = null,
+                user_agent_pattern: ?[]const u8 = null,
+                reason: []const u8,
+                expires_in_seconds: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            break :add_rule service.addClientRule(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.action,
+                parsed.value.peer_id_prefix,
+                parsed.value.user_agent_pattern,
+                parsed.value.reason,
+                parsed.value.expires_in_seconds,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAccessPolicyMutationError(
+                stream,
+                err,
+            );
+        } else remove_rule: {
+            const Body = struct { rule_id: u64 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            break :remove_rule service.removeClientRule(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.rule_id,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAccessPolicyMutationError(
+                stream,
+                err,
+            );
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleServiceAction(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        if (!std.mem.eql(
+            u8,
+            std.mem.trim(u8, request.body, " \t\r\n"),
+            "{}",
+        ))
+            return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+        const action: management_service.ServiceAction =
+            if (std.mem.eql(
+                u8,
+                request.path,
+                "/admin/v1/shutdown",
+            ))
+                .shutdown
+            else
+                .reload;
+        if (action == .reload)
+            self.publishControlState() catch
+                return self.sendManagementError(
+                    stream,
+                    "503 Service Unavailable",
+                    "reload_failed",
+                );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        var response = service.recordServiceAction(
+            principal,
+            request_id,
+            request_digest,
+            action,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidIdempotencyKey => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_idempotency_key",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "service_action_failed",
+            ),
+        };
+        defer response.deinit();
+        try self.sendHttp(
+            stream,
+            if (action == .shutdown) "202 Accepted" else "200 OK",
+            "application/json",
+            response.json,
+        );
+        if (action == .shutdown)
+            self.stopping.store(true, .release);
+    }
+
+    fn handleTorrentMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+
+        if (std.mem.eql(u8, request.path, "/admin/v1/torrents")) {
+            const Body = struct {
+                info_hash: []const u8,
+                size_bytes: u64,
+                access: management_service.TorrentAccess,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.addTorrent(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.info_hash,
+                parsed.value.size_bytes,
+                parsed.value.access,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendTorrentMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/torrent-access")) {
+            const Body = struct {
+                info_hash: []const u8,
+                access: management_service.TorrentAccess,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.setTorrentAccess(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.info_hash,
+                parsed.value.access,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendTorrentMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/torrent-remove")) {
+            const Body = struct { identifier: []const u8 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.removeTorrent(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.identifier,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendTorrentMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(u8, request.path, "/admin/v1/torrent-groups")) {
+            const Body = struct {
+                info_hash: []const u8,
+                group: []const u8,
+                action: management_service.MembershipAction,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.setTorrentGroup(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.info_hash,
+                parsed.value.group,
+                parsed.value.action,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendTorrentMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/torrent-seed-policy",
+        )) {
+            const Body = struct {
+                info_hash: []const u8,
+                required_seed_seconds: u64,
+                minimum_ratio_bp: u32,
+                completion_grace_seconds: u64,
+                deadline_seconds: u64,
+                allowed_active_violations: u32,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.setTorrentSeedPolicy(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.info_hash,
+                parsed.value.required_seed_seconds,
+                parsed.value.minimum_ratio_bp,
+                parsed.value.completion_grace_seconds,
+                parsed.value.deadline_seconds,
+                parsed.value.allowed_active_violations,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendTorrentMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+
+        const Body = struct {
+            info_hash: []const u8,
+            upload_bp: u32,
+            download_bp: u32,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setTorrentMultipliers(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.info_hash,
+            parsed.value.upload_bp,
+            parsed.value.download_bp,
+            realNowSeconds(self.io),
+        ) catch |err| return self.sendTorrentMutationError(stream, err);
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleAccountingAdjustment(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            user: []const u8,
+            torrent: ?[]const u8 = null,
+            upload_credit_delta: i64 = 0,
+            download_charge_delta: i64 = 0,
+            reason: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.adjustUserAccounting(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.user,
+            parsed.value.torrent,
+            parsed.value.upload_credit_delta,
+            parsed.value.download_charge_delta,
+            parsed.value.reason,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidUserIdentifier,
+            error.InvalidTorrentIdentifier,
+            error.EmptyAdjustment,
+            error.InvalidReason,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_accounting_adjustment",
+            ),
+            error.NamedObjectNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "accounting_subject_not_found",
+            ),
+            error.DatabaseConstraintOrWriteFailed => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "accounting_total_would_be_negative_or_overflow",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleRatioPolicyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            user: ?[]const u8 = null,
+            minimum_ratio_bp: u32,
+            download_grace_bytes: u64,
+            account_age_grace_seconds: u64,
+            maximum_hit_and_runs: u32,
+            restriction_seconds: ?u64 = null,
+            seed_only_recovery: bool = true,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setRatioPolicy(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.user,
+            parsed.value.minimum_ratio_bp,
+            parsed.value.download_grace_bytes,
+            parsed.value.account_age_grace_seconds,
+            parsed.value.maximum_hit_and_runs,
+            parsed.value.restriction_seconds,
+            parsed.value.seed_only_recovery,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidUserIdentifier,
+            error.InvalidRatioPolicy,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_ratio_policy",
+            ),
+            error.NamedObjectNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "user_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handlePrincipalLimitsMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Action = enum { set, clear };
+        const Body = struct {
+            action: Action,
+            user: ?[]const u8 = null,
+            max_sessions: ?u32 = null,
+            max_leech_torrents: ?u32 = null,
+            max_seed_torrents: ?u32 = null,
+            max_sessions_per_torrent: ?u32 = null,
+            max_source_prefixes: ?u32 = null,
+            requests_per_second: ?u32 = null,
+            request_burst: ?u32 = null,
+            minimum_announce_interval_seconds: ?u32 = null,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = switch (parsed.value.action) {
+            .clear => service.clearPrincipalLimits(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.user orelse
+                    return self.sendManagementError(
+                        stream,
+                        "422 Unprocessable Entity",
+                        "user_required",
+                    ),
+                realNowSeconds(self.io),
+            ),
+            .set => service.setPrincipalLimits(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.user,
+                .{
+                    .max_sessions = parsed.value.max_sessions orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .max_leech_torrents = parsed.value.max_leech_torrents orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .max_seed_torrents = parsed.value.max_seed_torrents orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .max_sessions_per_torrent = parsed.value.max_sessions_per_torrent orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .max_source_prefixes = parsed.value.max_source_prefixes orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .requests_per_second = parsed.value.requests_per_second orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .request_burst = parsed.value.request_burst orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                    .minimum_announce_interval_seconds = parsed.value.minimum_announce_interval_seconds orelse
+                        return self.sendManagementError(
+                            stream,
+                            "422 Unprocessable Entity",
+                            "complete_limit_policy_required",
+                        ),
+                },
+                realNowSeconds(self.io),
+            ),
+        } catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidUserIdentifier,
+            error.InvalidPrincipalLimits,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_principal_limits",
+            ),
+            error.NamedObjectNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "user_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleAnomalyPolicyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            maximum_upload_bytes_per_second: u64,
+            maximum_download_bytes_per_second: u64,
+            large_baseline_bytes: u64,
+            identity_window_seconds: u32,
+            maximum_keys_per_peer: u32,
+            maximum_sources_per_credential: u32,
+            retention_seconds: u32,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setAnomalyPolicy(
+            principal,
+            request_id,
+            request_digest,
+            .{
+                .maximum_upload_bytes_per_second = parsed.value.maximum_upload_bytes_per_second,
+                .maximum_download_bytes_per_second = parsed.value.maximum_download_bytes_per_second,
+                .large_baseline_bytes = parsed.value.large_baseline_bytes,
+                .identity_window_seconds = parsed.value.identity_window_seconds,
+                .maximum_keys_per_peer = parsed.value.maximum_keys_per_peer,
+                .maximum_sources_per_credential = parsed.value.maximum_sources_per_credential,
+                .retention_seconds = parsed.value.retention_seconds,
+            },
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidAnomalyPolicy => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_anomaly_policy",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleHeuristicPolicyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = management_service.HeuristicResponsePolicy;
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setHeuristicPolicy(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidHeuristicPolicy => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_heuristic_policy",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleAnomalyKindPolicyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            kind: []const u8,
+            enabled: bool,
+            points: u32,
+            contribution_cap: u32,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setAnomalyKindPolicy(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.kind,
+            parsed.value.enabled,
+            parsed.value.points,
+            parsed.value.contribution_cap,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidAnomalyKindPolicy => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_anomaly_kind_policy",
+            ),
+            error.UnknownAnomalyKind => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "anomaly_kind_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleAnomalyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            id: i64,
+            action: management_service.AnomalyAction,
+            reason: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.transitionAnomaly(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.id,
+            parsed.value.action,
+            parsed.value.reason,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidAnomalyTransition => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "invalid_anomaly_transition",
+            ),
+            error.InvalidAnomalyIdentifier,
+            error.InvalidReason,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_anomaly_mutation",
+            ),
+            error.AnomalyNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "anomaly_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleHeldCreditRestore(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            id: i64,
+            reason: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.restoreHeldCredit(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.id,
+            parsed.value.reason,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict,
+            error.HeldCreditAlreadyDecided,
+            => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                if (err == error.IdempotencyConflict)
+                    "idempotency_conflict"
+                else
+                    "held_credit_already_decided",
+            ),
+            error.InvalidHeldCreditIdentifier,
+            error.InvalidHeldCreditRecord,
+            error.InvalidReason,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_held_credit_restore",
+            ),
+            error.HeldCreditNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "held_credit_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleObligationMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            snatch_id: i64,
+            action: management_service.ObligationAction,
+            reason: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.mutateObligation(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.snatch_id,
+            parsed.value.action,
+            parsed.value.reason,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidObligation,
+            error.InvalidObligationTransition,
+            error.InvalidReason,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_obligation_transition",
+            ),
+            error.ObligationNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "obligation_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleBonusMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            user: []const u8,
+            action: management_service.BonusAction,
+            micropoints: i64,
+            upload_credit_bytes: ?i64 = null,
+            reason: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = switch (parsed.value.action) {
+            .grant => if (parsed.value.micropoints <= 0 or
+                parsed.value.upload_credit_bytes != null)
+                error.InvalidBonusAdjustment
+            else
+                service.adjustBonus(
+                    principal,
+                    request_id,
+                    request_digest,
+                    parsed.value.user,
+                    parsed.value.micropoints,
+                    parsed.value.reason,
+                    realNowSeconds(self.io),
+                ),
+            .deduct => if (parsed.value.micropoints <= 0 or
+                parsed.value.upload_credit_bytes != null)
+                error.InvalidBonusAdjustment
+            else
+                service.adjustBonus(
+                    principal,
+                    request_id,
+                    request_digest,
+                    parsed.value.user,
+                    -parsed.value.micropoints,
+                    parsed.value.reason,
+                    realNowSeconds(self.io),
+                ),
+            .redeem => service.redeemBonus(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.user,
+                parsed.value.micropoints,
+                parsed.value.upload_credit_bytes orelse
+                    return self.sendManagementError(
+                        stream,
+                        "422 Unprocessable Entity",
+                        "invalid_bonus_redemption",
+                    ),
+                parsed.value.reason,
+                realNowSeconds(self.io),
+            ),
+        } catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InsufficientBonusBalance => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "insufficient_bonus_balance",
+            ),
+            error.InvalidUserIdentifier,
+            error.EmptyBonusAdjustment,
+            error.InvalidBonusAdjustment,
+            error.InvalidBonusRedemption,
+            error.InvalidReason,
+            error.BonusBalanceOverflow,
+            error.AccountingOverflow,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_bonus_mutation",
+            ),
+            error.NamedObjectNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "user_not_found",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleBonusPolicyMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        const Body = struct {
+            enabled: bool,
+            micropoints_per_seed_hour: i64,
+            maximum_credited_torrents: u32,
+            minimum_seed_seconds: u64,
+            balance_cap_micropoints: i64,
+            automatic_threshold_micropoints: ?i64 = null,
+            automatic_redemption_micropoints: ?i64 = null,
+            automatic_upload_credit_bytes: ?i64 = null,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setBonusPolicy(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.enabled,
+            parsed.value.micropoints_per_seed_hour,
+            parsed.value.maximum_credited_torrents,
+            parsed.value.minimum_seed_seconds,
+            parsed.value.balance_cap_micropoints,
+            parsed.value.automatic_threshold_micropoints,
+            parsed.value.automatic_redemption_micropoints,
+            parsed.value.automatic_upload_credit_bytes,
+            realNowSeconds(self.io),
+        ) catch |err| return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidBonusPolicy => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_bonus_policy",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleAdminMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        if (std.mem.eql(u8, request.path, "/admin/v1/admins")) {
+            const Body = struct {
+                name: []const u8,
+                expires_in_seconds: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.addAdmin(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.name,
+                parsed.value.expires_in_seconds,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAdminMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/admin-token-issue",
+        )) {
+            const Body = struct {
+                admin: []const u8,
+                label: ?[]const u8 = null,
+                expires_in_seconds: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.issueAdminToken(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.admin,
+                parsed.value.label,
+                parsed.value.expires_in_seconds,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAdminMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/admin-token-revoke",
+        )) {
+            const Body = struct { token_id: u64 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.revokeAdminToken(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.token_id,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAdminMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        if (std.mem.eql(
+            u8,
+            request.path,
+            "/admin/v1/admin-token-rotate",
+        )) {
+            const Body = struct { token_id: u64 };
+            const parsed = std.json.parseFromSlice(
+                Body,
+                self.allocator,
+                request.body,
+                .{
+                    .ignore_unknown_fields = false,
+                    .duplicate_field_behavior = .@"error",
+                },
+            ) catch return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+            defer parsed.deinit();
+            var response = service.rotateAdminToken(
+                principal,
+                request_id,
+                request_digest,
+                parsed.value.token_id,
+                realNowSeconds(self.io),
+            ) catch |err| return self.sendAdminMutationError(stream, err);
+            defer response.deinit();
+            return self.publishAndSendMutation(stream, &response);
+        }
+        const Body = struct {
+            name: []const u8,
+            state: management_service.ManagedAdminState,
+        };
+        const parsed = std.json.parseFromSlice(
+            Body,
+            self.allocator,
+            request.body,
+            .{
+                .ignore_unknown_fields = false,
+                .duplicate_field_behavior = .@"error",
+            },
+        ) catch return self.sendManagementError(
+            stream,
+            "400 Bad Request",
+            "invalid_json",
+        );
+        defer parsed.deinit();
+        var response = service.setAdminState(
+            principal,
+            request_id,
+            request_digest,
+            parsed.value.name,
+            parsed.value.state,
+            realNowSeconds(self.io),
+        ) catch |err| return self.sendAdminMutationError(stream, err);
+        defer response.deinit();
+        return self.publishAndSendMutation(stream, &response);
+    }
+
+    fn handleTlsReload(
+        self: *Server,
+        stream: *transport.Stream,
+        service: *management_service.Service,
+        principal: management_service.AdminPrincipal,
+        request: *const management_protocol.Request,
+    ) !void {
+        const tls_config = self.config.tracker_tcp.tls orelse
+            return self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "tls_not_enabled",
+            );
+        const request_id = request.idempotency_key orelse
+            return self.sendManagementError(
+                stream,
+                "428 Precondition Required",
+                "idempotency_key_required",
+            );
+        if (!std.mem.eql(u8, request.body, "{}"))
+            return self.sendManagementError(
+                stream,
+                "400 Bad Request",
+                "invalid_json",
+            );
+        var request_digest: [32]u8 = undefined;
+        var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        request_hasher.update("POST\x00");
+        request_hasher.update(request.path);
+        request_hasher.update("\x00");
+        request_hasher.update(request.body);
+        request_hasher.final(&request_digest);
+        var preflight = service.findIdempotency(
+            principal.admin_id,
+            request_id,
+            request_digest,
+            realNowSeconds(self.io),
+        ) catch return self.sendManagementError(
+            stream,
+            "503 Service Unavailable",
+            "idempotency_lookup_failed",
+        );
+        defer preflight.deinit(self.allocator);
+        switch (preflight) {
+            .replay => |stored| return self.sendHttp(
+                stream,
+                "200 OK",
+                "application/json",
+                stored.response_json,
+            ),
+            .conflict => return self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            .miss => {},
+        }
+
+        const certificate_path = try self.allocator.dupeSentinel(
+            u8,
+            tls_config.certificate_chain_file,
+            0,
+        );
+        defer self.allocator.free(certificate_path);
+        const private_key_path = try self.allocator.dupeSentinel(
+            u8,
+            tls_config.private_key_file,
+            0,
+        );
+        defer self.allocator.free(private_key_path);
+        var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
+        const candidate = tls.SharedServer.create(
+            self.allocator,
+            certificate_path,
+            private_key_path,
+            switch (tls_config.minimum_version) {
+                .tls1_2 => .tls1_2,
+                .tls1_3 => .tls1_3,
+            },
+            &error_buffer,
+        ) catch |err| {
+            _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
+            log.err(
+                "TLS reload candidate rejected: {s}: {s}",
+                .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+            );
+            return self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "tls_reload_validation_failed",
+            );
+        };
+        var candidate_owned = true;
+        defer if (candidate_owned) candidate.release();
+        var response = service.recordOperationalMutation(
+            principal,
+            request_id,
+            request_digest,
+            "tls.reload",
+            realNowSeconds(self.io),
+        ) catch |err| switch (err) {
+            error.IdempotencyConflict => return self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            else => return self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+        defer response.deinit();
+        if (!response.replayed) {
+            self.tls_gate.lockUncancelable(self.io);
+            const old = self.tls_server;
+            self.tls_server = candidate;
+            _ = self.tls_generation.fetchAdd(1, .acq_rel);
+            self.tls_gate.unlock(self.io);
+            candidate_owned = false;
+            if (old) |generation| generation.release();
+            _ = self.metrics.reload_success.fetchAdd(1, .monotonic);
+        }
+        return self.sendHttp(
+            stream,
+            "200 OK",
+            "application/json",
+            response.json,
+        );
+    }
+
+    fn sendAdminMutationError(
+        self: *Server,
+        stream: *transport.Stream,
+        err: anyerror,
+    ) !void {
+        return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidDisplayName,
+            error.InvalidExpiration,
+            error.InvalidAdminTokenId,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_admin",
+            ),
+            error.NamedObjectNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "admin_not_found",
+            ),
+            error.LastEnabledAdmin => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "last_enabled_admin",
+            ),
+            error.LastLiveAdminToken => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "last_live_admin_token",
+            ),
+            error.LiveAdminTokenLimitReached => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "live_admin_token_limit_reached",
+            ),
+            error.AdminTokenNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "admin_token_not_found",
+            ),
+            error.DatabaseConstraintOrWriteFailed => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "admin_already_exists",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+    }
+
+    fn sendTorrentMutationError(
+        self: *Server,
+        stream: *transport.Stream,
+        err: anyerror,
+    ) !void {
+        return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidHex,
+            error.InvalidTorrentSize,
+            error.InvalidTorrentIdentifier,
+            error.InvalidMultiplier,
+            error.InvalidSeedPolicy,
+            error.InvalidDisplayName,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_torrent_policy",
+            ),
+            error.NamedObjectNotFound => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "torrent_or_group_not_found",
+            ),
+            error.DatabaseConstraintOrWriteFailed => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "torrent_policy_conflict",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+    }
+
+    fn sendAccessPolicyMutationError(
+        self: *Server,
+        stream: *transport.Stream,
+        err: anyerror,
+    ) !void {
+        return switch (err) {
+            error.IdempotencyConflict => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "idempotency_conflict",
+            ),
+            error.InvalidBanSubject,
+            error.InvalidBanId,
+            error.InvalidClientRule,
+            error.InvalidClientRuleId,
+            error.InvalidReason,
+            error.InvalidExpiration,
+            => self.sendManagementError(
+                stream,
+                "422 Unprocessable Entity",
+                "invalid_access_policy",
+            ),
+            error.NamedObjectNotFound,
+            error.BanNotFound,
+            error.ClientRuleNotFound,
+            => self.sendManagementError(
+                stream,
+                "404 Not Found",
+                "access_policy_target_not_found",
+            ),
+            error.BanAlreadyExists => self.sendManagementError(
+                stream,
+                "409 Conflict",
+                "ban_already_exists",
+            ),
+            else => self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "mutation_failed",
+            ),
+        };
+    }
+
+    fn publishAndSendMutation(
+        self: *Server,
+        stream: *transport.Stream,
+        response: *management_service.MutationResponse,
+    ) !void {
+        self.publishControlState() catch |err| {
+            self.control_ready.store(false, .release);
+            self.ready.store(false, .release);
+            log.err(
+                "committed management generation could not be published: {s}",
+                .{@errorName(err)},
+            );
+            return self.sendManagementError(
+                stream,
+                "503 Service Unavailable",
+                "publication_failed",
+            );
+        };
+        return self.sendHttp(
+            stream,
+            if (response.status == 201) "201 Created" else "200 OK",
+            "application/json",
+            response.json,
+        );
+    }
+
+    fn sendManagementError(
+        self: *Server,
+        stream: *transport.Stream,
+        status: []const u8,
+        code: []const u8,
+    ) !void {
+        var body_buffer: [256]u8 = undefined;
+        const body = try std.fmt.bufPrint(
+            &body_buffer,
+            "{{\"ok\":false,\"error\":{{\"code\":\"{s}\"}}}}",
+            .{code},
+        );
+        return self.sendHttp(stream, status, "application/json", body);
+    }
+
+    fn publishControlState(self: *Server) !void {
+        const service = self.management orelse return error.ManagementUnavailable;
+        var snapshot = try service.buildSnapshot(
+            self.allocator,
+            realNowSeconds(self.io),
+        );
+        defer snapshot.deinit();
+        try self.policy.publishControlSnapshot(
+            self.allocator,
+            self.store,
+            &snapshot,
+            nowSeconds(self.io),
+        );
+        self.control_ready.store(true, .release);
+        if (!self.stopping.load(.acquire))
+            self.ready.store(true, .release);
+    }
+
+    fn sendHttp(
+        self: *Server,
+        stream: *transport.Stream,
+        status: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+    ) !void {
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(
+            .fromSeconds(self.config.network.write_timeout_seconds),
+        );
+        var header_buffer: [512]u8 = undefined;
+        const header = try std.fmt.bufPrint(
+            &header_buffer,
+            "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            .{ status, content_type, body.len },
+        );
+        try stream.writeAll(self.io, header, deadline);
+        try stream.writeAll(self.io, body, deadline);
+    }
 };
+
+fn decodeManagementPathSegment(
+    encoded: []const u8,
+    output: []u8,
+) ![]const u8 {
+    if (encoded.len == 0) return error.InvalidPathSegment;
+    var source: usize = 0;
+    var destination: usize = 0;
+    while (source < encoded.len) {
+        if (destination == output.len) return error.PathSegmentTooLong;
+        if (encoded[source] == '%') {
+            if (source + 2 >= encoded.len) return error.InvalidPathEscape;
+            const high = managementPathHex(encoded[source + 1]) orelse
+                return error.InvalidPathEscape;
+            const low = managementPathHex(encoded[source + 2]) orelse
+                return error.InvalidPathEscape;
+            output[destination] = (high << 4) | low;
+            source += 3;
+        } else {
+            output[destination] = encoded[source];
+            source += 1;
+        }
+        destination += 1;
+    }
+    if (!std.unicode.utf8ValidateSlice(output[0..destination]))
+        return error.InvalidPathUtf8;
+    return output[0..destination];
+}
+
+fn managementPathHex(byte: u8) ?u8 {
+    return switch (byte) {
+        '0'...'9' => byte - '0',
+        'a'...'f' => byte - 'a' + 10,
+        'A'...'F' => byte - 'A' + 10,
+        else => null,
+    };
+}
+
+fn fingerprintManagementSource(
+    bearer_token: []const u8,
+    source: types.IpAddress,
+) [16]u8 {
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var state = Hmac.init(bearer_token);
+    state.update("ZT-ADMIN-SOURCE-1");
+    switch (source) {
+        .v4 => |address| {
+            state.update(&.{4});
+            state.update(&address);
+        },
+        .v6 => |address| {
+            state.update(&.{6});
+            state.update(&address);
+        },
+    }
+    var digest: [Hmac.mac_length]u8 = undefined;
+    state.final(&digest);
+    return digest[0..16].*;
+}
+
+test "management source fingerprints are protected and family specific" {
+    const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const first = fingerprintManagementSource(
+        token,
+        .{ .v4 = .{ 192, 0, 2, 1 } },
+    );
+    try std.testing.expectEqual(
+        first,
+        fingerprintManagementSource(
+            token,
+            .{ .v4 = .{ 192, 0, 2, 1 } },
+        ),
+    );
+    const mapped = fingerprintManagementSource(
+        token,
+        .{ .v6 = .{
+            0, 0, 0,    0,    0,   0, 0, 0,
+            0, 0, 0xff, 0xff, 192, 0, 2, 1,
+        } },
+    );
+    try std.testing.expect(!std.mem.eql(u8, &first, &mapped));
+}
 
 pub fn nowSeconds(io: std.Io) u64 {
     const nanos = std.Io.Clock.awake.now(io).toNanoseconds();
     return @intCast(@max(0, @divFloor(nanos, std.time.ns_per_s)));
+}
+
+pub fn realNowSeconds(io: std.Io) i64 {
+    return std.Io.Clock.real.now(io).toSeconds();
+}
+
+const LogicalPeerCounts = struct {
+    seeds: usize,
+    leechers: usize,
+};
+
+fn logicalPeerCounts(sessions: usize, reported_seeds: usize) LogicalPeerCounts {
+    const seeds = @min(sessions, reported_seeds);
+    return .{
+        .seeds = seeds,
+        .leechers = sessions - seeds,
+    };
+}
+
+test "logical status counts clamp seeds and derive leechers from sessions" {
+    try std.testing.expectEqual(
+        LogicalPeerCounts{ .seeds = 4, .leechers = 6 },
+        logicalPeerCounts(10, 4),
+    );
+    try std.testing.expectEqual(
+        LogicalPeerCounts{ .seeds = 10, .leechers = 0 },
+        logicalPeerCounts(10, 12),
+    );
 }

@@ -1,16 +1,26 @@
 const std = @import("std");
 const types = @import("../types.zig");
-const peer_set = @import("peer_set.zig");
-
-const PeerSet4 = peer_set.PeerSet(6);
-const PeerSet6 = peer_set.PeerSet(18);
+const principal_activity = @import("principal_activity.zig");
+const session_set = @import("session_set.zig");
 
 pub const StoreError = error{
     SwarmNotFound,
     AccessDenied,
+    ActivityCapacityExceeded,
     InvalidCompletion,
+    InvalidPrincipal,
     InvalidPort,
     CapacityExceeded,
+    SessionOwnerMismatch,
+    SessionIncarnationExhausted,
+    PrincipalSessionLimit,
+    PrincipalLeechTorrentLimit,
+    PrincipalSeedTorrentLimit,
+    PrincipalRateLimit,
+    PrincipalMinimumInterval,
+    PrincipalTorrentSessionLimit,
+    PrincipalSourcePrefixLimit,
+    HeuristicQuarantine,
 } || std.mem.Allocator.Error;
 
 pub const Options = struct {
@@ -18,6 +28,10 @@ pub const Options = struct {
     max_swarms: usize = 2_000_000,
     max_peers: usize = 20_000_000,
     max_peers_per_swarm: usize = 200_000,
+    max_sessions: usize = 20_000_000,
+    max_sessions_per_swarm: usize = 200_000,
+    max_endpoints_per_session: u8 = 4,
+    max_endpoints_per_family: u8 = 2,
     max_numwant: u16 = 200,
     auto_register_public: bool = true,
     announce_interval_seconds: u32 = 1800,
@@ -50,6 +64,23 @@ pub const PublicScrapeBatch = struct {
     done: bool,
 };
 
+/// Metadata produced by the exact locked session mutation. Accounting code
+/// consumes this value instead of re-deriving identity or sequence after the
+/// shard lock has been released.
+pub const AnnounceTransition = struct {
+    session_tag: session_set.SessionTag,
+    session_sequence: u64,
+    session_incarnation: u64,
+    event: types.Event,
+    inserted_session: bool = false,
+    inserted_endpoint: bool = false,
+    endpoint_retention_skipped: bool = false,
+    removed_endpoint: bool = false,
+    removed_session: bool = false,
+    completion_transition: bool = false,
+    seeder_after: bool = false,
+};
+
 const Swarm = struct {
     access: types.Access,
     groups: u64,
@@ -57,29 +88,151 @@ const Swarm = struct {
     last_activity_seconds: u64,
     registered: bool,
     sweep_index: usize,
-    peers4: PeerSet4 = .{},
-    peers6: PeerSet6 = .{},
+    sessions: session_set.SessionSet = .{},
 
     fn deinit(self: *Swarm, allocator: std.mem.Allocator) void {
-        self.peers4.deinit(allocator);
-        self.peers6.deinit(allocator);
+        self.sessions.deinit(allocator);
     }
 
     fn peerCount(self: *const Swarm) usize {
-        return self.peers4.count() + self.peers6.count();
+        return self.sessions.endpointCount();
+    }
+
+    fn sessionCount(self: *const Swarm) usize {
+        return self.sessions.count();
+    }
+
+    fn visibleSessionCount(self: *const Swarm) usize {
+        return self.sessions.visibleCount();
     }
 
     fn seedCount(self: *const Swarm) usize {
-        return @as(usize, self.peers4.seed_count) + @as(usize, self.peers6.seed_count);
+        return self.sessions.seed_count;
     }
 
-    fn clearPeers(self: *Swarm, allocator: std.mem.Allocator) usize {
-        const old_peers = self.peerCount();
-        self.peers4.deinit(allocator);
-        self.peers6.deinit(allocator);
-        self.peers4 = .{};
-        self.peers6 = .{};
-        return old_peers;
+    fn clearPeers(
+        self: *Swarm,
+        allocator: std.mem.Allocator,
+        observer: ?session_set.RemovalObserver,
+    ) ClearCounts {
+        const counts: ClearCounts = .{
+            .endpoints = self.peerCount(),
+            .sessions = self.sessionCount(),
+            .seeds = self.seedCount(),
+            .multi_endpoint_sessions = self.sessions.multiEndpointCount(),
+        };
+        if (observer) |value| self.sessions.notifyAllRemovals(value);
+        self.sessions.deinit(allocator);
+        self.sessions = .{};
+        return counts;
+    }
+};
+
+const RemovalContext = struct {
+    store: *Store,
+    info_hash: types.InfoHash,
+};
+
+fn observeRemoval(context: *anyopaque, removal: session_set.Removal) void {
+    if (removal.owner_id == 0) return;
+    const removal_context: *RemovalContext = @ptrCast(@alignCast(context));
+    var guard = removal_context.store.activity.lockExisting(
+        removal.owner_id,
+    ) orelse @panic("missing principal activity during session removal");
+    defer guard.deinit();
+    const change = removalChange(removal_context.info_hash, removal);
+    guard.commit(change);
+}
+
+fn removalChange(
+    info_hash: types.InfoHash,
+    removal: session_set.Removal,
+) principal_activity.Change {
+    return .{
+        .info_hash = info_hash,
+        .session_delta = if (removal.removed_session) -1 else 0,
+        .leech_session_delta = if (removal.removed_session and
+            !removal.seeder) -1 else 0,
+        .seed_session_delta = if (removal.removed_session and
+            removal.seeder) -1 else 0,
+        .source_prefix = principal_activity.prefixKey(removal.address),
+        .prefix_endpoint_delta = -1,
+        .stopped = true,
+    };
+}
+
+fn upsertActivityChange(
+    info_hash: types.InfoHash,
+    inspection: session_set.ActivityInspection,
+    address: types.IpAddress,
+    seeder: bool,
+) principal_activity.Change {
+    var change: principal_activity.Change = .{ .info_hash = info_hash };
+    switch (inspection.preview) {
+        .insert_session => {
+            change.session_delta = 1;
+            if (seeder)
+                change.seed_session_delta = 1
+            else
+                change.leech_session_delta = 1;
+            change.source_prefix = principal_activity.prefixKey(address);
+            change.prefix_endpoint_delta = 1;
+        },
+        .insert_endpoint => {
+            change.source_prefix = principal_activity.prefixKey(address);
+            change.prefix_endpoint_delta = 1;
+        },
+        .replace_stale_endpoint => {
+            change.source_prefix = principal_activity.prefixKey(address);
+            change.prefix_endpoint_delta = 1;
+            change.replaced_source_prefix = principal_activity.prefixKey(
+                inspection.replaced_address.?,
+            );
+        },
+        .renewal, .session_only_renewal => {},
+    }
+    if (inspection.seeder_before) |was_seeder| {
+        if (was_seeder != seeder) {
+            change.leech_session_delta = if (seeder) -1 else 1;
+            change.seed_session_delta = if (seeder) 1 else -1;
+            change.seed_recovery = seeder;
+        }
+    }
+    return change;
+}
+
+fn limitError(rejection: principal_activity.Rejection) StoreError {
+    return switch (rejection) {
+        .session_limit => error.PrincipalSessionLimit,
+        .leech_torrent_limit => error.PrincipalLeechTorrentLimit,
+        .seed_torrent_limit => error.PrincipalSeedTorrentLimit,
+        .sessions_per_torrent_limit => error.PrincipalTorrentSessionLimit,
+        .source_prefix_limit => error.PrincipalSourcePrefixLimit,
+    };
+}
+
+fn reserveActivity(
+    guard: *principal_activity.Manager.Guard,
+    limits: types.PrincipalLimits,
+    change: principal_activity.Change,
+) StoreError!?principal_activity.Rejection {
+    return guard.reserve(limits, change) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidActivityChange => @panic("invalid principal activity reservation"),
+    };
+}
+
+const ClearCounts = struct {
+    endpoints: usize = 0,
+    sessions: usize = 0,
+    seeds: usize = 0,
+    multi_endpoint_sessions: usize = 0,
+
+    fn add(self: *ClearCounts, other: ClearCounts) void {
+        self.endpoints += other.endpoints;
+        self.sessions += other.sessions;
+        self.seeds += other.seeds;
+        self.multi_endpoint_sessions += other.multi_endpoint_sessions;
     }
 };
 
@@ -95,24 +248,45 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     shards: []Shard,
     shard_seed: u64,
+    session_secret: [16]u8,
     options: Options,
     swarm_count: std.atomic.Value(usize) = .init(0),
     peer_count: std.atomic.Value(usize) = .init(0),
+    session_count: std.atomic.Value(usize) = .init(0),
+    multi_endpoint_session_count: std.atomic.Value(usize) = .init(0),
     seed_count: std.atomic.Value(usize) = .init(0),
     sweep_cursor: std.atomic.Value(usize) = .init(0),
+    activity: principal_activity.Manager,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, options: Options) !Store {
         if (!std.math.isPowerOfTwo(options.shard_count)) return error.InvalidShardCount;
+        if (options.max_endpoints_per_session == 0 or
+            options.max_endpoints_per_session >
+                session_set.max_endpoints_per_session or
+            options.max_endpoints_per_family == 0 or
+            options.max_endpoints_per_family >
+                options.max_endpoints_per_session or
+            options.max_endpoints_per_family >
+                session_set.max_endpoints_per_family)
+            return error.InvalidEndpointLimit;
         const shards = try allocator.alloc(Shard, options.shard_count);
         for (shards) |*shard| shard.* = .{};
         var shard_seed: u64 = undefined;
         io.random(std.mem.asBytes(&shard_seed));
+        var session_secret: [16]u8 = undefined;
+        io.random(&session_secret);
         return .{
             .io = io,
             .allocator = allocator,
             .shards = shards,
             .shard_seed = shard_seed,
+            .session_secret = session_secret,
             .options = options,
+            .activity = principal_activity.Manager.init(
+                io,
+                allocator,
+                options.max_sessions,
+            ),
         };
     }
 
@@ -128,6 +302,7 @@ pub const Store = struct {
             shard.sweep_keys.deinit(self.allocator);
         }
         self.allocator.free(self.shards);
+        self.activity.deinit();
         self.* = undefined;
     }
 
@@ -175,10 +350,21 @@ pub const Store = struct {
             if (swarm.access != access or
                 (access == .private and swarm.groups != groups))
             {
-                const old_seeds = swarm.seedCount();
-                const old_peers = swarm.clearPeers(self.allocator);
-                _ = self.peer_count.fetchSub(old_peers, .monotonic);
-                _ = self.seed_count.fetchSub(old_seeds, .monotonic);
+                var removal_context: RemovalContext = .{
+                    .store = self,
+                    .info_hash = hash,
+                };
+                const old = swarm.clearPeers(self.allocator, .{
+                    .context = &removal_context,
+                    .on_removal = observeRemoval,
+                });
+                _ = self.peer_count.fetchSub(old.endpoints, .monotonic);
+                _ = self.session_count.fetchSub(old.sessions, .monotonic);
+                _ = self.seed_count.fetchSub(old.seeds, .monotonic);
+                _ = self.multi_endpoint_session_count.fetchSub(
+                    old.multi_endpoint_sessions,
+                    .monotonic,
+                );
             }
             swarm.access = access;
             swarm.groups = groups;
@@ -221,8 +407,6 @@ pub const Store = struct {
         var candidate_iterator = candidate.iterator();
         while (candidate_iterator.next()) |entry| {
             const rule = entry.value_ptr.*;
-            if (rule.access == .private and rule.groups == 0)
-                return error.PrivateTorrentHasNoGroups;
             stages.appendAssumeCapacity(.{
                 .hash = entry.key_ptr.*,
                 .rule = rule,
@@ -296,13 +480,18 @@ pub const Store = struct {
             stage.node = node;
         }
 
-        var removed_peers: usize = 0;
-        var removed_seeds: usize = 0;
+        var cleared: ClearCounts = .{};
         for (remove_hashes.items) |hash| {
             const shard = &self.shards[self.shardIndex(hash)];
             const removed = removeSwarmLocked(shard, hash).?;
-            removed_seeds += removed.seedCount();
-            removed_peers += removed.clearPeers(self.allocator);
+            var removal_context: RemovalContext = .{
+                .store = self,
+                .info_hash = hash,
+            };
+            cleared.add(removed.clearPeers(self.allocator, .{
+                .context = &removal_context,
+                .on_removal = observeRemoval,
+            }));
             self.allocator.destroy(removed);
         }
 
@@ -313,8 +502,14 @@ pub const Store = struct {
                     (stage.rule.access == .private and
                         swarm.groups != stage.rule.groups))
                 {
-                    removed_seeds += swarm.seedCount();
-                    removed_peers += swarm.clearPeers(self.allocator);
+                    var removal_context: RemovalContext = .{
+                        .store = self,
+                        .info_hash = stage.hash,
+                    };
+                    cleared.add(swarm.clearPeers(self.allocator, .{
+                        .context = &removal_context,
+                        .on_removal = observeRemoval,
+                    }));
                 }
                 swarm.access = stage.rule.access;
                 swarm.groups = stage.rule.groups;
@@ -328,10 +523,17 @@ pub const Store = struct {
                 stage.inserted = true;
             }
         }
-        if (removed_peers != 0)
-            _ = self.peer_count.fetchSub(removed_peers, .monotonic);
-        if (removed_seeds != 0)
-            _ = self.seed_count.fetchSub(removed_seeds, .monotonic);
+        if (cleared.endpoints != 0)
+            _ = self.peer_count.fetchSub(cleared.endpoints, .monotonic);
+        if (cleared.sessions != 0)
+            _ = self.session_count.fetchSub(cleared.sessions, .monotonic);
+        if (cleared.seeds != 0)
+            _ = self.seed_count.fetchSub(cleared.seeds, .monotonic);
+        if (cleared.multi_endpoint_sessions != 0)
+            _ = self.multi_endpoint_session_count.fetchSub(
+                cleared.multi_endpoint_sessions,
+                .monotonic,
+            );
         if (missing > remove_hashes.items.len) {
             _ = self.swarm_count.fetchAdd(
                 missing - remove_hashes.items.len,
@@ -381,7 +583,8 @@ pub const Store = struct {
         return switch (class) {
             .public => swarm.access == .public,
             .private => |principal| swarm.access == .private and
-                (swarm.groups == 0 or (swarm.groups & principal.groups) != 0),
+                swarm.groups != 0 and
+                (swarm.groups & principal.groups) != 0,
         };
     }
 
@@ -390,6 +593,17 @@ pub const Store = struct {
         request: types.AnnounceRequest,
         result: *types.AnnounceResult,
     ) StoreError!void {
+        var ignored: ?AnnounceTransition = null;
+        return self.announceWithTransition(request, result, &ignored);
+    }
+
+    pub fn announceWithTransition(
+        self: *Store,
+        request: types.AnnounceRequest,
+        result: *types.AnnounceResult,
+        transition: *?AnnounceTransition,
+    ) StoreError!void {
+        transition.* = null;
         result.reset();
         if (request.port == 0) return error.InvalidPort;
         if (request.event == .completed and request.left != 0) return error.InvalidCompletion;
@@ -416,10 +630,13 @@ pub const Store = struct {
         swarm.last_activity_seconds = request.now_seconds;
         const seeder = request.left == 0;
         const completed = request.event == .completed;
-        const wanted: usize = @min(
-            @min(request.numwant, self.options.max_numwant),
-            types.max_numwant,
-        );
+        const wanted: usize = if (request.event == .stopped)
+            0
+        else
+            @min(
+                @min(request.numwant, self.options.max_numwant),
+                types.max_numwant,
+            );
         var endpoint_material: [18]u8 = undefined;
         const endpoint_len: usize = switch (request.source) {
             .v4 => |address| blk: {
@@ -441,168 +658,248 @@ pub const Store = struct {
             endpoint_material[0..endpoint_len],
         );
 
-        var exclude4: ?types.CompactV4 = null;
-        var exclude6: ?types.CompactV6 = null;
-        switch (request.source) {
-            .v4 => {
-                const endpoint = types.Endpoint{ .address = request.source, .port = request.port };
-                const key = endpoint.compactV4().?;
-                exclude4 = key;
-                const seeds_before = swarm.peers4.seed_count;
-                if (request.event == .stopped) {
-                    if (swarm.peers4.remove(self.allocator, key)) {
-                        _ = self.peer_count.fetchSub(1, .monotonic);
-                    }
-                } else {
-                    const inserting = swarm.peers4.findIndex(key) == null;
-                    if (inserting and swarm.peerCount() >= self.options.max_peers_per_swarm)
-                        return error.CapacityExceeded;
-                    if (inserting and !reserve(&self.peer_count, self.options.max_peers))
-                        return error.CapacityExceeded;
-                    errdefer if (inserting) {
-                        _ = self.peer_count.fetchSub(1, .monotonic);
-                    };
-                    const update = try swarm.peers4.upsert(
-                        self.allocator,
-                        key,
-                        request.now_seconds,
-                        seeder,
-                        completed,
+        const session_tag = session_set.deriveTag(self.session_secret, request);
+        const replacement_cutoff =
+            request.now_seconds -| self.options.peer_timeout_seconds;
+        const endpoint: types.Endpoint = .{
+            .address = request.source,
+            .port = request.port,
+        };
+        const owner_id: u64 = switch (request.request_class) {
+            .public => 0,
+            .private => |principal| principal.id,
+        };
+        if (request.event == .stopped) {
+            var activity_guard: ?principal_activity.Manager.Guard = null;
+            defer if (activity_guard) |*guard| guard.deinit();
+            var activity_change: ?principal_activity.Change = null;
+            if (request.request_class == .private) {
+                const principal = request.request_class.private;
+                if (swarm.sessions.inspectStop(
+                    session_tag,
+                    request.source,
+                )) |removal| {
+                    if (removal.owner_id != principal.id)
+                        return error.SessionOwnerMismatch;
+                    activity_change = removalChange(
+                        request.info_hash,
+                        removal,
                     );
-                    std.debug.assert(update.inserted == inserting);
-                    if (update.completion_transition) swarm.completed += 1;
+                    activity_guard = try self.activity.lock(principal.id);
+                    if (try reserveActivity(
+                        &activity_guard.?,
+                        request.principal_limits,
+                        activity_change.?,
+                    )) |rejection| return limitError(rejection);
                 }
-                self.adjustSeedCount(seeds_before, swarm.peers4.seed_count);
-            },
-            .v6 => {
-                const endpoint = types.Endpoint{ .address = request.source, .port = request.port };
-                const key = endpoint.compactV6().?;
-                exclude6 = key;
-                const seeds_before = swarm.peers6.seed_count;
-                if (request.event == .stopped) {
-                    if (swarm.peers6.remove(self.allocator, key)) {
-                        _ = self.peer_count.fetchSub(1, .monotonic);
-                    }
-                } else {
-                    const inserting = swarm.peers6.findIndex(key) == null;
-                    if (inserting and swarm.peerCount() >= self.options.max_peers_per_swarm)
-                        return error.CapacityExceeded;
-                    if (inserting and !reserve(&self.peer_count, self.options.max_peers))
-                        return error.CapacityExceeded;
-                    errdefer if (inserting) {
-                        _ = self.peer_count.fetchSub(1, .monotonic);
-                    };
-                    const update = try swarm.peers6.upsert(
-                        self.allocator,
-                        key,
-                        request.now_seconds,
-                        seeder,
-                        completed,
-                    );
-                    std.debug.assert(update.inserted == inserting);
-                    if (update.completion_transition) swarm.completed += 1;
-                }
-                self.adjustSeedCount(seeds_before, swarm.peers6.seed_count);
-            },
+            }
+            const seeds_before = swarm.sessions.seed_count;
+            var stopped = swarm.sessions.stop(
+                self.allocator,
+                session_tag,
+                request.source,
+            );
+            if (!stopped.removed_endpoint and request.key_present) {
+                stopped = try swarm.sessions.observeSessionOnlyStop(
+                    session_tag,
+                    owner_id,
+                );
+            }
+            if (stopped.removed_endpoint and activity_change != null)
+                activity_guard.?.commit(activity_change.?);
+            if (stopped.removed_endpoint)
+                _ = self.peer_count.fetchSub(1, .monotonic);
+            if (stopped.removed_session)
+                _ = self.session_count.fetchSub(1, .monotonic);
+            if (stopped.ceased_multi_endpoint)
+                _ = self.multi_endpoint_session_count.fetchSub(
+                    1,
+                    .monotonic,
+                );
+            self.adjustSeedCount(seeds_before, swarm.sessions.seed_count);
+            if (stopped.observed_session) {
+                transition.* = .{
+                    .session_tag = session_tag,
+                    .session_sequence = stopped.announce_sequence,
+                    .session_incarnation = stopped.session_incarnation,
+                    .event = .stopped,
+                    .removed_endpoint = stopped.removed_endpoint,
+                    .removed_session = stopped.removed_session,
+                    .seeder_after = stopped.was_seeder and
+                        !stopped.removed_session,
+                };
+            }
+        } else {
+            const inspection = swarm.sessions.inspectUpsertWithLimits(
+                session_tag,
+                request.source,
+                replacement_cutoff,
+                self.options.max_endpoints_per_session,
+                self.options.max_endpoints_per_family,
+            );
+            const preview = inspection.preview;
+            if (request.quarantine_new_endpoints and
+                preview != .renewal and preview != .session_only_renewal)
+                return error.HeuristicQuarantine;
+            if (preview == .renewal and request.event == .none and
+                request.principal_limits.minimum_announce_interval_seconds !=
+                    0 and
+                request.now_seconds -| inspection.last_seen_seconds <
+                    request.principal_limits.minimum_announce_interval_seconds)
+                return error.PrincipalMinimumInterval;
+            const inserting_session = preview == .insert_session;
+            const inserting_endpoint =
+                preview == .insert_session or preview == .insert_endpoint;
+            if (inserting_session and
+                swarm.sessionCount() >= self.options.max_sessions_per_swarm)
+                return error.CapacityExceeded;
+            if (inserting_endpoint and
+                swarm.peerCount() >= self.options.max_peers_per_swarm)
+                return error.CapacityExceeded;
+            if (inserting_session and
+                !reserve(&self.session_count, self.options.max_sessions))
+                return error.CapacityExceeded;
+            errdefer {
+                if (inserting_session)
+                    _ = self.session_count.fetchSub(1, .monotonic);
+            }
+            if (inserting_endpoint and
+                !reserve(&self.peer_count, self.options.max_peers))
+            {
+                return error.CapacityExceeded;
+            }
+            errdefer {
+                if (inserting_endpoint)
+                    _ = self.peer_count.fetchSub(1, .monotonic);
+            }
+            var activity_guard: ?principal_activity.Manager.Guard = null;
+            defer if (activity_guard) |*guard| guard.deinit();
+            var activity_change: ?principal_activity.Change = null;
+            var rate_reservation: ?principal_activity.RateReservation = null;
+            if (request.request_class == .private) {
+                if (!inserting_session and inspection.owner_id != owner_id)
+                    return error.SessionOwnerMismatch;
+                activity_change = upsertActivityChange(
+                    request.info_hash,
+                    inspection,
+                    request.source,
+                    seeder,
+                );
+                activity_guard = try self.activity.lock(owner_id);
+                rate_reservation = activity_guard.?.reserveRate(
+                    request.principal_limits,
+                    request.now_seconds,
+                ) orelse return error.PrincipalRateLimit;
+                if (try reserveActivity(
+                    &activity_guard.?,
+                    request.principal_limits,
+                    activity_change.?,
+                )) |rejection| return limitError(rejection);
+            }
+            const seeds_before = swarm.sessions.seed_count;
+            const update = try swarm.sessions.upsertOwnedWithLimits(
+                self.allocator,
+                session_tag,
+                endpoint,
+                request.now_seconds,
+                seeder,
+                completed,
+                request.event == .started and !seeder,
+                replacement_cutoff,
+                self.options.max_endpoints_per_session,
+                self.options.max_endpoints_per_family,
+                owner_id,
+            );
+            if (activity_change) |change|
+                activity_guard.?.commit(change);
+            if (rate_reservation) |reservation|
+                activity_guard.?.commitRate(
+                    request.principal_limits,
+                    reservation,
+                );
+            _ = swarm.sessions.setVisibility(session_tag, request.visible);
+            std.debug.assert(
+                update.inserted_session == inserting_session and
+                    update.inserted_endpoint == inserting_endpoint,
+            );
+            if (update.completion_transition) swarm.completed += 1;
+            if (update.became_multi_endpoint)
+                _ = self.multi_endpoint_session_count.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+            self.adjustSeedCount(seeds_before, swarm.sessions.seed_count);
+            transition.* = .{
+                .session_tag = session_tag,
+                .session_sequence = update.announce_sequence,
+                .session_incarnation = update.session_incarnation,
+                .event = request.event,
+                .inserted_session = update.inserted_session,
+                .inserted_endpoint = update.inserted_endpoint,
+                .endpoint_retention_skipped = update.endpoint_retention_skipped,
+                .completion_transition = update.completion_transition,
+                .seeder_after = seeder,
+            };
         }
 
         result.complete = @intCast(@min(
-            @as(u64, swarm.peers4.seed_count) + @as(u64, swarm.peers6.seed_count),
+            @as(u64, swarm.sessions.seed_count),
             std.math.maxInt(u32),
         ));
-        const total = swarm.peerCount();
+        const total = swarm.visibleSessionCount();
         result.incomplete = @intCast(@min(total - result.complete, std.math.maxInt(u32)));
         result.downloaded = swarm.completed;
         result.interval_seconds = self.options.announce_interval_seconds;
 
-        switch (request.response_mode) {
-            .same_family => switch (request.source) {
-                .v4 => self.fillPeers4(swarm, result, wanted, exclude4, random_seed),
-                .v6 => self.fillPeers6(swarm, result, wanted, exclude6, random_seed),
-            },
-            .mixed => self.fillMixed(
-                swarm,
-                result,
-                wanted,
-                exclude4,
-                exclude6,
-                random_seed,
-            ),
+        self.fillPeers(
+            swarm,
+            result,
+            wanted,
+            session_tag,
+            request.source,
+            request.response_mode,
+            random_seed,
+        );
+    }
+
+    fn fillPeers(
+        self: *Store,
+        swarm: *const Swarm,
+        result: *types.AnnounceResult,
+        wanted: usize,
+        exclude: session_set.SessionTag,
+        requester: types.IpAddress,
+        mode: types.ResponseMode,
+        seed: u64,
+    ) void {
+        _ = self;
+        if (wanted == 0) return;
+        var samples: [types.max_numwant]session_set.Sample = undefined;
+        const count = swarm.sessions.sample(
+            samples[0..wanted],
+            exclude,
+            requester,
+            if (mode == .same_family) requester.family() else null,
+            seed,
+        );
+        for (samples[0..count]) |sample| {
+            const compact_endpoint: types.Endpoint = .{
+                .address = sample.endpoint.address,
+                .port = sample.endpoint.port,
+            };
+            switch (sample.endpoint.address) {
+                .v4 => {
+                    result.peers_v4[result.peers_v4_len] =
+                        compact_endpoint.compactV4().?;
+                    result.peers_v4_len += 1;
+                },
+                .v6 => {
+                    result.peers_v6[result.peers_v6_len] =
+                        compact_endpoint.compactV6().?;
+                    result.peers_v6_len += 1;
+                },
+            }
         }
-    }
-
-    fn fillPeers4(
-        self: *Store,
-        swarm: *const Swarm,
-        result: *types.AnnounceResult,
-        wanted: usize,
-        exclude: ?types.CompactV4,
-        seed: u64,
-    ) void {
-        _ = self;
-        const remaining = wanted -| result.totalPeers();
-        if (remaining == 0) return;
-        const count = swarm.peers4.sample(
-            result.peers_v4[0..remaining],
-            exclude,
-            seed,
-        );
-        result.peers_v4_len = @intCast(count);
-    }
-
-    fn fillPeers6(
-        self: *Store,
-        swarm: *const Swarm,
-        result: *types.AnnounceResult,
-        wanted: usize,
-        exclude: ?types.CompactV6,
-        seed: u64,
-    ) void {
-        _ = self;
-        const remaining = wanted -| result.totalPeers();
-        if (remaining == 0) return;
-        const count = swarm.peers6.sample(
-            result.peers_v6[0..remaining],
-            exclude,
-            seed,
-        );
-        result.peers_v6_len = @intCast(count);
-    }
-
-    fn fillMixed(
-        self: *Store,
-        swarm: *const Swarm,
-        result: *types.AnnounceResult,
-        wanted: usize,
-        exclude4: ?types.CompactV4,
-        exclude6: ?types.CompactV6,
-        seed: u64,
-    ) void {
-        _ = self;
-        const available4 = swarm.peers4.count() -
-            @intFromBool(exclude4 != null and swarm.peers4.findIndex(exclude4.?) != null);
-        const available6 = swarm.peers6.count() -
-            @intFromBool(exclude6 != null and swarm.peers6.findIndex(exclude6.?) != null);
-        var target4 = @min(available4, (wanted + 1) / 2);
-        var target6 = @min(available6, wanted - target4);
-        var remaining = wanted - target4 - target6;
-        const extra4 = @min(available4 - target4, remaining);
-        target4 += extra4;
-        remaining -= extra4;
-        target6 += @min(available6 - target6, remaining);
-
-        const count4 = swarm.peers4.sample(
-            result.peers_v4[0..target4],
-            exclude4,
-            seed ^ 0x5a5a5a5a,
-        );
-        const count6 = swarm.peers6.sample(
-            result.peers_v6[0..target6],
-            exclude6,
-            seed ^ 0xa5a5a5a5,
-        );
-        result.peers_v4_len = @intCast(count4);
-        result.peers_v6_len = @intCast(count6);
     }
 
     pub fn scrape(
@@ -616,12 +913,15 @@ pub const Store = struct {
         const swarm = shard.swarms.get(hash) orelse return null;
         if (!authorize(swarm, class) or swarm.access == .denied) return null;
         const complete: u32 = @intCast(@min(
-            @as(u64, swarm.peers4.seed_count) + @as(u64, swarm.peers6.seed_count),
+            @as(u64, swarm.sessions.seed_count),
             std.math.maxInt(u32),
         ));
         return .{
             .complete = complete,
-            .incomplete = @intCast(@min(swarm.peerCount() - complete, std.math.maxInt(u32))),
+            .incomplete = @intCast(@min(
+                swarm.visibleSessionCount() - complete,
+                std.math.maxInt(u32),
+            )),
             .downloaded = swarm.completed,
         };
     }
@@ -657,7 +957,7 @@ pub const Store = struct {
             visited += 1;
             if (swarm.access != .public) continue;
             const complete: u32 = @intCast(@min(
-                @as(u64, swarm.peers4.seed_count) + @as(u64, swarm.peers6.seed_count),
+                @as(u64, swarm.sessions.seed_count),
                 std.math.maxInt(u32),
             ));
             out[written] = .{
@@ -665,7 +965,7 @@ pub const Store = struct {
                 .stats = .{
                     .complete = complete,
                     .incomplete = @intCast(@min(
-                        swarm.peerCount() - complete,
+                        swarm.visibleSessionCount() - complete,
                         std.math.maxInt(u32),
                     )),
                     .downloaded = swarm.completed,
@@ -685,7 +985,9 @@ pub const Store = struct {
         const cutoff = now_seconds -| self.options.peer_timeout_seconds;
         const empty_cutoff = now_seconds -| self.options.empty_swarm_timeout_seconds;
         var removed: usize = 0;
+        var removed_sessions: usize = 0;
         var removed_seeds: usize = 0;
+        var ceased_multi_endpoint_sessions: usize = 0;
         var removed_swarms: usize = 0;
         var examined: usize = 0;
         const start = self.sweep_cursor.fetchAdd(1, .monotonic) % self.shards.len;
@@ -708,26 +1010,26 @@ pub const Store = struct {
                 const swarm = shard.swarms.get(hash).?;
                 visits += 1;
                 examined += 1;
-                const v4_seeds_before = swarm.peers4.seed_count;
-                const v4 = swarm.peers4.expireBefore(
+                const seeds_before = swarm.sessions.seed_count;
+                var removal_context: RemovalContext = .{
+                    .store = self,
+                    .info_hash = hash,
+                };
+                const expired = swarm.sessions.expireBeforeObserved(
                     self.allocator,
                     cutoff,
                     @min(64, budget - examined),
+                    .{
+                        .context = &removal_context,
+                        .on_removal = observeRemoval,
+                    },
                 );
-                examined += v4.examined;
-                removed += v4.removed;
-                removed_seeds += v4_seeds_before - swarm.peers4.seed_count;
-                if (examined < budget) {
-                    const v6_seeds_before = swarm.peers6.seed_count;
-                    const v6 = swarm.peers6.expireBefore(
-                        self.allocator,
-                        cutoff,
-                        @min(64, budget - examined),
-                    );
-                    examined += v6.examined;
-                    removed += v6.removed;
-                    removed_seeds += v6_seeds_before - swarm.peers6.seed_count;
-                }
+                examined += expired.examined_endpoints;
+                removed += expired.removed_endpoints;
+                removed_sessions += expired.removed_sessions;
+                removed_seeds += seeds_before - swarm.sessions.seed_count;
+                ceased_multi_endpoint_sessions +=
+                    expired.ceased_multi_endpoint_sessions;
 
                 if (!swarm.registered and swarm.peerCount() == 0 and
                     swarm.last_activity_seconds <= empty_cutoff)
@@ -743,8 +1045,15 @@ pub const Store = struct {
             shard.mutex.unlock(self.io);
         }
         if (removed != 0) _ = self.peer_count.fetchSub(removed, .monotonic);
+        if (removed_sessions != 0)
+            _ = self.session_count.fetchSub(removed_sessions, .monotonic);
         if (removed_seeds != 0)
             _ = self.seed_count.fetchSub(removed_seeds, .monotonic);
+        if (ceased_multi_endpoint_sessions != 0)
+            _ = self.multi_endpoint_session_count.fetchSub(
+                ceased_multi_endpoint_sessions,
+                .monotonic,
+            );
         if (removed_swarms != 0)
             _ = self.swarm_count.fetchSub(removed_swarms, .monotonic);
         return removed;
@@ -854,6 +1163,271 @@ test "public announce, self exclusion, completion, and scrape" {
     try std.testing.expectEqual(@as(u64, 1), stats.downloaded);
 }
 
+test "multi-address announces with distinct tracker keys are one logical session" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 8 },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x31);
+    const peer_id: types.PeerId = @splat(0x41);
+    var result: types.AnnounceResult = .{};
+    const base: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .peer_id = peer_id,
+        .source = .{ .v6 = @splat(1) },
+        .port = 6881,
+        .event = .started,
+        .left = 10,
+        .key = 0,
+        .key_present = true,
+        .now_seconds = 1,
+    };
+    var first_transition: ?AnnounceTransition = null;
+    try store.announceWithTransition(base, &result, &first_transition);
+    try std.testing.expectEqual(@as(u64, 1), first_transition.?.session_sequence);
+    try std.testing.expect(first_transition.?.inserted_session);
+    var second_address = base;
+    second_address.source = .{ .v4 = .{ 192, 0, 2, 1 } };
+    second_address.port = 6882;
+    // qBittorrent/libtorrent may issue a different tracker key from each
+    // local listen socket. The shared peer ID must still describe one
+    // logical torrent session.
+    second_address.key = 0xa5a5_1234;
+    second_address.event = .completed;
+    second_address.left = 0;
+    second_address.now_seconds = 2;
+    var second_transition: ?AnnounceTransition = null;
+    try store.announceWithTransition(
+        second_address,
+        &result,
+        &second_transition,
+    );
+    try std.testing.expectEqual(
+        first_transition.?.session_tag,
+        second_transition.?.session_tag,
+    );
+    try std.testing.expectEqual(
+        @as(u64, 2),
+        second_transition.?.session_sequence,
+    );
+    try std.testing.expect(second_transition.?.inserted_endpoint);
+    try std.testing.expect(second_transition.?.completion_transition);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        store.session_count.load(.monotonic),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        store.peer_count.load(.monotonic),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        store.multi_endpoint_session_count.load(.monotonic),
+    );
+    try std.testing.expectEqual(@as(u64, 1), result.downloaded);
+    try std.testing.expectEqual(@as(u32, 1), result.complete);
+
+    var observer = base;
+    observer.peer_id = @splat(0x42);
+    observer.key = 1;
+    observer.event = .started;
+    observer.now_seconds = 3;
+    try store.announce(observer, &result);
+    try std.testing.expectEqual(@as(usize, 1), result.totalPeers());
+
+    var repeated = base;
+    repeated.event = .completed;
+    repeated.left = 0;
+    repeated.now_seconds = 4;
+    try store.announce(repeated, &result);
+    try std.testing.expectEqual(@as(u64, 1), result.downloaded);
+
+    second_address.event = .stopped;
+    second_address.now_seconds = 5;
+    var stop_transition: ?AnnounceTransition = null;
+    try store.announceWithTransition(
+        second_address,
+        &result,
+        &stop_transition,
+    );
+    try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
+    try std.testing.expectEqual(
+        first_transition.?.session_tag,
+        stop_transition.?.session_tag,
+    );
+    try std.testing.expectEqual(
+        @as(u64, 4),
+        stop_transition.?.session_sequence,
+    );
+    try std.testing.expect(stop_transition.?.removed_endpoint);
+    try std.testing.expect(!stop_transition.?.removed_session);
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        store.session_count.load(.monotonic),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        store.peer_count.load(.monotonic),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        store.multi_endpoint_session_count.load(.monotonic),
+    );
+
+    var restart = base;
+    restart.now_seconds = 6;
+    try store.announce(restart, &result);
+    repeated.now_seconds = 7;
+    try store.announce(repeated, &result);
+    try std.testing.expectEqual(@as(u64, 2), result.downloaded);
+}
+
+test "endpoint overflow renews one session while retaining two IPv6 addresses" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 8 },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x33);
+    const peer_id: types.PeerId = @splat(0x43);
+    var result: types.AnnounceResult = .{};
+    for (1..6) |index| {
+        var address: [16]u8 = @splat(0);
+        address[0] = 0x20;
+        address[1] = 0x01;
+        address[15] = @intCast(index);
+        try store.announce(.{
+            .info_hash = hash,
+            .peer_id = peer_id,
+            .source = .{ .v6 = address },
+            .port = @intCast(6880 + index),
+            .event = if (index == 1)
+                .started
+            else if (index == 5)
+                .completed
+            else
+                .none,
+            .left = if (index == 5) 0 else 10,
+            .key = @intCast(index),
+            .key_present = true,
+            .now_seconds = index,
+        }, &result);
+    }
+    const stats = store.scrape(hash, .public).?;
+    try std.testing.expectEqual(@as(u32, 1), stats.complete);
+    try std.testing.expectEqual(@as(u64, 1), stats.downloaded);
+    try std.testing.expectEqual(@as(usize, 1), store.session_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), store.peer_count.load(.monotonic));
+}
+
+test "private endpoint overflow renews accounting session without rejection" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{
+            .shard_count = 8,
+            .max_endpoints_per_session = 2,
+            .max_endpoints_per_family = 2,
+        },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x34);
+    try store.registerSwarm(hash, .private, 1, 1);
+    var result: types.AnnounceResult = .{};
+    var last_transition: ?AnnounceTransition = null;
+    for (1..4) |index| {
+        var address: [16]u8 = @splat(0);
+        address[0] = 0x20;
+        address[1] = 0x01;
+        address[15] = @intCast(index);
+        try store.announceWithTransition(.{
+            .info_hash = hash,
+            .peer_id = @splat(0x44),
+            .source = .{ .v6 = address },
+            .port = @intCast(6880 + index),
+            .event = if (index == 3) .completed else .none,
+            .left = if (index == 3) 0 else 10,
+            .key = @intCast(index),
+            .key_present = true,
+            .request_class = .{ .private = .{ .id = 7, .groups = 1 } },
+            .now_seconds = index,
+        }, &result, &last_transition);
+    }
+    try std.testing.expect(last_transition.?.endpoint_retention_skipped);
+    try std.testing.expect(last_transition.?.completion_transition);
+    try std.testing.expectEqual(@as(u64, 3), last_transition.?.session_sequence);
+    try std.testing.expectEqual(@as(usize, 1), store.session_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), store.peer_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), result.complete);
+    try std.testing.expectEqual(@as(u64, 1), result.downloaded);
+
+    var stopped_address: [16]u8 = @splat(0);
+    stopped_address[0] = 0x20;
+    stopped_address[1] = 0x01;
+    stopped_address[15] = 3;
+    const private_shard = store.shardFor(hash);
+    const private_swarm = private_shard.swarms.get(hash).?;
+    try std.testing.expect(
+        private_swarm.sessions.inspectStop(
+            last_transition.?.session_tag,
+            .{ .v6 = stopped_address },
+        ) == null,
+    );
+    try store.announceWithTransition(.{
+        .info_hash = hash,
+        .peer_id = @splat(0x44),
+        .source = .{ .v6 = stopped_address },
+        .port = 6883,
+        .event = .stopped,
+        .left = 0,
+        .key = 3,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 7, .groups = 1 } },
+        .now_seconds = 4,
+    }, &result, &last_transition);
+    try std.testing.expectEqual(@as(u64, 4), last_transition.?.session_sequence);
+    try std.testing.expect(!last_transition.?.removed_endpoint);
+    try std.testing.expect(!last_transition.?.removed_session);
+    try std.testing.expectEqual(@as(usize, 1), store.session_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), store.peer_count.load(.monotonic));
+}
+
+test "private principal is part of logical session identity" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 8 },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x51);
+    try store.registerSwarm(hash, .private, 1, 1);
+    var request: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .peer_id = @splat(0x61),
+        .source = .{ .v6 = @splat(3) },
+        .port = 6881,
+        .left = 1,
+        .key = 9,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 1, .groups = 1 } },
+        .now_seconds = 2,
+    };
+    var result: types.AnnounceResult = .{};
+    try store.announce(request, &result);
+    request.request_class = .{ .private = .{ .id = 2, .groups = 1 } };
+    request.source = .{ .v4 = .{ 192, 0, 2, 2 } };
+    request.now_seconds = 3;
+    try store.announce(request, &result);
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        store.session_count.load(.monotonic),
+    );
+    try std.testing.expectEqual(@as(u32, 2), result.incomplete);
+}
+
 test "private swarms never admit public requests" {
     var store = try Store.init(std.testing.io, std.testing.allocator, .{ .shard_count = 4 });
     defer store.deinit();
@@ -874,6 +1448,262 @@ test "private swarms never admit public requests" {
     private_request.request_class = .{ .private = .{ .id = 1, .groups = 0b10 } };
     try store.announce(private_request, &result);
     try std.testing.expectEqual(@as(usize, 1), store.peer_count.load(.monotonic));
+}
+
+test "private session limits reject new state and stop releases capacity" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 4 },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x81);
+    try store.registerSwarm(hash, .private, 1, 1);
+    const limits: types.PrincipalLimits = .{ .max_sessions = 1 };
+    var request: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .peer_id = @splat(1),
+        .source = .{ .v6 = @splat(1) },
+        .port = 6881,
+        .left = 1,
+        .key = 1,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 7, .groups = 1 } },
+        .principal_limits = limits,
+        .now_seconds = 2,
+    };
+    var result: types.AnnounceResult = .{};
+    try store.announce(request, &result);
+    request.now_seconds = 3;
+    try store.announce(request, &result);
+
+    var second = request;
+    second.peer_id = @splat(2);
+    second.source = .{ .v6 = @splat(2) };
+    second.key = 2;
+    try std.testing.expectError(
+        error.PrincipalSessionLimit,
+        store.announce(second, &result),
+    );
+
+    request.event = .stopped;
+    request.now_seconds = 4;
+    try store.announce(request, &result);
+    second.now_seconds = 5;
+    try store.announce(second, &result);
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        store.activity.counts(7).?.sessions,
+    );
+}
+
+test "private torrent seed and IPv6 prefix limits use logical sessions" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 4 },
+    );
+    defer store.deinit();
+    const first_hash: types.InfoHash = @splat(0x82);
+    const second_hash: types.InfoHash = @splat(0x83);
+    try store.registerSwarm(first_hash, .private, 1, 1);
+    try store.registerSwarm(second_hash, .private, 1, 1);
+    const limits: types.PrincipalLimits = .{
+        .max_leech_torrents = 1,
+        .max_seed_torrents = 0,
+        .max_source_prefixes = 1,
+    };
+    var first_address: [16]u8 = @splat(0);
+    first_address[0] = 0x20;
+    first_address[1] = 0x01;
+    first_address[7] = 1;
+    first_address[15] = 1;
+    var request: types.AnnounceRequest = .{
+        .info_hash = first_hash,
+        .peer_id = @splat(1),
+        .source = .{ .v6 = first_address },
+        .port = 6881,
+        .left = 1,
+        .key = 1,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 8, .groups = 1 } },
+        .principal_limits = limits,
+        .now_seconds = 2,
+    };
+    var result: types.AnnounceResult = .{};
+    try store.announce(request, &result);
+
+    // A temporary address in the same /64 is the same source prefix.
+    var same_prefix = request;
+    same_prefix.peer_id = @splat(2);
+    same_prefix.key = 2;
+    same_prefix.source.v6[15] = 2;
+    try store.announce(same_prefix, &result);
+
+    var other_prefix = request;
+    other_prefix.peer_id = @splat(3);
+    other_prefix.key = 3;
+    other_prefix.source.v6[7] = 2;
+    try std.testing.expectError(
+        error.PrincipalSourcePrefixLimit,
+        store.announce(other_prefix, &result),
+    );
+
+    var other_torrent = request;
+    other_torrent.info_hash = second_hash;
+    other_torrent.peer_id = @splat(4);
+    other_torrent.key = 4;
+    try std.testing.expectError(
+        error.PrincipalLeechTorrentLimit,
+        store.announce(other_torrent, &result),
+    );
+
+    // Completion is recovery of an established session, not a new seed slot.
+    request.left = 0;
+    request.event = .completed;
+    request.now_seconds = 3;
+    try store.announce(request, &result);
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        store.activity.counts(8).?.seed_torrents,
+    );
+
+    var new_seed = request;
+    new_seed.info_hash = second_hash;
+    new_seed.peer_id = @splat(5);
+    new_seed.key = 5;
+    try std.testing.expectError(
+        error.PrincipalSeedTorrentLimit,
+        store.announce(new_seed, &result),
+    );
+}
+
+test "private expiry releases principal capacity" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{
+            .shard_count = 4,
+            .peer_timeout_seconds = 10,
+        },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x84);
+    try store.registerSwarm(hash, .private, 1, 1);
+    var request: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .peer_id = @splat(1),
+        .source = .{ .v6 = @splat(1) },
+        .port = 6881,
+        .left = 1,
+        .key = 1,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 9, .groups = 1 } },
+        .principal_limits = .{ .max_sessions = 1 },
+        .now_seconds = 1,
+    };
+    var result: types.AnnounceResult = .{};
+    try store.announce(request, &result);
+    _ = store.expire(100, 100);
+    try std.testing.expect(store.activity.counts(9) == null);
+    request.peer_id = @splat(2);
+    request.key = 2;
+    request.now_seconds = 101;
+    try store.announce(request, &result);
+}
+
+test "private principal rate and minimum interval are deterministic" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 4 },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x85);
+    try store.registerSwarm(hash, .private, 1, 1);
+    const request: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .peer_id = @splat(1),
+        .source = .{ .v6 = @splat(1) },
+        .port = 6881,
+        .left = 1,
+        .key = 1,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 10, .groups = 1 } },
+        .principal_limits = .{
+            .requests_per_second = 2,
+            .request_burst = 2,
+        },
+        .now_seconds = 1,
+    };
+    var result: types.AnnounceResult = .{};
+    try store.announce(request, &result);
+    var second = request;
+    second.peer_id = @splat(2);
+    second.key = 2;
+    try store.announce(second, &result);
+    var third = request;
+    third.peer_id = @splat(3);
+    third.key = 3;
+    try std.testing.expectError(
+        error.PrincipalRateLimit,
+        store.announce(third, &result),
+    );
+    third.now_seconds = 2;
+    try store.announce(third, &result);
+
+    var interval_request = request;
+    interval_request.principal_limits = .{
+        .minimum_announce_interval_seconds = 10,
+    };
+    interval_request.now_seconds = 3;
+    try std.testing.expectError(
+        error.PrincipalMinimumInterval,
+        store.announce(interval_request, &result),
+    );
+    interval_request.event = .started;
+    try store.announce(interval_request, &result);
+}
+
+test "heuristic quarantine permits renewal and stop but no new endpoint" {
+    var store = try Store.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{ .shard_count = 4 },
+    );
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x86);
+    try store.registerSwarm(hash, .private, 1, 1);
+    var request: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .peer_id = @splat(1),
+        .source = .{ .v6 = @splat(1) },
+        .port = 6881,
+        .left = 1,
+        .key = 1,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 11, .groups = 1 } },
+        .now_seconds = 1,
+    };
+    var result: types.AnnounceResult = .{};
+    try store.announce(request, &result);
+
+    request.quarantine_new_endpoints = true;
+    request.now_seconds = 2;
+    try store.announce(request, &result);
+    var new_endpoint = request;
+    new_endpoint.source = .{ .v6 = @splat(2) };
+    try std.testing.expectError(
+        error.HeuristicQuarantine,
+        store.announce(new_endpoint, &result),
+    );
+    request.event = .stopped;
+    request.now_seconds = 3;
+    try store.announce(request, &result);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        store.peer_count.load(.monotonic),
+    );
 }
 
 test "global capacity reservations cannot overshoot across shards" {
@@ -1052,6 +1882,7 @@ test "policy replacement evicts transitioned peers and removes old registration"
     ).?;
     try std.testing.expectEqual(@as(u32, 0), changed_group_stats.incomplete);
     try std.testing.expectEqual(@as(usize, 1), store.peer_count.load(.monotonic));
+    try std.testing.expect(store.activity.counts(1) == null);
 }
 
 test "failed policy replacement leaves the store unchanged" {
@@ -1117,6 +1948,40 @@ test "existing policy transition needs no swarm-node allocation" {
     try store.applyPolicy(std.testing.allocator, &candidate, 3);
     try std.testing.expectEqual(@as(usize, 0), store.peer_count.load(.monotonic));
     try std.testing.expect(store.scrape(hash, .public) == null);
+}
+
+test "unassigned private policy is staged but denies every principal" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{
+        .shard_count = 1,
+    });
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(0x5e);
+    var candidate: std.AutoHashMapUnmanaged(types.InfoHash, PolicyRule) = .empty;
+    defer candidate.deinit(std.testing.allocator);
+    try candidate.put(std.testing.allocator, hash, .{
+        .access = .private,
+        .groups = 0,
+    });
+    try store.applyPolicy(std.testing.allocator, &candidate, 1);
+    var result: types.AnnounceResult = .{};
+    try std.testing.expectError(
+        error.AccessDenied,
+        store.announce(.{
+            .info_hash = hash,
+            .source = .{ .v6 = @splat(1) },
+            .port = 6881,
+            .left = 1,
+            .now_seconds = 2,
+            .request_class = .{ .private = .{
+                .id = 1,
+                .groups = std.math.maxInt(u64),
+            } },
+        }, &result),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        store.peer_count.load(.monotonic),
+    );
 }
 
 test "announce transition table preserves counts and validates completion" {

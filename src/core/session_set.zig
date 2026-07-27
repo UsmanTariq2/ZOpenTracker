@@ -1,0 +1,1550 @@
+const std = @import("std");
+const types = @import("../types.zig");
+
+pub const SessionTag = [16]u8;
+pub const max_endpoints_per_session: usize = 4;
+pub const max_endpoints_per_family: usize = 2;
+const index_upgrade_threshold = 48;
+const index_downgrade_threshold = 24;
+const SipHash = std.crypto.auth.siphash.SipHash128(2, 4);
+
+const TagContext = struct {
+    pub fn hash(_: TagContext, tag: SessionTag) u64 {
+        return std.mem.readInt(u64, tag[0..8], .little) ^
+            std.math.rotl(
+                u64,
+                std.mem.readInt(u64, tag[8..16], .little),
+                23,
+            );
+    }
+
+    pub fn eql(_: TagContext, a: SessionTag, b: SessionTag) bool {
+        return std.mem.eql(u8, &a, &b);
+    }
+};
+
+const Index = std.HashMapUnmanaged(SessionTag, u32, TagContext, 80);
+
+pub const EndpointRecord = struct {
+    address: types.IpAddress,
+    scope: types.AddressScope,
+    port: u16,
+    last_seen_seconds: u64,
+};
+
+const Overflow = struct {
+    endpoints: [max_endpoints_per_session - 1]EndpointRecord = undefined,
+};
+
+const Record = struct {
+    tag: SessionTag,
+    owner_id: u64,
+    incarnation: u64,
+    seeder: bool,
+    visible: bool,
+    completed_reported: bool,
+    first_seen_seconds: u64,
+    last_seen_seconds: u64,
+    announce_sequence: u64,
+    endpoint_count: u8,
+    inline_endpoint: EndpointRecord,
+    overflow: ?*Overflow = null,
+};
+
+pub const Update = struct {
+    inserted_session: bool = false,
+    inserted_endpoint: bool = false,
+    replaced_stale_endpoint: bool = false,
+    endpoint_retention_skipped: bool = false,
+    became_multi_endpoint: bool = false,
+    completion_transition: bool = false,
+    announce_sequence: u64 = 0,
+    session_incarnation: u64 = 0,
+};
+
+pub const StopResult = struct {
+    observed_session: bool = false,
+    removed_endpoint: bool = false,
+    removed_session: bool = false,
+    ceased_multi_endpoint: bool = false,
+    announce_sequence: u64 = 0,
+    session_incarnation: u64 = 0,
+    was_seeder: bool = false,
+};
+
+pub const ExpireResult = struct {
+    examined_endpoints: usize = 0,
+    removed_endpoints: usize = 0,
+    removed_sessions: usize = 0,
+    ceased_multi_endpoint_sessions: usize = 0,
+};
+
+pub const Sample = struct {
+    tag: SessionTag,
+    endpoint: EndpointRecord,
+    seeder: bool,
+};
+
+pub const Preview = enum {
+    renewal,
+    insert_session,
+    insert_endpoint,
+    replace_stale_endpoint,
+    session_only_renewal,
+};
+
+pub const ActivityInspection = struct {
+    preview: Preview,
+    owner_id: u64 = 0,
+    seeder_before: ?bool = null,
+    endpoint_count: u8 = 0,
+    last_seen_seconds: u64 = 0,
+    replaced_address: ?types.IpAddress = null,
+};
+
+pub const Removal = struct {
+    owner_id: u64,
+    address: types.IpAddress,
+    seeder: bool,
+    removed_session: bool,
+};
+
+pub const RemovalObserver = struct {
+    context: *anyopaque,
+    on_removal: *const fn (*anyopaque, Removal) void,
+};
+
+pub const SessionSet = struct {
+    records: std.ArrayList(Record) = .empty,
+    index: ?Index = null,
+    seed_count: u32 = 0,
+    visible_count: usize = 0,
+    endpoint_count: usize = 0,
+    expiry_session_cursor: usize = 0,
+    expiry_endpoint_cursor: usize = 0,
+    next_incarnation: u64 = 1,
+
+    pub fn deinit(self: *SessionSet, allocator: std.mem.Allocator) void {
+        for (self.records.items) |record| {
+            if (record.overflow) |overflow| allocator.destroy(overflow);
+        }
+        self.records.deinit(allocator);
+        if (self.index) |*index| index.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn count(self: *const SessionSet) usize {
+        return self.records.items.len;
+    }
+
+    pub fn endpointCount(self: *const SessionSet) usize {
+        return self.endpoint_count;
+    }
+
+    pub fn visibleCount(self: *const SessionSet) usize {
+        return self.visible_count;
+    }
+
+    pub fn multiEndpointCount(self: *const SessionSet) usize {
+        var count_value: usize = 0;
+        for (self.records.items) |record| {
+            if (record.endpoint_count > 1) count_value += 1;
+        }
+        return count_value;
+    }
+
+    pub fn findIndex(self: *const SessionSet, tag: SessionTag) ?usize {
+        if (self.index) |index| {
+            return if (index.get(tag)) |value| @intCast(value) else null;
+        }
+        for (self.records.items, 0..) |record, i| {
+            if (std.mem.eql(u8, &record.tag, &tag)) return i;
+        }
+        return null;
+    }
+
+    pub fn previewUpsert(
+        self: *const SessionSet,
+        tag: SessionTag,
+        address: types.IpAddress,
+        replace_before_seconds: u64,
+    ) Preview {
+        return self.previewUpsertWithLimits(
+            tag,
+            address,
+            replace_before_seconds,
+            max_endpoints_per_session,
+            max_endpoints_per_family,
+        );
+    }
+
+    pub fn previewUpsertWithLimits(
+        self: *const SessionSet,
+        tag: SessionTag,
+        address: types.IpAddress,
+        replace_before_seconds: u64,
+        max_endpoints: usize,
+        max_per_family: usize,
+    ) Preview {
+        const record_index = self.findIndex(tag) orelse
+            return .insert_session;
+        const record = &self.records.items[record_index];
+        for (0..record.endpoint_count) |i| {
+            if (endpointAt(record, i).address.eql(address))
+                return .renewal;
+        }
+        if (record.endpoint_count < max_endpoints and
+            familyCount(record, address.family()) < max_per_family)
+            return .insert_endpoint;
+        return if (findReplacement(
+            record,
+            address.family(),
+            replace_before_seconds,
+            max_per_family,
+        ) != null)
+            .replace_stale_endpoint
+        else
+            .session_only_renewal;
+    }
+
+    pub fn inspectUpsertWithLimits(
+        self: *const SessionSet,
+        tag: SessionTag,
+        address: types.IpAddress,
+        replace_before_seconds: u64,
+        max_endpoints: usize,
+        max_per_family: usize,
+    ) ActivityInspection {
+        const preview = self.previewUpsertWithLimits(
+            tag,
+            address,
+            replace_before_seconds,
+            max_endpoints,
+            max_per_family,
+        );
+        const record_index = self.findIndex(tag) orelse
+            return .{ .preview = preview };
+        const record = &self.records.items[record_index];
+        const replacement = if (preview == .replace_stale_endpoint)
+            findReplacement(
+                record,
+                address.family(),
+                replace_before_seconds,
+                max_per_family,
+            )
+        else
+            null;
+        return .{
+            .preview = preview,
+            .owner_id = record.owner_id,
+            .seeder_before = record.seeder,
+            .endpoint_count = record.endpoint_count,
+            .last_seen_seconds = record.last_seen_seconds,
+            .replaced_address = if (replacement) |index_value|
+                endpointAt(record, index_value).address
+            else
+                null,
+        };
+    }
+
+    pub fn inspectStop(
+        self: *const SessionSet,
+        tag: SessionTag,
+        source: types.IpAddress,
+    ) ?Removal {
+        const record_index = self.findIndex(tag) orelse return null;
+        const record = &self.records.items[record_index];
+        for (0..record.endpoint_count) |endpoint_index| {
+            const endpoint = endpointAt(record, endpoint_index);
+            if (!endpoint.address.eql(source)) continue;
+            return .{
+                .owner_id = record.owner_id,
+                .address = endpoint.address,
+                .seeder = record.seeder,
+                .removed_session = record.endpoint_count == 1,
+            };
+        }
+        return null;
+    }
+
+    fn buildIndex(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+    ) !void {
+        if (self.index != null or
+            self.records.items.len < index_upgrade_threshold)
+            return;
+        var index: Index = .empty;
+        errdefer index.deinit(allocator);
+        try index.ensureTotalCapacity(
+            allocator,
+            @intCast(self.records.items.len),
+        );
+        for (self.records.items, 0..) |record, i|
+            index.putAssumeCapacity(record.tag, @intCast(i));
+        self.index = index;
+    }
+
+    pub fn upsert(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        tag: SessionTag,
+        endpoint: types.Endpoint,
+        now_seconds: u64,
+        seeder: bool,
+        completed: bool,
+        reset_completion: bool,
+        replace_before_seconds: u64,
+    ) !Update {
+        return self.upsertWithLimits(
+            allocator,
+            tag,
+            endpoint,
+            now_seconds,
+            seeder,
+            completed,
+            reset_completion,
+            replace_before_seconds,
+            max_endpoints_per_session,
+            max_endpoints_per_family,
+        );
+    }
+
+    pub fn upsertWithLimits(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        tag: SessionTag,
+        endpoint: types.Endpoint,
+        now_seconds: u64,
+        seeder: bool,
+        completed: bool,
+        reset_completion: bool,
+        replace_before_seconds: u64,
+        max_endpoints: usize,
+        max_per_family: usize,
+    ) !Update {
+        return self.upsertOwnedWithLimits(
+            allocator,
+            tag,
+            endpoint,
+            now_seconds,
+            seeder,
+            completed,
+            reset_completion,
+            replace_before_seconds,
+            max_endpoints,
+            max_per_family,
+            0,
+        );
+    }
+
+    pub fn upsertOwnedWithLimits(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        tag: SessionTag,
+        endpoint: types.Endpoint,
+        now_seconds: u64,
+        seeder: bool,
+        completed: bool,
+        reset_completion: bool,
+        replace_before_seconds: u64,
+        max_endpoints: usize,
+        max_per_family: usize,
+        owner_id: u64,
+    ) !Update {
+        if (self.findIndex(tag)) |record_index| {
+            const record = &self.records.items[record_index];
+            if (record.owner_id != owner_id)
+                return error.SessionOwnerMismatch;
+            if (reset_completion) record.completed_reported = false;
+            var endpoint_index: usize = 0;
+            while (endpoint_index < record.endpoint_count) : (endpoint_index += 1) {
+                const existing = endpointAt(record, endpoint_index);
+                if (existing.address.eql(endpoint.address)) {
+                    const completion_transition =
+                        completed and !record.completed_reported;
+                    adjustSeeder(self, record, seeder);
+                    const slot = endpointAtPtr(record, endpoint_index);
+                    slot.port = endpoint.port;
+                    slot.scope = endpoint.address.scope();
+                    slot.last_seen_seconds = now_seconds;
+                    record.last_seen_seconds = now_seconds;
+                    record.completed_reported =
+                        record.completed_reported or completed;
+                    record.announce_sequence +|= 1;
+                    return .{
+                        .completion_transition = completion_transition,
+                        .announce_sequence = record.announce_sequence,
+                        .session_incarnation = record.incarnation,
+                    };
+                }
+            }
+
+            const replacement = findReplacement(
+                record,
+                endpoint.address.family(),
+                replace_before_seconds,
+                max_per_family,
+            );
+            if (record.endpoint_count >= max_endpoints or
+                familyCount(record, endpoint.address.family()) >=
+                    max_per_family)
+            {
+                const completion_transition =
+                    completed and !record.completed_reported;
+                adjustSeeder(self, record, seeder);
+                const replace_index = replacement orelse {
+                    // The logical session remains authoritative even when
+                    // its bounded endpoint set is full. Accept this announce
+                    // as session state without retaining another address.
+                    record.last_seen_seconds = now_seconds;
+                    record.completed_reported =
+                        record.completed_reported or completed;
+                    record.announce_sequence +|= 1;
+                    return .{
+                        .endpoint_retention_skipped = true,
+                        .completion_transition = completion_transition,
+                        .announce_sequence = record.announce_sequence,
+                        .session_incarnation = record.incarnation,
+                    };
+                };
+                endpointAtPtr(record, replace_index).* = .{
+                    .address = endpoint.address,
+                    .scope = endpoint.address.scope(),
+                    .port = endpoint.port,
+                    .last_seen_seconds = now_seconds,
+                };
+                record.last_seen_seconds = now_seconds;
+                record.completed_reported =
+                    record.completed_reported or completed;
+                record.announce_sequence +|= 1;
+                return .{
+                    .replaced_stale_endpoint = true,
+                    .completion_transition = completion_transition,
+                    .announce_sequence = record.announce_sequence,
+                    .session_incarnation = record.incarnation,
+                };
+            }
+
+            if (record.overflow == null) {
+                const overflow = try allocator.create(Overflow);
+                overflow.* = .{};
+                record.overflow = overflow;
+            }
+            const slot = endpointAtPtr(record, record.endpoint_count);
+            const became_multi_endpoint = record.endpoint_count == 1;
+            slot.* = .{
+                .address = endpoint.address,
+                .scope = endpoint.address.scope(),
+                .port = endpoint.port,
+                .last_seen_seconds = now_seconds,
+            };
+            record.endpoint_count += 1;
+            self.endpoint_count += 1;
+            const completion_transition =
+                completed and !record.completed_reported;
+            adjustSeeder(self, record, seeder);
+            record.last_seen_seconds = now_seconds;
+            record.completed_reported = record.completed_reported or completed;
+            record.announce_sequence +|= 1;
+            return .{
+                .inserted_endpoint = true,
+                .became_multi_endpoint = became_multi_endpoint,
+                .completion_transition = completion_transition,
+                .announce_sequence = record.announce_sequence,
+                .session_incarnation = record.incarnation,
+            };
+        }
+
+        if (self.next_incarnation == std.math.maxInt(u64))
+            return error.SessionIncarnationExhausted;
+        const incarnation = self.next_incarnation;
+        try self.records.append(allocator, .{
+            .tag = tag,
+            .owner_id = owner_id,
+            .incarnation = incarnation,
+            .seeder = seeder,
+            .visible = true,
+            .completed_reported = completed,
+            .first_seen_seconds = now_seconds,
+            .last_seen_seconds = now_seconds,
+            .announce_sequence = 1,
+            .endpoint_count = 1,
+            .inline_endpoint = .{
+                .address = endpoint.address,
+                .scope = endpoint.address.scope(),
+                .port = endpoint.port,
+                .last_seen_seconds = now_seconds,
+            },
+        });
+        if (self.index) |*index| {
+            index.put(
+                allocator,
+                tag,
+                @intCast(self.records.items.len - 1),
+            ) catch |err| {
+                _ = self.records.pop();
+                return err;
+            };
+        } else {
+            self.buildIndex(allocator) catch {};
+        }
+        self.next_incarnation += 1;
+        self.endpoint_count += 1;
+        self.visible_count += 1;
+        if (seeder) self.seed_count += 1;
+        return .{
+            .inserted_session = true,
+            .inserted_endpoint = true,
+            .completion_transition = completed,
+            .announce_sequence = 1,
+            .session_incarnation = incarnation,
+        };
+    }
+
+    /// Changes whether a logical session participates in scrape counts and
+    /// peer sampling. Accounting/session sequencing remains intact.
+    pub fn setVisibility(
+        self: *SessionSet,
+        tag: SessionTag,
+        visible: bool,
+    ) bool {
+        const index_value = self.findIndex(tag) orelse return false;
+        const record = &self.records.items[index_value];
+        if (record.visible == visible) return false;
+        if (visible) {
+            self.visible_count += 1;
+            if (record.seeder) self.seed_count += 1;
+        } else {
+            self.visible_count -= 1;
+            if (record.seeder) self.seed_count -= 1;
+        }
+        record.visible = visible;
+        return true;
+    }
+
+    pub fn stop(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        tag: SessionTag,
+        source: types.IpAddress,
+    ) StopResult {
+        const record_index = self.findIndex(tag) orelse return .{};
+        const record = &self.records.items[record_index];
+        var endpoint_index: usize = 0;
+        while (endpoint_index < record.endpoint_count) : (endpoint_index += 1) {
+            if (!endpointAt(record, endpoint_index).address.eql(source))
+                continue;
+            record.announce_sequence +|= 1;
+            const announce_sequence = record.announce_sequence;
+            const session_incarnation = record.incarnation;
+            const was_seeder = record.seeder;
+            const ceased_multi_endpoint = record.endpoint_count == 2;
+            removeEndpointAt(self, allocator, record, endpoint_index);
+            if (record.endpoint_count == 0) {
+                self.removeSessionAt(allocator, record_index);
+                return .{
+                    .observed_session = true,
+                    .removed_endpoint = true,
+                    .removed_session = true,
+                    .ceased_multi_endpoint = ceased_multi_endpoint,
+                    .announce_sequence = announce_sequence,
+                    .session_incarnation = session_incarnation,
+                    .was_seeder = was_seeder,
+                };
+            }
+            record.last_seen_seconds = newestEndpointTime(record);
+            return .{
+                .observed_session = true,
+                .removed_endpoint = true,
+                .ceased_multi_endpoint = ceased_multi_endpoint,
+                .announce_sequence = announce_sequence,
+                .session_incarnation = session_incarnation,
+                .was_seeder = was_seeder,
+            };
+        }
+        return .{};
+    }
+
+    /// Records a stopped announce from a correlated source which was not
+    /// retained because the session's endpoint set was already full. It
+    /// advances accounting sequence state without removing a sibling.
+    pub fn observeSessionOnlyStop(
+        self: *SessionSet,
+        tag: SessionTag,
+        owner_id: u64,
+    ) !StopResult {
+        const record_index = self.findIndex(tag) orelse return .{};
+        const record = &self.records.items[record_index];
+        if (record.owner_id != owner_id) return error.SessionOwnerMismatch;
+        record.announce_sequence +|= 1;
+        return .{
+            .observed_session = true,
+            .announce_sequence = record.announce_sequence,
+            .session_incarnation = record.incarnation,
+            .was_seeder = record.seeder,
+        };
+    }
+
+    fn removeSessionAt(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        index_value: usize,
+    ) void {
+        const last_index = self.records.items.len - 1;
+        const removed = self.records.items[index_value];
+        const moved_tag = self.records.items[last_index].tag;
+        if (removed.visible) {
+            self.visible_count -= 1;
+            if (removed.seeder) self.seed_count -= 1;
+        }
+        self.endpoint_count -= removed.endpoint_count;
+        if (removed.overflow) |overflow| allocator.destroy(overflow);
+        _ = self.records.swapRemove(index_value);
+        if (self.index) |*index| {
+            _ = index.remove(removed.tag);
+            if (index_value != last_index)
+                index.getPtr(moved_tag).?.* = @intCast(index_value);
+            if (self.records.items.len < index_downgrade_threshold) {
+                index.deinit(allocator);
+                self.index = null;
+            }
+        }
+        if (self.expiry_session_cursor > self.records.items.len)
+            self.expiry_session_cursor = self.records.items.len;
+    }
+
+    pub fn expireBefore(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        cutoff_seconds: u64,
+        endpoint_budget: usize,
+    ) ExpireResult {
+        return self.expireBeforeObserved(
+            allocator,
+            cutoff_seconds,
+            endpoint_budget,
+            null,
+        );
+    }
+
+    pub fn expireBeforeObserved(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        cutoff_seconds: u64,
+        endpoint_budget: usize,
+        observer: ?RemovalObserver,
+    ) ExpireResult {
+        var result: ExpireResult = .{};
+        while (result.examined_endpoints < endpoint_budget and
+            self.records.items.len != 0)
+        {
+            if (self.expiry_session_cursor >= self.records.items.len) {
+                self.expiry_session_cursor = 0;
+                self.expiry_endpoint_cursor = 0;
+            }
+            const record = &self.records.items[self.expiry_session_cursor];
+            if (self.expiry_endpoint_cursor >= record.endpoint_count)
+                self.expiry_endpoint_cursor = 0;
+            const expired = endpointAt(
+                record,
+                self.expiry_endpoint_cursor,
+            ).last_seen_seconds < cutoff_seconds;
+            result.examined_endpoints += 1;
+            if (expired) {
+                const removed_endpoint = endpointAt(
+                    record,
+                    self.expiry_endpoint_cursor,
+                );
+                if (observer) |value| value.on_removal(value.context, .{
+                    .owner_id = record.owner_id,
+                    .address = removed_endpoint.address,
+                    .seeder = record.seeder,
+                    .removed_session = record.endpoint_count == 1,
+                });
+                const ceased_multi_endpoint = record.endpoint_count == 2;
+                removeEndpointAt(
+                    self,
+                    allocator,
+                    record,
+                    self.expiry_endpoint_cursor,
+                );
+                result.removed_endpoints += 1;
+                if (ceased_multi_endpoint)
+                    result.ceased_multi_endpoint_sessions += 1;
+                if (record.endpoint_count == 0) {
+                    self.removeSessionAt(
+                        allocator,
+                        self.expiry_session_cursor,
+                    );
+                    result.removed_sessions += 1;
+                    self.expiry_endpoint_cursor = 0;
+                    continue;
+                }
+                record.last_seen_seconds = newestEndpointTime(record);
+                continue;
+            }
+            self.expiry_endpoint_cursor += 1;
+            if (self.expiry_endpoint_cursor >= record.endpoint_count) {
+                self.expiry_endpoint_cursor = 0;
+                self.expiry_session_cursor += 1;
+            }
+        }
+        return result;
+    }
+
+    /// Reports every endpoint which will be discarded by `deinit`. The
+    /// observer is invoked while records are still valid; it must not mutate
+    /// this set.
+    pub fn notifyAllRemovals(
+        self: *const SessionSet,
+        observer: RemovalObserver,
+    ) void {
+        for (self.records.items) |*record| {
+            for (0..record.endpoint_count) |endpoint_index| {
+                observer.on_removal(observer.context, .{
+                    .owner_id = record.owner_id,
+                    .address = endpointAt(record, endpoint_index).address,
+                    .seeder = record.seeder,
+                    .removed_session = endpoint_index + 1 == record.endpoint_count,
+                });
+            }
+        }
+    }
+
+    pub fn sample(
+        self: *const SessionSet,
+        output: []Sample,
+        exclude: ?SessionTag,
+        requester: types.IpAddress,
+        required_family: ?types.AddressFamily,
+        random_seed: u64,
+    ) usize {
+        const count_value = self.records.items.len;
+        if (count_value == 0 or output.len == 0) return 0;
+        const requester_scope = requester.scope();
+        var stride: usize = @intCast((random_seed >> 32) % count_value);
+        stride |= 1;
+        if (stride >= count_value) stride = 1;
+        while (greatestCommonDivisor(stride, count_value) != 1) {
+            stride += 2;
+            if (stride >= count_value) stride = 1;
+        }
+        var cursor: usize = @intCast(random_seed % count_value);
+        var visited: usize = 0;
+        var written: usize = 0;
+        while (visited < count_value and written < output.len) : (visited += 1) {
+            const record = &self.records.items[cursor];
+            if (record.visible and (exclude == null or
+                !std.mem.eql(u8, &record.tag, &exclude.?)))
+            {
+                if (chooseEndpoint(
+                    record,
+                    requester,
+                    requester_scope,
+                    required_family,
+                    random_seed ^ cursor,
+                )) |endpoint| {
+                    output[written] = .{
+                        .tag = record.tag,
+                        .endpoint = endpoint,
+                        .seeder = record.seeder,
+                    };
+                    written += 1;
+                }
+            }
+            cursor = (cursor + stride) % count_value;
+        }
+        return written;
+    }
+};
+
+pub fn deriveTag(
+    secret: [16]u8,
+    request: types.AnnounceRequest,
+) SessionTag {
+    var material: [1 + 8 + 20 + 20 + 19]u8 = undefined;
+    var length: usize = 0;
+    switch (request.request_class) {
+        .public => {
+            material[length] = 0;
+            length += 1;
+        },
+        .private => |principal| {
+            material[length] = 1;
+            length += 1;
+            std.mem.writeInt(
+                u64,
+                material[length..][0..8],
+                principal.id,
+                .big,
+            );
+            length += 8;
+        },
+    }
+    @memcpy(material[length..][0..20], &request.info_hash);
+    length += 20;
+    @memcpy(material[length..][0..20], &request.peer_id);
+    length += 20;
+    // A multi-homed client may generate a tracker key per local listen
+    // socket. `peer_id` is the stable torrent-session identity that lets all
+    // of those source-observed endpoints share one logical session. Clients
+    // that omit the optional HTTP key use a conservative endpoint fallback.
+    if (!request.key_present) {
+        length += writeEndpointMaterial(
+            material[length..],
+            .{ .address = request.source, .port = request.port },
+        );
+    }
+    var tag: SessionTag = undefined;
+    SipHash.create(&tag, material[0..length], &secret);
+    return tag;
+}
+
+fn writeEndpointMaterial(output: []u8, endpoint: types.Endpoint) usize {
+    return switch (endpoint.address) {
+        .v4 => |address| blk: {
+            output[0] = 4;
+            @memcpy(output[1..5], &address);
+            std.mem.writeInt(u16, output[5..7], endpoint.port, .big);
+            break :blk 7;
+        },
+        .v6 => |address| blk: {
+            output[0] = 6;
+            @memcpy(output[1..17], &address);
+            std.mem.writeInt(u16, output[17..19], endpoint.port, .big);
+            break :blk 19;
+        },
+    };
+}
+
+fn endpointAt(record: *const Record, index: usize) EndpointRecord {
+    std.debug.assert(index < record.endpoint_count);
+    return if (index == 0)
+        record.inline_endpoint
+    else
+        record.overflow.?.endpoints[index - 1];
+}
+
+fn endpointAtPtr(record: *Record, index: usize) *EndpointRecord {
+    std.debug.assert(index < max_endpoints_per_session);
+    return if (index == 0)
+        &record.inline_endpoint
+    else
+        &record.overflow.?.endpoints[index - 1];
+}
+
+fn familyCount(record: *const Record, family: types.AddressFamily) usize {
+    var count_value: usize = 0;
+    for (0..record.endpoint_count) |i| {
+        if (endpointAt(record, i).address.family() == family)
+            count_value += 1;
+    }
+    return count_value;
+}
+
+fn findReplacement(
+    record: *const Record,
+    new_family: types.AddressFamily,
+    replace_before_seconds: u64,
+    max_per_family: usize,
+) ?usize {
+    const family_full =
+        familyCount(record, new_family) >= max_per_family;
+    var selected: ?usize = null;
+    var selected_time: u64 = std.math.maxInt(u64);
+    for (0..record.endpoint_count) |i| {
+        const endpoint = endpointAt(record, i);
+        if (endpoint.last_seen_seconds > replace_before_seconds)
+            continue;
+        if (family_full and endpoint.address.family() != new_family)
+            continue;
+        if (endpoint.last_seen_seconds < selected_time) {
+            selected = i;
+            selected_time = endpoint.last_seen_seconds;
+        }
+    }
+    return selected;
+}
+
+fn adjustSeeder(
+    self: *SessionSet,
+    record: *Record,
+    seeder: bool,
+) void {
+    if (record.seeder == seeder) return;
+    if (record.visible) {
+        if (seeder)
+            self.seed_count += 1
+        else
+            self.seed_count -= 1;
+    }
+    record.seeder = seeder;
+}
+
+fn removeEndpointAt(
+    self: *SessionSet,
+    allocator: std.mem.Allocator,
+    record: *Record,
+    index: usize,
+) void {
+    const last_index: usize = record.endpoint_count - 1;
+    if (index != last_index)
+        endpointAtPtr(record, index).* = endpointAt(record, last_index);
+    record.endpoint_count -= 1;
+    self.endpoint_count -= 1;
+    if (record.endpoint_count == 1) {
+        const overflow = record.overflow.?;
+        allocator.destroy(overflow);
+        record.overflow = null;
+    }
+}
+
+fn newestEndpointTime(record: *const Record) u64 {
+    var newest: u64 = 0;
+    for (0..record.endpoint_count) |i|
+        newest = @max(newest, endpointAt(record, i).last_seen_seconds);
+    return newest;
+}
+
+fn chooseEndpoint(
+    record: *const Record,
+    requester: types.IpAddress,
+    requester_scope: types.AddressScope,
+    required_family: ?types.AddressFamily,
+    rotation_seed: u64,
+) ?EndpointRecord {
+    const preferred_family = requester.family();
+    var chosen: ?EndpointRecord = null;
+    var equivalent: usize = 0;
+    for (0..record.endpoint_count) |i| {
+        const endpoint = endpointAt(record, i);
+        if (!types.IpAddress.canReachScoped(
+            requester,
+            requester_scope,
+            endpoint.address,
+            endpoint.scope,
+        ))
+            continue;
+        if (required_family) |family| {
+            if (endpoint.address.family() != family) continue;
+        }
+        const preferred = endpoint.address.family() == preferred_family;
+        if (chosen) |current| {
+            const current_preferred =
+                current.address.family() == preferred_family;
+            if (preferred != current_preferred) {
+                if (preferred) {
+                    chosen = endpoint;
+                    equivalent = 1;
+                }
+                continue;
+            }
+            if (endpoint.last_seen_seconds > current.last_seen_seconds) {
+                chosen = endpoint;
+                equivalent = 1;
+            } else if (endpoint.last_seen_seconds ==
+                current.last_seen_seconds)
+            {
+                equivalent += 1;
+                if (rotation_seed % equivalent == 0) chosen = endpoint;
+            }
+        } else {
+            chosen = endpoint;
+            equivalent = 1;
+        }
+    }
+    return chosen;
+}
+
+fn greatestCommonDivisor(a_value: usize, b_value: usize) usize {
+    var a = a_value;
+    var b = b_value;
+    while (b != 0) {
+        const next = a % b;
+        a = b;
+        b = next;
+    }
+    return a;
+}
+
+test "one logical session owns bounded multi-address endpoints" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(1);
+    const addresses = [_]types.IpAddress{
+        .{ .v6 = .{ 0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+        .{ .v6 = .{ 0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 } },
+        .{ .v4 = .{ 192, 0, 2, 1 } },
+        .{ .v4 = .{ 192, 0, 2, 2 } },
+    };
+    for (addresses, 0..) |address, i| {
+        const update = try set.upsert(
+            std.testing.allocator,
+            tag,
+            .{ .address = address, .port = @intCast(6000 + i) },
+            100 + i,
+            false,
+            i >= 2,
+            false,
+            0,
+        );
+        try std.testing.expectEqual(i == 0, update.inserted_session);
+        try std.testing.expect(update.inserted_endpoint);
+        try std.testing.expectEqual(i == 2, update.completion_transition);
+    }
+    try std.testing.expectEqual(@as(usize, 1), set.count());
+    try std.testing.expectEqual(@as(usize, 4), set.endpointCount());
+    try std.testing.expectEqual(@as(u32, 0), set.seed_count);
+    var output: [4]Sample = undefined;
+    const sampled = set.sample(
+        &output,
+        null,
+        addresses[0],
+        null,
+        42,
+    );
+    try std.testing.expectEqual(@as(usize, 1), sampled);
+    try std.testing.expectEqual(types.AddressFamily.v6, output[0].endpoint.address.family());
+}
+
+test "hidden logical session retains sequencing but is not sampled or counted" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(9);
+    const address: types.IpAddress = .{
+        .v6 = .{ 0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 },
+    };
+    _ = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = address, .port = 6009 },
+        100,
+        false,
+        false,
+        false,
+        0,
+    );
+    try std.testing.expect(set.setVisibility(tag, false));
+    try std.testing.expectEqual(@as(usize, 1), set.count());
+    try std.testing.expectEqual(@as(usize, 0), set.visibleCount());
+    var samples: [1]Sample = undefined;
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        set.sample(&samples, null, address, null, 1),
+    );
+    const renewal = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = address, .port = 6010 },
+        101,
+        true,
+        false,
+        false,
+        0,
+    );
+    try std.testing.expectEqual(@as(u64, 2), renewal.announce_sequence);
+    try std.testing.expectEqual(@as(u32, 0), set.seed_count);
+    try std.testing.expect(set.setVisibility(tag, true));
+    try std.testing.expectEqual(@as(usize, 1), set.visibleCount());
+    try std.testing.expectEqual(@as(u32, 1), set.seed_count);
+}
+
+test "stop and expiry remove endpoints independently" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(2);
+    const stable = types.IpAddress{ .v6 = @splat(1) };
+    const temporary = types.IpAddress{ .v6 = @splat(2) };
+    const first = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = stable, .port = 1 },
+        100,
+        true,
+        false,
+        false,
+        0,
+    );
+    const second = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = temporary, .port = 2 },
+        200,
+        true,
+        false,
+        false,
+        0,
+    );
+    try std.testing.expectEqual(
+        first.session_incarnation,
+        second.session_incarnation,
+    );
+    const stopped = set.stop(std.testing.allocator, tag, temporary);
+    try std.testing.expect(stopped.removed_endpoint);
+    try std.testing.expect(!stopped.removed_session);
+    try std.testing.expectEqual(@as(u64, 3), stopped.announce_sequence);
+    try std.testing.expect(stopped.was_seeder);
+    try std.testing.expectEqual(@as(usize, 1), set.count());
+    const expired = set.expireBefore(std.testing.allocator, 150, 4);
+    try std.testing.expectEqual(@as(usize, 1), expired.removed_endpoints);
+    try std.testing.expectEqual(@as(usize, 1), expired.removed_sessions);
+    try std.testing.expectEqual(@as(usize, 0), set.endpointCount());
+    const restarted = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = stable, .port = 3 },
+        300,
+        false,
+        false,
+        false,
+        0,
+    );
+    try std.testing.expect(
+        restarted.session_incarnation > first.session_incarnation,
+    );
+}
+
+test "configured family capacity preserves fresh endpoints and replaces only stale ones" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(7);
+    const first = types.IpAddress{ .v6 = @splat(1) };
+    const second = types.IpAddress{ .v6 = @splat(2) };
+    const third = types.IpAddress{ .v6 = @splat(3) };
+    _ = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = first, .port = 1 },
+        10,
+        false,
+        false,
+        false,
+        0,
+    );
+    _ = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = second, .port = 2 },
+        20,
+        false,
+        false,
+        false,
+        0,
+    );
+    try std.testing.expectEqual(
+        Preview.session_only_renewal,
+        set.previewUpsertWithLimits(tag, third, 9, 2, 2),
+    );
+    const session_only = try set.upsertWithLimits(
+        std.testing.allocator,
+        tag,
+        .{ .address = third, .port = 3 },
+        30,
+        false,
+        false,
+        false,
+        9,
+        2,
+        2,
+    );
+    try std.testing.expect(session_only.endpoint_retention_skipped);
+    try std.testing.expectEqual(@as(usize, 1), set.count());
+    try std.testing.expectEqual(@as(usize, 2), set.endpointCount());
+    try std.testing.expectEqual(
+        Preview.replace_stale_endpoint,
+        set.previewUpsertWithLimits(tag, third, 15, 2, 2),
+    );
+    const replaced = try set.upsertWithLimits(
+        std.testing.allocator,
+        tag,
+        .{ .address = third, .port = 3 },
+        30,
+        false,
+        false,
+        false,
+        15,
+        2,
+        2,
+    );
+    try std.testing.expect(replaced.replaced_stale_endpoint);
+    try std.testing.expectEqual(@as(usize, 2), set.endpointCount());
+
+    const renewed = try set.upsertWithLimits(
+        std.testing.allocator,
+        tag,
+        .{ .address = third, .port = 99 },
+        40,
+        false,
+        false,
+        false,
+        0,
+        2,
+        2,
+    );
+    try std.testing.expect(!renewed.inserted_endpoint);
+    try std.testing.expectEqual(@as(usize, 2), set.endpointCount());
+}
+
+test "configured family replacement does not evict another address family" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(0x17);
+    const old_v6 = types.IpAddress{ .v6 = @splat(1) };
+    const new_v6 = types.IpAddress{ .v6 = @splat(2) };
+    const v4 = types.IpAddress{ .v4 = .{ 192, 0, 2, 1 } };
+    _ = try set.upsertWithLimits(
+        std.testing.allocator,
+        tag,
+        .{ .address = old_v6, .port = 1 },
+        20,
+        false,
+        false,
+        false,
+        0,
+        4,
+        1,
+    );
+    _ = try set.upsertWithLimits(
+        std.testing.allocator,
+        tag,
+        .{ .address = v4, .port = 2 },
+        10,
+        false,
+        false,
+        false,
+        0,
+        4,
+        1,
+    );
+    const replaced = try set.upsertWithLimits(
+        std.testing.allocator,
+        tag,
+        .{ .address = new_v6, .port = 3 },
+        30,
+        false,
+        false,
+        false,
+        30,
+        4,
+        1,
+    );
+    try std.testing.expect(replaced.replaced_stale_endpoint);
+    try std.testing.expect(set.inspectStop(tag, old_v6) == null);
+    try std.testing.expect(set.inspectStop(tag, new_v6) != null);
+    try std.testing.expect(set.inspectStop(tag, v4) != null);
+}
+
+test "second endpoint allocation failure leaves the session unchanged" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(8);
+    _ = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = .{ .v6 = @splat(1) }, .port = 1 },
+        1,
+        false,
+        false,
+        false,
+        0,
+    );
+    var failing = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        set.upsert(
+            failing.allocator(),
+            tag,
+            .{ .address = .{ .v4 = .{ 192, 0, 2, 1 } }, .port = 2 },
+            2,
+            false,
+            false,
+            false,
+            0,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), set.count());
+    try std.testing.expectEqual(@as(usize, 1), set.endpointCount());
+}
+
+test "sampling never leaks ULA realms or nonpublishable endpoints" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const requester = types.IpAddress{ .v6 = .{
+        0xfd, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    } };
+    const same_realm = types.IpAddress{ .v6 = .{
+        0xfd, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    } };
+    const other_realm = types.IpAddress{ .v6 = .{
+        0xfd, 1, 2, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+    } };
+    for ([_]types.IpAddress{
+        same_realm,
+        other_realm,
+        .{ .v6 = @splat(0) },
+    }, 0..) |address, i| {
+        _ = try set.upsert(
+            std.testing.allocator,
+            @splat(@as(u8, @intCast(i + 1))),
+            .{ .address = address, .port = @intCast(6000 + i) },
+            1,
+            false,
+            false,
+            false,
+            0,
+        );
+    }
+    var output: [4]Sample = undefined;
+    const count_value = set.sample(
+        &output,
+        null,
+        requester,
+        null,
+        7,
+    );
+    try std.testing.expectEqual(@as(usize, 1), count_value);
+    try std.testing.expect(output[0].endpoint.address.eql(same_realm));
+}
+
+test "stopped source cannot remove a fresh sibling endpoint" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(0x44);
+    const first = types.IpAddress{ .v6 = @splat(1) };
+    const second = types.IpAddress{ .v4 = .{ 192, 0, 2, 2 } };
+    _ = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = first, .port = 1 },
+        1,
+        false,
+        false,
+        false,
+        0,
+    );
+    _ = try set.upsert(
+        std.testing.allocator,
+        tag,
+        .{ .address = second, .port = 2 },
+        2,
+        false,
+        false,
+        false,
+        0,
+    );
+    const forged = set.stop(
+        std.testing.allocator,
+        tag,
+        .{ .v4 = .{ 192, 0, 2, 99 } },
+    );
+    try std.testing.expect(!forged.removed_endpoint);
+    try std.testing.expectEqual(@as(usize, 2), set.endpointCount());
+    const stopped = set.stop(std.testing.allocator, tag, second);
+    try std.testing.expect(stopped.removed_endpoint);
+    try std.testing.expect(!stopped.removed_session);
+    try std.testing.expectEqual(@as(usize, 1), set.endpointCount());
+}
+
+test "session tag ignores per-endpoint keys and falls back without HTTP key" {
+    const secret: [16]u8 = @splat(9);
+    var request: types.AnnounceRequest = .{
+        .info_hash = @splat(3),
+        .peer_id = @splat(4),
+        .source = .{ .v6 = @splat(5) },
+        .port = 6000,
+        .left = 1,
+        .key = 0,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 1, .groups = 1 } },
+        .now_seconds = 1,
+    };
+    const first = deriveTag(secret, request);
+    request.source = .{ .v4 = .{ 192, 0, 2, 1 } };
+    request.key = 0xa5a5_1234;
+    try std.testing.expectEqualSlices(u8, &first, &deriveTag(secret, request));
+    request.request_class = .{ .private = .{ .id = 2, .groups = 1 } };
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &first,
+        &deriveTag(secret, request),
+    ));
+    request.request_class = .public;
+    request.key_present = false;
+    const fallback_v4 = deriveTag(secret, request);
+    request.source = .{ .v6 = @splat(5) };
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &fallback_v4,
+        &deriveTag(secret, request),
+    ));
+}
+
+test "randomized session state agrees with a bounded reference model" {
+    const ModelSession = struct {
+        present: bool = false,
+        seeder: bool = false,
+        completed_reported: bool = false,
+        endpoint_count: usize = 0,
+        endpoints: [4]?types.IpAddress = @splat(null),
+    };
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    var model: [16]ModelSession = @splat(.{});
+    var random: u64 = 0x6a09_e667_f3bc_c909;
+    for (0..10_000) |operation| {
+        random = sessionRandom(random);
+        const session_index: usize = @intCast(random % model.len);
+        random = sessionRandom(random);
+        const address_index: usize = @intCast((random >> 8) % 4);
+        const address = modelAddress(session_index, address_index);
+        var tag: SessionTag = @splat(0);
+        tag[0] = @intCast(session_index);
+        const should_stop = (random & 7) == 0;
+        if (should_stop) {
+            const actual = set.stop(std.testing.allocator, tag, address);
+            var expected_removed = false;
+            var expected_session = false;
+            const session = &model[session_index];
+            if (session.present) {
+                var found: ?usize = null;
+                for (0..session.endpoint_count) |i| {
+                    if (session.endpoints[i].?.eql(address)) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found) |index| {
+                    expected_removed = true;
+                    session.endpoint_count -= 1;
+                    session.endpoints[index] =
+                        session.endpoints[session.endpoint_count];
+                    session.endpoints[session.endpoint_count] = null;
+                    if (session.endpoint_count == 0) {
+                        expected_session = true;
+                        session.* = .{};
+                    }
+                }
+            }
+            try std.testing.expectEqual(
+                expected_removed,
+                actual.removed_endpoint,
+            );
+            try std.testing.expectEqual(
+                expected_session,
+                actual.removed_session,
+            );
+        } else {
+            const seeder = (random & 1) != 0;
+            const completed = (random & 2) != 0;
+            const reset_completion = (random & 4) != 0;
+            const session = &model[session_index];
+            var expected_transition = completed;
+            if (!session.present) {
+                session.* = .{
+                    .present = true,
+                    .seeder = seeder,
+                    .completed_reported = completed,
+                    .endpoint_count = 1,
+                };
+                session.endpoints[0] = address;
+            } else {
+                if (reset_completion)
+                    session.completed_reported = false;
+                expected_transition =
+                    completed and !session.completed_reported;
+                var found = false;
+                for (0..session.endpoint_count) |i| {
+                    if (session.endpoints[i].?.eql(address)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    session.endpoints[session.endpoint_count] = address;
+                    session.endpoint_count += 1;
+                }
+                session.seeder = seeder;
+                session.completed_reported =
+                    session.completed_reported or completed;
+            }
+            const actual = try set.upsert(
+                std.testing.allocator,
+                tag,
+                .{
+                    .address = address,
+                    .port = @intCast(1024 + operation % 60_000),
+                },
+                operation + 1,
+                seeder,
+                completed,
+                reset_completion,
+                0,
+            );
+            try std.testing.expectEqual(
+                expected_transition,
+                actual.completion_transition,
+            );
+        }
+
+        var expected_sessions: usize = 0;
+        var expected_endpoints: usize = 0;
+        var expected_seeds: u32 = 0;
+        var expected_multi: usize = 0;
+        for (model) |session| {
+            if (!session.present) continue;
+            expected_sessions += 1;
+            expected_endpoints += session.endpoint_count;
+            expected_seeds += @intFromBool(session.seeder);
+            expected_multi += @intFromBool(session.endpoint_count > 1);
+        }
+        try std.testing.expectEqual(expected_sessions, set.count());
+        try std.testing.expectEqual(expected_endpoints, set.endpointCount());
+        try std.testing.expectEqual(expected_seeds, set.seed_count);
+        try std.testing.expectEqual(expected_multi, set.multiEndpointCount());
+    }
+}
+
+fn sessionRandom(value: u64) u64 {
+    var result = value;
+    result ^= result << 13;
+    result ^= result >> 7;
+    result ^= result << 17;
+    return result;
+}
+
+fn modelAddress(
+    session_index: usize,
+    address_index: usize,
+) types.IpAddress {
+    return switch (address_index) {
+        0, 1 => .{ .v6 = .{
+            0x20,
+            1,
+            0x0d,
+            0xb8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            @intCast(session_index),
+            @intCast(address_index + 1),
+        } },
+        2, 3 => .{ .v4 = .{
+            192,
+            0,
+            @intCast(session_index),
+            @intCast(address_index + 1),
+        } },
+        else => unreachable,
+    };
+}

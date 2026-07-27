@@ -1,4 +1,5 @@
 const std = @import("std");
+const session_max_endpoints: u8 = 4;
 
 pub const NetworkMode = enum {
     dual_stack,
@@ -15,8 +16,8 @@ pub const FullScrape = struct {
 pub const Network = struct {
     mode: NetworkMode = .dual_stack,
     bind: []const u8 = "::",
-    http_port: u16 = 6969,
-    udp_port: u16 = 6969,
+    tracker_tcp_port: u16 = 6969,
+    tracker_udp_port: u16 = 6969,
     tcp_backlog: u31 = 4096,
     tcp_workers: u16 = 0,
     max_connections: usize = 50_000,
@@ -25,11 +26,42 @@ pub const Network = struct {
     shutdown_grace_seconds: u32 = 20,
 };
 
+pub const TcpTransport = enum {
+    tls,
+    plaintext,
+};
+
+pub const TlsMinimumVersion = enum {
+    tls1_2,
+    tls1_3,
+};
+
+pub const Tls = struct {
+    certificate_chain_file: []const u8,
+    private_key_file: []const u8,
+    minimum_version: TlsMinimumVersion = .tls1_2,
+    handshake_timeout_seconds: u32 = 5,
+    max_concurrent_handshakes: usize = 512,
+};
+
+pub const TrackerTcp = struct {
+    transport: TcpTransport = .tls,
+    tls: ?Tls = null,
+};
+
+pub const Data = struct {
+    database_file: []const u8 = "zopentracker.db",
+};
+
 pub const Tracker = struct {
     shards: usize = 1024,
     max_swarms: usize = 2_000_000,
     max_peers: usize = 20_000_000,
     max_peers_per_swarm: usize = 200_000,
+    max_sessions: usize = 20_000_000,
+    max_sessions_per_swarm: usize = 200_000,
+    max_endpoints_per_session: u8 = 4,
+    max_endpoints_per_family: u8 = 2,
     max_numwant: u16 = 200,
     announce_interval_seconds: u32 = 1800,
     peer_timeout_seconds: u64 = 2700,
@@ -40,9 +72,8 @@ pub const Tracker = struct {
 
 pub const Private = struct {
     enabled: bool = false,
-    credentials_file: ?[]const u8 = null,
-    policy_file: ?[]const u8 = null,
-    allow_udp_bep41_announce: bool = true,
+    allow_udp_bep41_announce: bool = false,
+    allow_insecure_plaintext: bool = false,
 };
 
 pub const Udp = struct {
@@ -57,14 +88,25 @@ pub const Admin = struct {
     enabled: bool = true,
     bind: []const u8 = "::1",
     port: u16 = 9090,
-    shutdown_enabled: bool = false,
-    reload_enabled: bool = false,
 };
 
-pub const Persistence = struct {
-    enabled: bool = false,
-    snapshot_file: []const u8 = "zopentracker.state",
-    interval_seconds: u64 = 300,
+pub const Management = struct {
+    remote_enabled: bool = false,
+    bind: []const u8 = "::",
+    port: u16 = 9443,
+    network_mode: NetworkMode = .dual_stack,
+    tcp_backlog: u31 = 128,
+    workers: u8 = 2,
+    max_connections: usize = 64,
+    header_timeout_seconds: u32 = 5,
+    write_timeout_seconds: u32 = 5,
+    requests_per_second: u32 = 10,
+    burst: u32 = 40,
+    max_source_prefixes: usize = 4096,
+    principal_requests_per_second: u32 = 20,
+    principal_burst: u32 = 80,
+    max_principals: usize = 1024,
+    tls: ?Tls = null,
 };
 
 pub const RateLimits = struct {
@@ -74,23 +116,60 @@ pub const RateLimits = struct {
     max_prefixes: usize = 100_000,
 };
 
+pub const Accounting = struct {
+    enabled: bool = true,
+    history_key_file: []const u8 = "accounting-history.key",
+    queue_capacity: usize = 4096,
+    maximum_batch: usize = 4096,
+    commit_interval_milliseconds: u32 = 100,
+    database_busy_timeout_milliseconds: u32 = 100,
+    seed_grace_seconds: u32 = 120,
+    wal_checkpoint_bytes: u64 = 64 * 1024 * 1024,
+    wal_checkpoint_interval_seconds: u32 = 60,
+};
+
+pub const Reachability = struct {
+    enabled: bool = false,
+    queue_capacity_per_worker: usize = 64,
+    workers: u8 = 2,
+    connect_timeout_milliseconds: u32 = 1500,
+    prefix_interval_seconds: u32 = 300,
+    max_prefixes: usize = 16_384,
+};
+
 pub const Config = struct {
-    version: u16 = 1,
+    version: u16,
+    data: Data = .{},
     network: Network = .{},
+    tracker_tcp: TrackerTcp = .{},
     tracker: Tracker = .{},
     private: Private = .{},
     udp: Udp = .{},
     admin: Admin = .{},
-    persistence: Persistence = .{},
+    management: Management = .{},
     rate_limits: RateLimits = .{},
+    accounting: Accounting = .{},
+    reachability: Reachability = .{},
+
+    pub fn trackerTcpPort(self: Config) u16 {
+        return self.network.tracker_tcp_port;
+    }
+
+    pub fn trackerUdpPort(self: Config) u16 {
+        return self.network.tracker_udp_port;
+    }
+
+    pub fn tcpTransport(self: Config) TcpTransport {
+        return self.tracker_tcp.transport;
+    }
 
     pub fn validate(self: Config) !void {
-        if (self.version != 1) return error.UnsupportedVersion;
-        if (self.network.http_port == 0 or self.network.udp_port == 0)
+        if (self.version != 2) return error.UnsupportedVersion;
+        if (self.trackerTcpPort() == 0 or self.trackerUdpPort() == 0)
             return error.InvalidTrackerPort;
         _ = std.Io.net.IpAddress.parseIp6(
             self.network.bind,
-            self.network.http_port,
+            self.trackerTcpPort(),
         ) catch return error.InvalidTrackerBind;
         if (!std.mem.eql(u8, self.network.bind, "::") and self.network.mode == .dual_stack)
             return error.DualStackRequiresWildcard;
@@ -114,7 +193,16 @@ pub const Config = struct {
             return error.ShutdownDeadlineTooShort;
         if (self.tracker.max_swarms == 0 or
             self.tracker.max_peers == 0 or
-            self.tracker.max_peers_per_swarm == 0)
+            self.tracker.max_peers_per_swarm == 0 or
+            self.tracker.max_sessions == 0 or
+            self.tracker.max_sessions_per_swarm == 0 or
+            self.tracker.max_endpoints_per_session == 0 or
+            self.tracker.max_endpoints_per_session >
+                session_max_endpoints or
+            self.tracker.max_endpoints_per_family == 0 or
+            self.tracker.max_endpoints_per_family >
+                self.tracker.max_endpoints_per_session or
+            self.tracker.max_endpoints_per_family > 2)
             return error.InvalidCapacity;
         if (self.tracker.max_numwant == 0 or self.tracker.max_numwant > 200)
             return error.InvalidNumwant;
@@ -128,11 +216,26 @@ pub const Config = struct {
             return error.InvalidTimeout;
         if (self.tracker.peer_timeout_seconds < self.tracker.announce_interval_seconds)
             return error.PeerTimeoutTooShort;
+        if (self.tcpTransport() == .tls) {
+            const tls = self.tracker_tcp.tls orelse
+                return error.MissingTlsConfiguration;
+            if (tls.certificate_chain_file.len == 0 or
+                tls.private_key_file.len == 0)
+                return error.InvalidTlsPath;
+            if (tls.handshake_timeout_seconds == 0 or
+                tls.handshake_timeout_seconds >
+                    self.network.shutdown_grace_seconds or
+                tls.max_concurrent_handshakes == 0 or
+                tls.max_concurrent_handshakes >
+                    self.network.max_connections)
+                return error.InvalidTlsLimit;
+        } else if (self.tracker_tcp.tls != null) {
+            return error.TlsFieldsRequireTlsTransport;
+        }
         if (self.private.enabled and
-            (self.private.credentials_file == null or self.private.policy_file == null))
-            return error.MissingPrivateFiles;
-        if (!self.private.enabled and self.private.credentials_file != null)
-            return error.CredentialsRequirePrivateMode;
+            self.tcpTransport() == .plaintext and
+            !self.private.allow_insecure_plaintext)
+            return error.PrivatePlaintextRequiresAcknowledgement;
         if (self.udp.connection_slice_seconds < 10 or self.udp.connection_slice_seconds > 600)
             return error.InvalidConnectionSlice;
         if (self.udp.workers > 64)
@@ -142,12 +245,8 @@ pub const Config = struct {
             self.udp.send_buffer_bytes < 64 * 1024 or
             self.udp.send_buffer_bytes > 64 * 1024 * 1024)
             return error.InvalidUdpBuffer;
-        if (self.persistence.enabled and self.persistence.interval_seconds < 10)
-            return error.InvalidPersistenceInterval;
-        if (self.persistence.enabled and self.persistence.snapshot_file.len == 0)
-            return error.InvalidSnapshotPath;
         if (self.admin.enabled) {
-            if (self.admin.port == 0 or self.admin.port == self.network.http_port)
+            if (self.admin.port == 0 or self.admin.port == self.trackerTcpPort())
                 return error.InvalidAdminPort;
             _ = std.Io.net.IpAddress.parseIp6(
                 self.admin.bind,
@@ -155,16 +254,106 @@ pub const Config = struct {
             ) catch return error.InvalidAdminBind;
             if (!std.mem.eql(u8, self.admin.bind, "::1"))
                 return error.UnprotectedAdminBind;
-        } else if (self.admin.shutdown_enabled or self.admin.reload_enabled) {
-            return error.DisabledAdminControl;
         }
-        if (self.admin.reload_enabled and self.private.policy_file == null)
-            return error.ReloadRequiresPolicyFile;
+        if (self.management.remote_enabled) {
+            if (self.management.port == 0 or
+                self.management.port == self.trackerTcpPort() or
+                (self.admin.enabled and
+                    self.management.port == self.admin.port and
+                    std.mem.eql(
+                        u8,
+                        self.management.bind,
+                        self.admin.bind,
+                    )))
+                return error.InvalidManagementPort;
+            _ = std.Io.net.IpAddress.parseIp6(
+                self.management.bind,
+                self.management.port,
+            ) catch return error.InvalidManagementBind;
+            if (!std.mem.eql(u8, self.management.bind, "::") and
+                self.management.network_mode == .dual_stack)
+                return error.ManagementDualStackRequiresWildcard;
+            if (self.management.tcp_backlog == 0 or
+                self.management.tcp_backlog > 4096 or
+                self.management.workers == 0 or
+                self.management.workers > 16 or
+                self.management.max_connections == 0 or
+                self.management.max_connections > 1024 or
+                self.management.workers >
+                    self.management.max_connections or
+                self.management.header_timeout_seconds == 0 or
+                self.management.header_timeout_seconds > 30 or
+                self.management.write_timeout_seconds == 0 or
+                self.management.write_timeout_seconds > 30 or
+                self.management.requests_per_second == 0 or
+                self.management.burst <
+                    self.management.requests_per_second or
+                self.management.max_source_prefixes == 0 or
+                self.management.max_source_prefixes > 65_536 or
+                self.management.principal_requests_per_second == 0 or
+                self.management.principal_burst <
+                    self.management.principal_requests_per_second or
+                self.management.max_principals == 0 or
+                self.management.max_principals > 65_536)
+                return error.InvalidManagementLimit;
+            const management_tls = self.management.tls orelse
+                return error.MissingManagementTlsConfiguration;
+            if (management_tls.certificate_chain_file.len == 0 or
+                management_tls.private_key_file.len == 0)
+                return error.InvalidManagementTlsPath;
+            if (management_tls.handshake_timeout_seconds == 0 or
+                management_tls.handshake_timeout_seconds > 30 or
+                management_tls.max_concurrent_handshakes == 0 or
+                management_tls.max_concurrent_handshakes >
+                    self.management.max_connections or
+                management_tls.max_concurrent_handshakes <
+                    self.management.workers)
+                return error.InvalidManagementTlsLimit;
+        } else if (self.management.tls != null) {
+            return error.ManagementTlsRequiresRemoteListener;
+        }
         if (self.rate_limits.enabled and
             (self.rate_limits.requests_per_second == 0 or
                 self.rate_limits.burst < self.rate_limits.requests_per_second or
                 self.rate_limits.max_prefixes == 0))
             return error.InvalidRateLimit;
+        if (self.accounting.history_key_file.len == 0 or
+            self.accounting.queue_capacity < 64 or
+            self.accounting.queue_capacity > 65_536 or
+            !std.math.isPowerOfTwo(self.accounting.queue_capacity) or
+            self.accounting.maximum_batch == 0 or
+            self.accounting.maximum_batch > 4096 or
+            self.accounting.commit_interval_milliseconds < 10 or
+            self.accounting.commit_interval_milliseconds > 5000 or
+            self.accounting.database_busy_timeout_milliseconds == 0 or
+            self.accounting.database_busy_timeout_milliseconds > 1000 or
+            self.accounting.wal_checkpoint_bytes < 1024 * 1024 or
+            self.accounting.wal_checkpoint_bytes > 1024 * 1024 * 1024 or
+            self.accounting.wal_checkpoint_interval_seconds == 0 or
+            self.accounting.wal_checkpoint_interval_seconds > 3600 or
+            self.accounting.seed_grace_seconds >
+                self.tracker.announce_interval_seconds)
+            return error.InvalidAccountingLimit;
+        if (self.private.enabled and
+            !self.accounting.enabled)
+            return error.PrivateAccountingRequired;
+        if (self.reachability.queue_capacity_per_worker < 16 or
+            self.reachability.queue_capacity_per_worker > 4096 or
+            !std.math.isPowerOfTwo(
+                self.reachability.queue_capacity_per_worker,
+            ) or
+            self.reachability.workers == 0 or
+            self.reachability.workers > 16 or
+            self.reachability.connect_timeout_milliseconds < 100 or
+            self.reachability.connect_timeout_milliseconds > 5000 or
+            self.reachability.prefix_interval_seconds < 10 or
+            self.reachability.prefix_interval_seconds > 86_400 or
+            self.reachability.max_prefixes < 64 or
+            self.reachability.max_prefixes > 1_000_000)
+            return error.InvalidReachabilityLimit;
+        if (self.reachability.enabled and
+            (!self.private.enabled or !self.accounting.enabled))
+            return error.ReachabilityRequiresPrivateAccounting;
     }
 };
 
@@ -182,16 +371,68 @@ pub fn resolveTcpWorkers(
     return @intCast(@min(@min(@max(cpu_count, 1), 8), max_connections));
 }
 
+fn plaintextTestConfig() Config {
+    return .{
+        .version = 2,
+        .tracker_tcp = .{ .transport = .plaintext },
+    };
+}
+
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
     defer allocator.free(bytes);
-    const config = try std.json.parseFromSliceLeaky(Config, allocator, bytes, .{
+    var config = try std.json.parseFromSliceLeaky(Config, allocator, bytes, .{
         .ignore_unknown_fields = false,
         .duplicate_field_behavior = .@"error",
         .allocate = .alloc_always,
     });
+    if (std.fs.path.dirname(path)) |directory| {
+        if (config.tracker_tcp.tls) |*tls| {
+            tls.certificate_chain_file = try relativeTo(
+                allocator,
+                directory,
+                tls.certificate_chain_file,
+            );
+            tls.private_key_file = try relativeTo(
+                allocator,
+                directory,
+                tls.private_key_file,
+            );
+        }
+        if (config.management.tls) |*tls| {
+            tls.certificate_chain_file = try relativeTo(
+                allocator,
+                directory,
+                tls.certificate_chain_file,
+            );
+            tls.private_key_file = try relativeTo(
+                allocator,
+                directory,
+                tls.private_key_file,
+            );
+        }
+        config.data.database_file = try relativeTo(
+            allocator,
+            directory,
+            config.data.database_file,
+        );
+        config.accounting.history_key_file = try relativeTo(
+            allocator,
+            directory,
+            config.accounting.history_key_file,
+        );
+    }
     try config.validate();
     return config;
+}
+
+fn relativeTo(
+    allocator: std.mem.Allocator,
+    directory: []const u8,
+    path: []const u8,
+) ![]const u8 {
+    if (std.fs.path.isAbsolute(path)) return path;
+    return std.fs.path.join(allocator, &.{ directory, path });
 }
 
 test "UDP worker auto mode is bounded and explicit values are preserved" {
@@ -211,7 +452,7 @@ test "TCP worker auto mode is bounded by CPUs, eight, and connection capacity" {
 
 test "configuration rejects ambiguous dual-stack bind and unknown fields" {
     const valid =
-        \\{"version":1,"network":{"mode":"dual_stack","bind":"::","http_port":6969,"udp_port":6969,"tcp_backlog":128}}
+        \\{"version":2,"network":{"mode":"dual_stack","bind":"::","tracker_tcp_port":6969,"tracker_udp_port":6969,"tcp_backlog":128},"tracker_tcp":{"transport":"plaintext"}}
     ;
     const config = try std.json.parseFromSliceLeaky(Config, std.testing.allocator, valid, .{});
     defer {
@@ -219,14 +460,28 @@ test "configuration rejects ambiguous dual-stack bind and unknown fields" {
         // the input slice.
     }
     try config.validate();
+    try std.testing.expect(!config.private.allow_udp_bep41_announce);
 
     var bad = config;
     bad.network.bind = "2001:db8::1";
     try std.testing.expectError(error.DualStackRequiresWildcard, bad.validate());
 }
 
+test "runtime configuration rejects version one" {
+    const legacy =
+        \\{"version":1,"network":{"mode":"dual_stack","bind":"::"},"tracker_tcp":{"transport":"plaintext"}}
+    ;
+    const config = try std.json.parseFromSliceLeaky(
+        Config,
+        std.testing.allocator,
+        legacy,
+        .{},
+    );
+    try std.testing.expectError(error.UnsupportedVersion, config.validate());
+}
+
 test "configuration rejects unsafe admin and impossible shutdown bounds" {
-    var config: Config = .{};
+    var config = plaintextTestConfig();
     config.admin.bind = "2001:db8::1";
     try std.testing.expectError(error.UnprotectedAdminBind, config.validate());
 
@@ -234,36 +489,26 @@ test "configuration rejects unsafe admin and impossible shutdown bounds" {
     config.network.shutdown_grace_seconds = 5;
     config.network.write_timeout_seconds = 6;
     try std.testing.expectError(error.ShutdownDeadlineTooShort, config.validate());
-
-    config.network.write_timeout_seconds = 5;
-    config.network.header_timeout_seconds = 5;
-    config.admin.reload_enabled = true;
-    try std.testing.expectError(error.ReloadRequiresPolicyFile, config.validate());
-}
-
-test "public policy file does not require private credentials" {
-    var config: Config = .{};
-    config.private.policy_file = "torrents.json";
-    try config.validate();
-    config.private.credentials_file = "credentials.json";
-    try std.testing.expectError(
-        error.CredentialsRequirePrivateMode,
-        config.validate(),
-    );
 }
 
 test "per-swarm peer capacity must be nonzero" {
-    var config: Config = .{};
+    var config = plaintextTestConfig();
     config.tracker.max_peers_per_swarm = 0;
     try std.testing.expectError(error.InvalidCapacity, config.validate());
 
     config.tracker.max_peers = 10;
     config.tracker.max_peers_per_swarm = 11;
     try config.validate();
+
+    config.tracker.max_endpoints_per_session = 5;
+    try std.testing.expectError(error.InvalidCapacity, config.validate());
+    config.tracker.max_endpoints_per_session = 2;
+    config.tracker.max_endpoints_per_family = 3;
+    try std.testing.expectError(error.InvalidCapacity, config.validate());
 }
 
 test "shard and listen backlog startup resources are bounded" {
-    var config: Config = .{};
+    var config = plaintextTestConfig();
     config.tracker.shards = 131_072;
     try std.testing.expectError(error.InvalidShardCount, config.validate());
 
@@ -277,7 +522,7 @@ test "shard and listen backlog startup resources are bounded" {
 }
 
 test "UDP kernel buffer requests are bounded" {
-    var config: Config = .{};
+    var config = plaintextTestConfig();
     config.udp.receive_buffer_bytes = 65_535;
     try std.testing.expectError(error.InvalidUdpBuffer, config.validate());
     config.udp.receive_buffer_bytes = 64 * 1024;
@@ -285,4 +530,163 @@ test "UDP kernel buffer requests are bounded" {
     try std.testing.expectError(error.InvalidUdpBuffer, config.validate());
     config.udp.send_buffer_bytes = 64 * 1024 * 1024;
     try config.validate();
+}
+
+test "configuration defaults to TLS and enforces bounded complete TLS settings" {
+    const json =
+        \\{
+        \\  "version": 2,
+        \\  "network": {
+        \\    "tracker_tcp_port": 6969,
+        \\    "tracker_udp_port": 6969
+        \\  },
+        \\  "tracker_tcp": {
+        \\    "tls": {
+        \\      "certificate_chain_file": "chain.pem",
+        \\      "private_key_file": "key.pem"
+        \\    }
+        \\  }
+        \\}
+    ;
+    const config = try std.json.parseFromSliceLeaky(
+        Config,
+        std.testing.allocator,
+        json,
+        .{},
+    );
+    try config.validate();
+    try std.testing.expectEqual(TcpTransport.tls, config.tcpTransport());
+    try std.testing.expectEqual(@as(u16, 6969), config.trackerTcpPort());
+
+    var invalid = config;
+    invalid.tracker_tcp.tls.?.max_concurrent_handshakes = 0;
+    try std.testing.expectError(error.InvalidTlsLimit, invalid.validate());
+}
+
+test "plaintext is explicit and private plaintext needs acknowledgement" {
+    var config: Config = .{
+        .version = 2,
+        .network = .{
+            .tracker_tcp_port = 6969,
+            .tracker_udp_port = 6969,
+        },
+        .tracker_tcp = .{ .transport = .plaintext },
+    };
+    try config.validate();
+    config.private = .{
+        .enabled = true,
+    };
+    try std.testing.expectError(
+        error.PrivatePlaintextRequiresAcknowledgement,
+        config.validate(),
+    );
+    config.private.allow_insecure_plaintext = true;
+    try config.validate();
+}
+
+test "private accounting is mandatory and queue bounds are explicit" {
+    var config: Config = .{
+        .version = 2,
+        .network = .{
+            .tracker_tcp_port = 6969,
+            .tracker_udp_port = 6969,
+        },
+        .tracker_tcp = .{ .transport = .plaintext },
+        .private = .{
+            .enabled = true,
+            .allow_insecure_plaintext = true,
+        },
+    };
+    config.accounting.enabled = false;
+    try std.testing.expectError(
+        error.PrivateAccountingRequired,
+        config.validate(),
+    );
+    config.accounting.enabled = true;
+    config.accounting.queue_capacity = 1000;
+    try std.testing.expectError(
+        error.InvalidAccountingLimit,
+        config.validate(),
+    );
+    config.accounting.queue_capacity = 4096;
+    try config.validate();
+
+    config.accounting.wal_checkpoint_bytes = 1024 * 1024 - 1;
+    try std.testing.expectError(
+        error.InvalidAccountingLimit,
+        config.validate(),
+    );
+    config.accounting.wal_checkpoint_bytes = 64 * 1024 * 1024;
+    config.accounting.wal_checkpoint_interval_seconds = 0;
+    try std.testing.expectError(
+        error.InvalidAccountingLimit,
+        config.validate(),
+    );
+}
+
+test "reachability is disabled by default and has explicit bounded resources" {
+    var config = plaintextTestConfig();
+    try config.validate();
+    try std.testing.expect(!config.reachability.enabled);
+
+    config.reachability.enabled = true;
+    try std.testing.expectError(
+        error.ReachabilityRequiresPrivateAccounting,
+        config.validate(),
+    );
+    config.private = .{
+        .enabled = true,
+        .allow_insecure_plaintext = true,
+    };
+    try config.validate();
+    config.reachability.queue_capacity_per_worker = 63;
+    try std.testing.expectError(
+        error.InvalidReachabilityLimit,
+        config.validate(),
+    );
+    config.reachability.queue_capacity_per_worker = 64;
+    config.reachability.connect_timeout_milliseconds = 5001;
+    try std.testing.expectError(
+        error.InvalidReachabilityLimit,
+        config.validate(),
+    );
+}
+
+test "remote management is disabled by default and strictly TLS only" {
+    var config: Config = .{
+        .version = 2,
+        .network = .{
+            .tracker_tcp_port = 6969,
+            .tracker_udp_port = 6969,
+        },
+        .tracker_tcp = .{ .transport = .plaintext },
+    };
+    try config.validate();
+    try std.testing.expect(!config.management.remote_enabled);
+
+    config.management.remote_enabled = true;
+    try std.testing.expectError(
+        error.MissingManagementTlsConfiguration,
+        config.validate(),
+    );
+    config.management.tls = .{
+        .certificate_chain_file = "management-chain.pem",
+        .private_key_file = "management-key.pem",
+        .max_concurrent_handshakes = 16,
+    };
+    try config.validate();
+
+    config.management.bind = "::1";
+    try std.testing.expectError(
+        error.ManagementDualStackRequiresWildcard,
+        config.validate(),
+    );
+    config.management.network_mode = .ipv6_only;
+    try config.validate();
+
+    config.management.tls.?.max_concurrent_handshakes = 1;
+    try std.testing.expectError(
+        error.InvalidManagementTlsLimit,
+        config.validate(),
+    );
 }

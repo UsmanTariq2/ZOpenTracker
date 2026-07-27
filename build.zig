@@ -10,8 +10,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    addSqlite(b, mod, target, optimize);
+    addMbedTls(b, mod, target, optimize);
     if (target.result.os.tag == .windows)
-        mod.linkSystemLibrary("ws2_32", .{});
+        addWindowsSystemLibraries(mod);
 
     const exe = b.addExecutable(.{
         .name = "zopentracker",
@@ -19,12 +21,14 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = optimize != .Debug,
             .imports = &.{
                 .{ .name = "zopentracker", .module = mod },
             },
         }),
     });
     b.installArtifact(exe);
+    addProfileBuildSteps(b, target);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -37,8 +41,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .ReleaseFast,
     });
+    addSqlite(b, benchmark_mod, target, .ReleaseFast);
+    addMbedTls(b, benchmark_mod, target, .ReleaseFast);
     if (target.result.os.tag == .windows)
-        benchmark_mod.linkSystemLibrary("ws2_32", .{});
+        addWindowsSystemLibraries(benchmark_mod);
     const benchmark = b.addExecutable(.{
         .name = "zopentracker-store-bench",
         .root_module = b.createModule(.{
@@ -57,6 +63,40 @@ pub fn build(b: *std.Build) void {
         "Benchmark established store announces (always ReleaseFast)",
     );
     benchmark_step.dependOn(&run_benchmark.step);
+
+    const accounting_benchmark = b.addExecutable(.{
+        .name = "zopentracker-accounting-pipeline-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(
+                "bench/accounting_pipeline_bench.zig",
+            ),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "zopentracker", .module = benchmark_mod },
+            },
+        }),
+    });
+    const run_accounting_benchmark = b.addRunArtifact(
+        accounting_benchmark,
+    );
+    run_accounting_benchmark.addPassthruArgs();
+    const accounting_benchmark_step = b.step(
+        "bench-accounting",
+        "Benchmark durable private accounting (always ReleaseFast)",
+    );
+    accounting_benchmark_step.dependOn(&run_accounting_benchmark.step);
+    const install_accounting_benchmark = b.addInstallArtifact(
+        accounting_benchmark,
+        .{},
+    );
+    const install_accounting_benchmark_step = b.step(
+        "install-accounting-benchmark",
+        "Install the durable accounting benchmark without running it",
+    );
+    install_accounting_benchmark_step.dependOn(
+        &install_accounting_benchmark.step,
+    );
 
     const peer_benchmark = b.addExecutable(.{
         .name = "zopentracker-peer-set-bench",
@@ -96,6 +136,50 @@ pub fn build(b: *std.Build) void {
     );
     hot_swarm_benchmark_step.dependOn(&run_hot_swarm_benchmark.step);
 
+    const session_memory_benchmark = b.addExecutable(.{
+        .name = "zopentracker-session-memory-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/session_memory_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "zopentracker", .module = benchmark_mod },
+            },
+        }),
+    });
+    const run_session_memory_benchmark =
+        b.addRunArtifact(session_memory_benchmark);
+    run_session_memory_benchmark.addPassthruArgs();
+    const session_memory_benchmark_step = b.step(
+        "bench-session-memory",
+        "Measure requested memory for bounded logical sessions",
+    );
+    session_memory_benchmark_step.dependOn(
+        &run_session_memory_benchmark.step,
+    );
+
+    const reachability_benchmark = b.addExecutable(.{
+        .name = "zopentracker-reachability-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/reachability_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "zopentracker", .module = benchmark_mod },
+            },
+        }),
+    });
+    const run_reachability_benchmark =
+        b.addRunArtifact(reachability_benchmark);
+    run_reachability_benchmark.addPassthruArgs();
+    const reachability_benchmark_step = b.step(
+        "bench-reachability",
+        "Measure bounded reachability admission and memory",
+    );
+    reachability_benchmark_step.dependOn(
+        &run_reachability_benchmark.step,
+    );
+
     const loadgen = b.addExecutable(.{
         .name = "zopentracker-loadgen",
         .root_module = b.createModule(.{
@@ -114,10 +198,54 @@ pub fn build(b: *std.Build) void {
     );
     install_loadgen_step.dependOn(&install_loadgen.step);
 
+    const tls_probe = b.addExecutable(.{
+        .name = "zopentracker-tls-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/tls_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const install_tls_probe = b.addInstallArtifact(tls_probe, .{});
+    const install_tls_probe_step = b.step(
+        "install-tls-probe",
+        "Install the independent Zig TLS interoperability probe",
+    );
+    install_tls_probe_step.dependOn(&install_tls_probe.step);
+
+    const storage_fault_helper = b.addExecutable(.{
+        .name = "zopentracker-storage-fault",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/storage_fault.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zopentracker", .module = mod },
+            },
+        }),
+    });
+    const install_storage_fault_helper = b.addInstallArtifact(
+        storage_fault_helper,
+        .{},
+    );
+    const install_storage_fault_step = b.step(
+        "install-storage-fault-helper",
+        "Install the storage crash-interruption test helper",
+    );
+    install_storage_fault_step.dependOn(&install_storage_fault_helper.step);
+
     const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const test_step = b.step("test", "Run all unit and property tests");
     test_step.dependOn(&run_mod_tests.step);
+    const install_mod_tests = b.addInstallArtifact(mod_tests, .{
+        .dest_sub_path = "zopentracker-tests",
+    });
+    const install_tests_step = b.step(
+        "install-tests",
+        "Install the unit/property test executable without running it",
+    );
+    install_tests_step.dependOn(&install_mod_tests.step);
 
     const fmt = b.addFmt(.{
         .paths = &.{
@@ -134,13 +262,22 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&run_mod_tests.step);
     check_step.dependOn(b.getInstallStep());
     check_step.dependOn(&benchmark.step);
+    check_step.dependOn(&accounting_benchmark.step);
     check_step.dependOn(&peer_benchmark.step);
     check_step.dependOn(&hot_swarm_benchmark.step);
+    check_step.dependOn(&session_memory_benchmark.step);
+    check_step.dependOn(&reachability_benchmark.step);
     check_step.dependOn(&loadgen.step);
+    check_step.dependOn(&tls_probe.step);
+    check_step.dependOn(&storage_fault_helper.step);
 
     const windows_integration = b.step(
         "windows-integration",
         "Run live Windows TCP/UDP/private/lifecycle integration tests",
+    );
+    const windows_remote_management = b.step(
+        "windows-remote-management",
+        "Run Windows TLS-only remote management integration tests",
     );
     if (builtin.os.tag == .windows and target.result.os.tag == .windows) {
         const integration = b.addSystemCommand(&.{
@@ -153,6 +290,87 @@ pub fn build(b: *std.Build) void {
         integration.addFileArg(b.path("tests/windows_integration.ps1"));
         integration.step.dependOn(b.getInstallStep());
         windows_integration.dependOn(&integration.step);
+
+        const management_integration = b.addSystemCommand(&.{
+            "pwsh",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        });
+        management_integration.addFileArg(b.path(
+            "tests/windows_management_torrent_integration.ps1",
+        ));
+        management_integration.addArg("-Executable");
+        management_integration.addArtifactArg(exe);
+        management_integration.addArg("-StorageFaultHelper");
+        management_integration.addArtifactArg(storage_fault_helper);
+        const windows_management_integration = b.step(
+            "windows-management-integration",
+            "Run Windows authenticated torrent-policy management tests",
+        );
+        windows_management_integration.dependOn(&management_integration.step);
+        windows_integration.dependOn(&management_integration.step);
+
+        const remote_management_integration = b.addSystemCommand(&.{
+            "pwsh",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        });
+        remote_management_integration.addFileArg(b.path(
+            "tests/windows_remote_management_integration.ps1",
+        ));
+        remote_management_integration.addArg("-Executable");
+        remote_management_integration.addArtifactArg(exe);
+        remote_management_integration.addArg("-TlsProbe");
+        remote_management_integration.addArtifactArg(tls_probe);
+        windows_remote_management.dependOn(
+            &remote_management_integration.step,
+        );
+        windows_integration.dependOn(
+            &remote_management_integration.step,
+        );
+
+        const tls_reload_integration = b.addSystemCommand(&.{
+            "pwsh",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        });
+        tls_reload_integration.addFileArg(b.path(
+            "tests/windows_tls_reload_integration.ps1",
+        ));
+        tls_reload_integration.addArg("-Executable");
+        tls_reload_integration.addArtifactArg(exe);
+        tls_reload_integration.addArg("-TlsProbe");
+        tls_reload_integration.addArtifactArg(tls_probe);
+        const windows_tls_reload = b.step(
+            "windows-tls-reload",
+            "Run bounded Windows live TLS certificate reload tests",
+        );
+        windows_tls_reload.dependOn(&tls_reload_integration.step);
+        windows_integration.dependOn(&tls_reload_integration.step);
+
+        const storage_fault = b.addSystemCommand(&.{
+            "pwsh",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        });
+        storage_fault.addFileArg(b.path("tests/windows_storage_fault.ps1"));
+        storage_fault.addArg("-Executable");
+        storage_fault.addArtifactArg(exe);
+        storage_fault.addArg("-Helper");
+        storage_fault.addArtifactArg(storage_fault_helper);
+        const windows_storage_fault = b.step(
+            "windows-storage-fault",
+            "Run Windows SQLite migration/write interruption recovery tests",
+        );
+        windows_storage_fault.dependOn(&storage_fault.step);
 
         const soak = b.addSystemCommand(&.{
             "pwsh",
@@ -173,12 +391,29 @@ pub fn build(b: *std.Build) void {
         windows_integration.dependOn(&b.addFail(
             "windows-integration requires a native Windows build host and target",
         ).step);
+        windows_remote_management.dependOn(&b.addFail(
+            "windows-remote-management requires a native Windows build host and target",
+        ).step);
         const windows_soak = b.step(
             "windows-soak",
             "Run bounded Windows UDP/RSS soak and renewal plateau test",
         );
         windows_soak.dependOn(&b.addFail(
             "windows-soak requires a native Windows build host and target",
+        ).step);
+        const windows_storage_fault = b.step(
+            "windows-storage-fault",
+            "Run Windows SQLite migration/write interruption recovery tests",
+        );
+        windows_storage_fault.dependOn(&b.addFail(
+            "windows-storage-fault requires a native Windows build host and target",
+        ).step);
+        const windows_management_integration = b.step(
+            "windows-management-integration",
+            "Run Windows authenticated torrent-policy management tests",
+        );
+        windows_management_integration.dependOn(&b.addFail(
+            "windows-management-integration requires a native Windows build host and target",
         ).step);
     }
 
@@ -190,6 +425,14 @@ pub fn build(b: *std.Build) void {
         "posix-overload",
         "Run bounded POSIX slow-client/UDP/reload/shutdown overload stress",
     );
+    const posix_tls = b.step(
+        "posix-tls",
+        "Run POSIX native TLS 1.2/1.3 interoperability tests",
+    );
+    const posix_remote_management = b.step(
+        "posix-remote-management",
+        "Run POSIX TLS-only remote management integration tests",
+    );
     if (builtin.os.tag != .windows and target.result.os.tag == builtin.os.tag) {
         const integration = b.addSystemCommand(&.{
             "python3",
@@ -198,6 +441,17 @@ pub fn build(b: *std.Build) void {
         integration.addArg("--executable");
         integration.addArtifactArg(exe);
         posix_integration.dependOn(&integration.step);
+
+        const remote_management = b.addSystemCommand(&.{
+            "python3",
+        });
+        remote_management.addFileArg(b.path(
+            "tests/posix_remote_management.py",
+        ));
+        remote_management.addArg("--executable");
+        remote_management.addArtifactArg(exe);
+        posix_remote_management.dependOn(&remote_management.step);
+        posix_integration.dependOn(&remote_management.step);
 
         const overload = b.addSystemCommand(&.{
             "python3",
@@ -208,6 +462,45 @@ pub fn build(b: *std.Build) void {
         overload.addArg("--loadgen");
         overload.addArtifactArg(loadgen);
         posix_overload.dependOn(&overload.step);
+
+        const tls_integration = b.addSystemCommand(&.{
+            "python3",
+        });
+        tls_integration.addFileArg(b.path("tests/posix_tls_integration.py"));
+        tls_integration.addArg("--executable");
+        tls_integration.addArtifactArg(exe);
+        posix_tls.dependOn(&tls_integration.step);
+        const tls13_integration = b.addSystemCommand(&.{
+            "python3",
+        });
+        tls13_integration.addFileArg(b.path(
+            "tests/posix_tls_integration.py",
+        ));
+        tls13_integration.addArg("--executable");
+        tls13_integration.addArtifactArg(exe);
+        tls13_integration.addArgs(&.{
+            "--port",
+            "16970",
+            "--admin-port",
+            "19091",
+            "--minimum-version",
+            "tls1_3",
+        });
+        posix_tls.dependOn(&tls13_integration.step);
+
+        const storage_fault = b.addSystemCommand(&.{
+            "python3",
+        });
+        storage_fault.addFileArg(b.path("tests/posix_storage_fault.py"));
+        storage_fault.addArg("--executable");
+        storage_fault.addArtifactArg(exe);
+        storage_fault.addArg("--helper");
+        storage_fault.addArtifactArg(storage_fault_helper);
+        const posix_storage_fault = b.step(
+            "posix-storage-fault",
+            "Run POSIX SQLite migration/write interruption recovery tests",
+        );
+        posix_storage_fault.dependOn(&storage_fault.step);
     } else {
         posix_integration.dependOn(&b.addFail(
             "posix-integration requires a native POSIX build host and target",
@@ -215,5 +508,325 @@ pub fn build(b: *std.Build) void {
         posix_overload.dependOn(&b.addFail(
             "posix-overload requires a native POSIX build host and target",
         ).step);
+        posix_tls.dependOn(&b.addFail(
+            "posix-tls requires a native POSIX build host and target",
+        ).step);
+        posix_remote_management.dependOn(&b.addFail(
+            "posix-remote-management requires a native POSIX build host and target",
+        ).step);
+        const posix_storage_fault = b.step(
+            "posix-storage-fault",
+            "Run POSIX SQLite migration/write interruption recovery tests",
+        );
+        posix_storage_fault.dependOn(&b.addFail(
+            "posix-storage-fault requires a native POSIX build host and target",
+        ).step);
     }
+}
+
+fn addProfileBuildSteps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+) void {
+    const profiles = [_]struct {
+        step_name: []const u8,
+        description: []const u8,
+        optimize: std.builtin.OptimizeMode,
+    }{
+        .{
+            .step_name = "debug",
+            .description = "Build the debuggable ZOpenTracker profile",
+            .optimize = .Debug,
+        },
+        .{
+            .step_name = "release-small",
+            .description = "Build the size-optimized ZOpenTracker profile",
+            .optimize = .ReleaseSmall,
+        },
+        .{
+            .step_name = "release-fast",
+            .description = "Build the throughput-optimized ZOpenTracker profile",
+            .optimize = .ReleaseFast,
+        },
+    };
+    const target_directory = b.fmt(
+        "{s}-{s}",
+        .{ @tagName(target.result.os.tag), @tagName(target.result.cpu.arch) },
+    );
+
+    for (profiles) |profile| {
+        const profile_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = profile.optimize,
+        });
+        addSqlite(b, profile_mod, target, profile.optimize);
+        addMbedTls(b, profile_mod, target, profile.optimize);
+        if (target.result.os.tag == .windows)
+            addWindowsSystemLibraries(profile_mod);
+
+        const profile_exe = b.addExecutable(.{
+            .name = "zopentracker",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = target,
+                .optimize = profile.optimize,
+                .strip = profile.optimize != .Debug,
+                .imports = &.{
+                    .{ .name = "zopentracker", .module = profile_mod },
+                },
+            }),
+        });
+        const destination = if (profile.optimize == .Debug)
+            b.fmt("debug/{s}/bin", .{target_directory})
+        else
+            b.fmt(
+                "release/{s}/{s}/bin",
+                .{ profile.step_name, target_directory },
+            );
+        const install = b.addInstallArtifact(profile_exe, .{
+            .dest_dir = .{ .override = .{ .custom = destination } },
+            .pdb_dir = if (profile.optimize == .Debug and
+                target.result.os.tag == .windows)
+                .{ .override = .{ .custom = destination } }
+            else
+                .disabled,
+        });
+        const step = b.step(profile.step_name, profile.description);
+        step.dependOn(&install.step);
+    }
+}
+
+fn addSqlite(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const include = b.path("vendor/sqlite-amalgamation-3530400");
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path(
+            "vendor/sqlite-amalgamation-3530400/sqlite3.h",
+        ),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate.addIncludePath(include);
+    translate.defineCMacro("SQLITE_THREADSAFE", "1");
+    translate.defineCMacro("SQLITE_DEFAULT_FOREIGN_KEYS", "1");
+    translate.defineCMacro("SQLITE_DEFAULT_MEMSTATUS", "0");
+    translate.defineCMacro("SQLITE_DEFAULT_WAL_SYNCHRONOUS", "1");
+    translate.defineCMacro("SQLITE_DQS", "0");
+    translate.defineCMacro("SQLITE_ENABLE_API_ARMOR", "1");
+    translate.defineCMacro("SQLITE_OMIT_COMPILEOPTION_DIAGS", "1");
+    translate.defineCMacro("SQLITE_OMIT_COMPLETE", "1");
+    translate.defineCMacro("SQLITE_OMIT_DECLTYPE", "1");
+    translate.defineCMacro("SQLITE_OMIT_DEPRECATED", "1");
+    translate.defineCMacro("SQLITE_OMIT_DESERIALIZE", "1");
+    translate.defineCMacro("SQLITE_OMIT_GET_TABLE", "1");
+    translate.defineCMacro("SQLITE_OMIT_LOAD_EXTENSION", "1");
+    translate.defineCMacro("SQLITE_OMIT_PROGRESS_CALLBACK", "1");
+    translate.defineCMacro("SQLITE_OMIT_SHARED_CACHE", "1");
+    translate.defineCMacro("SQLITE_OMIT_TRACE", "1");
+    translate.defineCMacro("SQLITE_OMIT_UTF16", "1");
+    translate.defineCMacro("SQLITE_TEMP_STORE", "2");
+    module.addImport("sqlite", translate.createModule());
+
+    module.link_libc = true;
+    module.addIncludePath(include);
+    module.addCSourceFile(.{
+        .file = b.path("vendor/sqlite-amalgamation-3530400/sqlite3.c"),
+        .flags = &.{
+            "-std=c99",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+            "-DSQLITE_DEFAULT_MEMSTATUS=0",
+            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_ENABLE_API_ARMOR=1",
+            "-DSQLITE_OMIT_COMPILEOPTION_DIAGS=1",
+            "-DSQLITE_OMIT_COMPLETE=1",
+            "-DSQLITE_OMIT_DECLTYPE=1",
+            "-DSQLITE_OMIT_DEPRECATED=1",
+            "-DSQLITE_OMIT_DESERIALIZE=1",
+            "-DSQLITE_OMIT_GET_TABLE=1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+            "-DSQLITE_OMIT_PROGRESS_CALLBACK=1",
+            "-DSQLITE_OMIT_SHARED_CACHE=1",
+            "-DSQLITE_OMIT_TRACE=1",
+            "-DSQLITE_OMIT_UTF16=1",
+            "-DSQLITE_TEMP_STORE=2",
+        },
+    });
+}
+
+fn addWindowsSystemLibraries(module: *std.Build.Module) void {
+    module.linkSystemLibrary("ws2_32", .{});
+    module.linkSystemLibrary("bcrypt", .{});
+}
+
+fn addMbedTls(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const vendor = b.path("vendor/mbedtls-4.1.1");
+    const shim_include = b.path("src/tls");
+    const include = b.path("vendor/mbedtls-4.1.1/include");
+    const library = b.path("vendor/mbedtls-4.1.1/library");
+    const psa = b.path("vendor/mbedtls-4.1.1/tf-psa-crypto");
+    const psa_include = b.path("vendor/mbedtls-4.1.1/tf-psa-crypto/include");
+    const builtin_include = b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/builtin/include",
+    );
+
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/tls/mbedtls_shim.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate.addIncludePath(shim_include);
+    module.addImport("mbedtls_shim", translate.createModule());
+
+    module.link_libc = true;
+    module.addIncludePath(shim_include);
+    module.addIncludePath(include);
+    module.addIncludePath(library);
+    module.addIncludePath(psa_include);
+    module.addIncludePath(builtin_include);
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/builtin/src",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/core",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/dispatch",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/everest/include",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest/kremlib",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/p256-m",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/p256-m/p256-m",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/extras",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/platform",
+    ));
+    module.addIncludePath(b.path(
+        "vendor/mbedtls-4.1.1/tf-psa-crypto/utilities",
+    ));
+    module.addIncludePath(psa);
+
+    const flags = &.{
+        "-std=c99",
+        "-DMBEDTLS_USER_CONFIG_FILE=\"zopentracker_mbedtls_user_config.h\"",
+        "-DTF_PSA_CRYPTO_USER_CONFIG_FILE=\"zopentracker_psa_crypto_user_config.h\"",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+    };
+    module.addCSourceFile(.{
+        .file = b.path("src/tls/mbedtls_shim.c"),
+        .flags = flags,
+    });
+    module.addCSourceFiles(.{
+        .root = vendor,
+        .files = &.{
+            "library/error.c",
+            "library/mbedtls_config.c",
+            "library/mps_reader.c",
+            "library/mps_trace.c",
+            "library/ssl_ciphersuites.c",
+            "library/ssl_debug_helpers_generated.c",
+            "library/ssl_msg.c",
+            "library/ssl_tls.c",
+            "library/ssl_tls12_server.c",
+            "library/ssl_tls13_generic.c",
+            "library/ssl_tls13_keys.c",
+            "library/ssl_tls13_server.c",
+            "library/x509_create.c",
+            "library/x509_crt.c",
+            "library/x509_oid.c",
+            "library/x509.c",
+            "library/x509write_crt.c",
+            "library/x509write_csr.c",
+            "library/x509write.c",
+            "tf-psa-crypto/core/psa_crypto_client.c",
+            "tf-psa-crypto/core/psa_crypto_driver_wrappers_no_static.c",
+            "tf-psa-crypto/core/psa_crypto_random.c",
+            "tf-psa-crypto/core/psa_crypto_slot_management.c",
+            "tf-psa-crypto/core/psa_crypto_storage.c",
+            "tf-psa-crypto/core/psa_its_file.c",
+            "tf-psa-crypto/core/psa_crypto.c",
+            "tf-psa-crypto/core/psa_util.c",
+            "tf-psa-crypto/core/tf_psa_crypto_config.c",
+            "tf-psa-crypto/drivers/builtin/src/aes.c",
+            "tf-psa-crypto/drivers/builtin/src/aesce.c",
+            "tf-psa-crypto/drivers/builtin/src/aesni.c",
+            "tf-psa-crypto/drivers/builtin/src/bignum_core.c",
+            "tf-psa-crypto/drivers/builtin/src/bignum_mod_raw.c",
+            "tf-psa-crypto/drivers/builtin/src/bignum_mod.c",
+            "tf-psa-crypto/drivers/builtin/src/bignum.c",
+            "tf-psa-crypto/drivers/builtin/src/block_cipher.c",
+            "tf-psa-crypto/drivers/builtin/src/chacha20_neon.c",
+            "tf-psa-crypto/drivers/builtin/src/chacha20.c",
+            "tf-psa-crypto/drivers/builtin/src/chachapoly.c",
+            "tf-psa-crypto/drivers/builtin/src/cipher_wrap.c",
+            "tf-psa-crypto/drivers/builtin/src/cipher.c",
+            "tf-psa-crypto/drivers/builtin/src/ctr_drbg.c",
+            "tf-psa-crypto/drivers/builtin/src/ecdsa.c",
+            "tf-psa-crypto/drivers/builtin/src/ecp_curves_new.c",
+            "tf-psa-crypto/drivers/builtin/src/ecp_curves.c",
+            "tf-psa-crypto/drivers/builtin/src/ecp.c",
+            "tf-psa-crypto/drivers/builtin/src/entropy_poll.c",
+            "tf-psa-crypto/drivers/builtin/src/entropy.c",
+            "tf-psa-crypto/drivers/builtin/src/gcm.c",
+            "tf-psa-crypto/drivers/builtin/src/poly1305.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_crypto_aead.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_crypto_cipher.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_crypto_ecp.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_crypto_hash.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_crypto_mac.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_crypto_rsa.c",
+            "tf-psa-crypto/drivers/builtin/src/psa_util_internal.c",
+            "tf-psa-crypto/drivers/builtin/src/rsa_alt_helpers.c",
+            "tf-psa-crypto/drivers/builtin/src/rsa.c",
+            "tf-psa-crypto/drivers/builtin/src/sha1.c",
+            "tf-psa-crypto/drivers/builtin/src/sha256.c",
+            "tf-psa-crypto/drivers/builtin/src/sha512.c",
+            "tf-psa-crypto/drivers/everest/library/Hacl_Curve25519_joined.c",
+            "tf-psa-crypto/drivers/everest/library/x25519.c",
+            "tf-psa-crypto/drivers/p256-m/p256-m_driver_entrypoints.c",
+            "tf-psa-crypto/drivers/p256-m/p256-m/p256-m.c",
+            "tf-psa-crypto/extras/md.c",
+            "tf-psa-crypto/extras/pk_ecc.c",
+            "tf-psa-crypto/extras/pk_rsa.c",
+            "tf-psa-crypto/extras/pk_wrap.c",
+            "tf-psa-crypto/extras/pk.c",
+            "tf-psa-crypto/extras/pkparse.c",
+            "tf-psa-crypto/extras/pkwrite.c",
+            "tf-psa-crypto/platform/platform_util.c",
+            "tf-psa-crypto/platform/platform.c",
+            "tf-psa-crypto/platform/threading.c",
+            "tf-psa-crypto/utilities/asn1parse.c",
+            "tf-psa-crypto/utilities/asn1write.c",
+            "tf-psa-crypto/utilities/base64.c",
+            "tf-psa-crypto/utilities/constant_time.c",
+            "tf-psa-crypto/utilities/oid.c",
+            "tf-psa-crypto/utilities/pem.c",
+        },
+        .flags = flags,
+    });
 }

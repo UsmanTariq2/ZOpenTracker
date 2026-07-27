@@ -1,0 +1,580 @@
+===== sample 1 =====
+[New LWP 447]
+[New LWP 446]
+[New LWP 445]
+[New LWP 444]
+[New LWP 443]
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/x86_64-linux-gnu/libthread_db.so.1".
+__syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+
+warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+Thread 6 (Thread 0x7b1ad0daf6c0 (LWP 443) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133e160 in Io.sleep (duration=..., clock=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2479
+#6  0x000000000133e160 in accounting.pipeline.Pipeline.run (self=0x7ffc809a8378)
+#7  server.Server.accountingWriterTask () at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:343
+#8  Io.Group.concurrent__anon_7335.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9340, thread=0x7b1ad0d6ec28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af8fc0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 5 (Thread 0x7b1acfdae6c0 (LWP 444) "zopentracker"):
+#0  atomic.Value(Io.Threaded.Thread.Status).fetchXor () at E:\zig\zig\lib/std\atomic.zig:77
+#1  Io.Threaded.Syscall.finish () at E:\zig\zig\lib/std\Io\Threaded.zig:1390
+#2  Io.Threaded.Thread.futexWaitInner (ptr=0x7b1acfd618ac, expect=0, uncancelable=<optimized out>, timeout_ns=...) at E:\zig\zig\lib/std\Io\Threaded.zig:988
+#3  0x0000000001248621 in Io.Threaded.Thread.futexWait (ptr=0x7b1acfd618ac, expect=128) at E:\zig\zig\lib/std\Io\Threaded.zig:937
+#4  Io.Threaded.futexWait (ptr=0x7b1acfd618ac, expected=128, timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:2522
+#5  0x0000000001236e11 in Io.futexWaitTimeout__anon_24886 (expected=0, timeout=...) at E:\zig\zig\lib/std\Io.zig:1589
+#6  Io.Condition.waitTimeout (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08, timeout=...) at E:\zig\zig\lib/std\Io.zig:1728
+#7  0x000000000124c989 in Io.Condition.wait (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08) at E:\zig\zig\lib/std\Io.zig:1700
+#8  Io.TypeErasedQueue.getLocked (q=0x7ffc80985ec8, io=..., min=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2217
+#9  0x00000000013540df in Io.TypeErasedQueue.get (q=0x7ffc80985ec8, io=..., min=8) at E:\zig\zig\lib/std\Io.zig:2128
+#10 Io.Queue(*runtime.transport.Stream).get (q=0x7ffc80985ec8, io=..., min=1) at E:\zig\zig\lib/std\Io.zig:2362
+#11 Io.Queue(*runtime.transport.Stream).getOne (q=0x7ffc80985ec8, io=...) at E:\zig\zig\lib/std\Io.zig:2375
+#12 server.Server.httpWorkerTask (self=0x7ffc809acf90, worker_index=0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:435
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8fe0, thread=0x7b1acfd6dc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 4 (Thread 0x7b1acedad6c0 (LWP 445) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=0, a5=0, a6=0, nr=7) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=a4@entry=0, a5=a5@entry=0, a6=a6@entry=0, nr=7) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1127e4e in __GI___poll (fds=<optimized out>, nfds=<optimized out>, timeout=<optimized out>) at ../sysdeps/unix/sysv/linux/poll.c:29
+#4  0x00000000012e0ce2 in posix.poll (timeout=100) at E:\zig\zig\lib/std\posix.zig:1009
+#5  runtime.listener.waitReadable (timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:294
+#6  runtime.listener.TcpServer.acceptTimeout (self=0x7ffc80985fd0, timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:532
+#7  0x0000000001359da1 in server.Server.tcpWorkerTask (self=0x7ffc809acf90, tcp_server=0x7ffc80985fd0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:266
+#8  Io.Group.concurrent__anon_7223.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8ef0, thread=0x7b1aced6cc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af91f0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 3 (Thread 0x7b1acddac6c0 (LWP 446) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=45) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=45) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1139389 in __libc_recvfrom (fd=<optimized out>, buf=<optimized out>, len=<optimized out>, flags=<optimized out>, addr=..., addrlen=<optimized out>) at ../sysdeps/unix/sysv/linux/recvfrom.c:27
+#4  0x000000000134e5e5 in runtime.listener.receiveLinuxTimed () at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:571
+#5  0x000000000134c7a6 in runtime.listener.UdpSocket.receiveTimeout (self=..., timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:789
+#6  server.Server.udpTask (self=0x7ffc809acf90, socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:882
+#7  Io.Group.concurrent__anon_7306.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9180, thread=0x7b1acdd6bc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af9380) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7b1accdab6c0 (LWP 447) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133bd11 in Io.sleep (duration=..., clock=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.sweepTask (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1193
+#7  Io.Group.concurrent__anon_7338.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3b05ba0, thread=0x7b1accd6ac28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3b05be0) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7b1ad13a1740 (LWP 442) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x00000000011ec47b in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.run (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:216
+#7  0x00000000011fae6c in main.main (init=...) at E:\development\zig\opentracker\ZOpenTracker/src\main.zig:385
+#8  0x00000000011ffc5b in start.callMain () at E:\zig\zig\lib/std\start.zig:778
+#9  start.callMainWithArgs () at E:\zig\zig\lib/std\start.zig:680
+#10 start.main (c_argc=3, c_argv=0x7ffc809aeab8, c_envp=0x7ffc809aead8) at E:\zig\zig\lib/std\start.zig:705
+[Inferior 1 (process 442) detached]
+===== sample 2 =====
+[New LWP 447]
+[New LWP 446]
+[New LWP 445]
+[New LWP 444]
+[New LWP 443]
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/x86_64-linux-gnu/libthread_db.so.1".
+__syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+
+warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+Thread 6 (Thread 0x7b1ad0daf6c0 (LWP 443) "zopentracker"):
+#0  pcache1ResizeHash (p=p@entry=0x7b1ac4000cd8) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:58237
+#1  0x000000000117b5a2 in pcache1Create (szPage=4096, szExtra=216, bPurgeable=0) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:58474
+#2  0x00000000010d05f7 in sqlite3PcacheSetPageSize (pCache=0x7b1ac4000af0, szPage=4096) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:57107
+#3  sqlite3PcacheOpen (szPage=4096, szExtra=136, bPurgeable=2048, xStress=0x7b1ac40d51b8, pStress=0x7b1ac40009b8, p=0x7b1ac4000af0) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:57096
+#4  sqlite3PagerOpen (pVfs=<optimized out>, ppPager=0x7b1ac4000908, zFilename=<optimized out>, nExtra=136, flags=7, vfsFlags=<optimized out>, xReinit=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:64707
+#5  sqlite3BtreeOpen (pVfs=<optimized out>, zFilename=zFilename@entry=0x0, db=0x3abe958, ppBtree=ppBtree@entry=0x3ad1930, flags=7, vfsFlags=<optimized out>, vfsFlags@entry=1054) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:75907
+#6  0x00000000010c3176 in sqlite3VdbeExec (p=p@entry=0x3ad4cb8) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:101183
+#7  0x00000000010914ff in sqlite3Step (p=0x3ad4cb8) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:94551
+#8  sqlite3_step (pStmt=0x3ad4cb8) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:94612
+#9  0x000000000133ff34 in storage.control_store.Statement.stepDone () at E:\development\zig\opentracker\ZOpenTracker/src\storage\control_store.zig:164
+#10 accounting.writer.insertSession (database=0x7ffc809a8388, observation=..., state=...) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:307
+#11 accounting.writer.applyOne (allocator=..., database=0x7ffc809a8388, observation=..., options=..., committed_at=1785108631) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:152
+#12 0x000000000133df72 in accounting.writer.applyBatch (allocator=..., options=..., committed_at=1785108631) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:68
+#13 accounting.pipeline.Pipeline.run (self=0x7ffc809a8378) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\pipeline.zig:437
+#14 server.Server.accountingWriterTask () at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:343
+#15 Io.Group.concurrent__anon_7335.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+
+Thread 5 (Thread 0x7b1acfdae6c0 (LWP 444) "zopentracker"):
+#0  atomic.Value(Io.Threaded.Thread.Status).fetchXor () at E:\zig\zig\lib/std\atomic.zig:77
+#1  Io.Threaded.Syscall.finish () at E:\zig\zig\lib/std\Io\Threaded.zig:1390
+#2  Io.Threaded.Thread.futexWaitInner (ptr=0x7b1acfd618ac, expect=0, uncancelable=<optimized out>, timeout_ns=...) at E:\zig\zig\lib/std\Io\Threaded.zig:988
+#3  0x0000000001248621 in Io.Threaded.Thread.futexWait (ptr=0x7b1acfd618ac, expect=128) at E:\zig\zig\lib/std\Io\Threaded.zig:937
+#4  Io.Threaded.futexWait (ptr=0x7b1acfd618ac, expected=128, timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:2522
+#5  0x0000000001236e11 in Io.futexWaitTimeout__anon_24886 (expected=0, timeout=...) at E:\zig\zig\lib/std\Io.zig:1589
+#6  Io.Condition.waitTimeout (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08, timeout=...) at E:\zig\zig\lib/std\Io.zig:1728
+#7  0x000000000124c989 in Io.Condition.wait (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08) at E:\zig\zig\lib/std\Io.zig:1700
+#8  Io.TypeErasedQueue.getLocked (q=0x7ffc80985ec8, io=..., min=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2217
+#9  0x00000000013540df in Io.TypeErasedQueue.get (q=0x7ffc80985ec8, io=..., min=8) at E:\zig\zig\lib/std\Io.zig:2128
+#10 Io.Queue(*runtime.transport.Stream).get (q=0x7ffc80985ec8, io=..., min=1) at E:\zig\zig\lib/std\Io.zig:2362
+#11 Io.Queue(*runtime.transport.Stream).getOne (q=0x7ffc80985ec8, io=...) at E:\zig\zig\lib/std\Io.zig:2375
+#12 server.Server.httpWorkerTask (self=0x7ffc809acf90, worker_index=0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:435
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8fe0, thread=0x7b1acfd6dc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 4 (Thread 0x7b1acedad6c0 (LWP 445) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=0, a5=0, a6=0, nr=7) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=a4@entry=0, a5=a5@entry=0, a6=a6@entry=0, nr=7) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1127e4e in __GI___poll (fds=<optimized out>, nfds=<optimized out>, timeout=<optimized out>) at ../sysdeps/unix/sysv/linux/poll.c:29
+#4  0x00000000012e0ce2 in posix.poll (timeout=100) at E:\zig\zig\lib/std\posix.zig:1009
+#5  runtime.listener.waitReadable (timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:294
+#6  runtime.listener.TcpServer.acceptTimeout (self=0x7ffc80985fd0, timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:532
+#7  0x0000000001359da1 in server.Server.tcpWorkerTask (self=0x7ffc809acf90, tcp_server=0x7ffc80985fd0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:266
+#8  Io.Group.concurrent__anon_7223.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8ef0, thread=0x7b1aced6cc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af91f0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 3 (Thread 0x7b1acddac6c0 (LWP 446) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=44) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=44) at ./nptl/cancellation.c:75
+#3  0x00007b1ad113949c in __libc_sendto (fd=<optimized out>, buf=<optimized out>, len=<optimized out>, flags=<optimized out>, addr=..., addrlen=<optimized out>) at ../sysdeps/unix/sysv/linux/sendto.c:27
+#4  0x000000000134e8cd in runtime.listener.sendLinuxNonBlocking (destination=...) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:627
+#5  runtime.listener.UdpSocket.send (self=..., destination=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:817
+#6  0x000000000134e198 in server.Server.handleUdp (self=0x7ffc809acf90, socket=..., source_socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1103
+#7  server.Server.udpTask (self=0x7ffc809acf90, socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:898
+#8  Io.Group.concurrent__anon_7306.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9180, thread=0x7b1acdd6bc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af9380) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7b1accdab6c0 (LWP 447) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133bd11 in Io.sleep (duration=..., clock=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.sweepTask (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1193
+#7  Io.Group.concurrent__anon_7338.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3b05ba0, thread=0x7b1accd6ac28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3b05be0) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7b1ad13a1740 (LWP 442) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x00000000011ec47b in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.run (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:216
+#7  0x00000000011fae6c in main.main (init=...) at E:\development\zig\opentracker\ZOpenTracker/src\main.zig:385
+#8  0x00000000011ffc5b in start.callMain () at E:\zig\zig\lib/std\start.zig:778
+#9  start.callMainWithArgs () at E:\zig\zig\lib/std\start.zig:680
+#10 start.main (c_argc=3, c_argv=0x7ffc809aeab8, c_envp=0x7ffc809aead8) at E:\zig\zig\lib/std\start.zig:705
+[Inferior 1 (process 442) detached]
+===== sample 3 =====
+[New LWP 447]
+[New LWP 446]
+[New LWP 445]
+[New LWP 444]
+[New LWP 443]
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/x86_64-linux-gnu/libthread_db.so.1".
+__syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+
+warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+Thread 6 (Thread 0x7b1ad0daf6c0 (LWP 443) "zopentracker"):
+#0  0x000000000109eef0 in yy_find_shift_action (iLookAhead=23, stateno=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:182619
+#1  sqlite3Parser (yyp=0x7b1ad0d6dd10, yymajor=23, yyminor=...) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:185414
+#2  sqlite3RunParser (pParse=pParse@entry=0x7b1ad0d6e280, zSql=0x3ad1538 ") DO UPDATE SET last_seen_at=max(ip_history.last_seen_at,excluded.last_seen_at);", zSql@entry=0x3ad1478 "INSERT INTO ip_history(user_id,session_id,family,prefix,address_fingerprint,first_seen_at,last_seen_at) VALUES(?1,?2,?3,NULL,?4,?5,?5) ON CONFLICT(user_id,session_id,family,address_fingerprint) DO UPD"...) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:186795
+#3  0x00000000010e1ea9 in sqlite3Prepare (db=db@entry=0x3abe958, zSql=zSql@entry=0x7b1ad12f0000 "INSERT INTO ip_history(user_id,session_id,family,prefix,address_fingerprint,first_seen_at,last_seen_at) VALUES(?1,?2,?3,NULL,?4,?5,?5) ON CONFLICT(user_id,session_id,family,address_fingerprint) DO UPD"..., nBytes=272, prepFlags=128, pReprepare=<optimized out>, ppStmt=ppStmt@entry=0x7b1ad0d6e6e8, pzTail=0x0) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:148685
+#4  0x000000000109cf49 in sqlite3LockAndPrepare (db=0x3abe958, zSql=0x7b1ad12f0000 "INSERT INTO ip_history(user_id,session_id,family,prefix,address_fingerprint,first_seen_at,last_seen_at) VALUES(?1,?2,?3,NULL,?4,?5,?5) ON CONFLICT(user_id,session_id,family,address_fingerprint) DO UPD"..., nBytes=<optimized out>, prepFlags=prepFlags@entry=128, pOld=pOld@entry=0x0, ppStmt=0x7b1ad0d6e6e8, pzTail=0x0) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:148767
+#5  0x000000000109110c in sqlite3_prepare_v2 (db=0x7b1ad0d6dd10, zSql=0x17 <error: Cannot access memory at address 0x17>, nBytes=23, ppStmt=0x1003384, pzTail=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:148856
+#6  0x00000000013406ae in storage.control_store.Database.prepare (self=0x7ffc809a8388) at E:\development\zig\opentracker\ZOpenTracker/src\storage\control_store.zig:100
+#7  accounting.writer.recordSource (database=0x7ffc809a8388, observation=..., session_id=10537) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:393
+#8  accounting.writer.applyOne (allocator=..., database=0x7ffc809a8388, observation=..., options=..., committed_at=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:183
+#9  0x000000000133df72 in accounting.writer.applyBatch (allocator=..., options=..., committed_at=1785108632) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:68
+#10 accounting.pipeline.Pipeline.run (self=0x7ffc809a8378) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\pipeline.zig:437
+#11 server.Server.accountingWriterTask () at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:343
+#12 Io.Group.concurrent__anon_7335.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9340, thread=0x7b1ad0d6ec28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 5 (Thread 0x7b1acfdae6c0 (LWP 444) "zopentracker"):
+#0  atomic.Value(Io.Threaded.Thread.Status).fetchXor () at E:\zig\zig\lib/std\atomic.zig:77
+#1  Io.Threaded.Syscall.finish () at E:\zig\zig\lib/std\Io\Threaded.zig:1390
+#2  Io.Threaded.Thread.futexWaitInner (ptr=0x7b1acfd618ac, expect=0, uncancelable=<optimized out>, timeout_ns=...) at E:\zig\zig\lib/std\Io\Threaded.zig:988
+#3  0x0000000001248621 in Io.Threaded.Thread.futexWait (ptr=0x7b1acfd618ac, expect=128) at E:\zig\zig\lib/std\Io\Threaded.zig:937
+#4  Io.Threaded.futexWait (ptr=0x7b1acfd618ac, expected=128, timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:2522
+#5  0x0000000001236e11 in Io.futexWaitTimeout__anon_24886 (expected=0, timeout=...) at E:\zig\zig\lib/std\Io.zig:1589
+#6  Io.Condition.waitTimeout (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08, timeout=...) at E:\zig\zig\lib/std\Io.zig:1728
+#7  0x000000000124c989 in Io.Condition.wait (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08) at E:\zig\zig\lib/std\Io.zig:1700
+#8  Io.TypeErasedQueue.getLocked (q=0x7ffc80985ec8, io=..., min=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2217
+#9  0x00000000013540df in Io.TypeErasedQueue.get (q=0x7ffc80985ec8, io=..., min=8) at E:\zig\zig\lib/std\Io.zig:2128
+#10 Io.Queue(*runtime.transport.Stream).get (q=0x7ffc80985ec8, io=..., min=1) at E:\zig\zig\lib/std\Io.zig:2362
+#11 Io.Queue(*runtime.transport.Stream).getOne (q=0x7ffc80985ec8, io=...) at E:\zig\zig\lib/std\Io.zig:2375
+#12 server.Server.httpWorkerTask (self=0x7ffc809acf90, worker_index=0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:435
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8fe0, thread=0x7b1acfd6dc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 4 (Thread 0x7b1acedad6c0 (LWP 445) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=0, a5=0, a6=0, nr=7) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=a4@entry=0, a5=a5@entry=0, a6=a6@entry=0, nr=7) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1127e4e in __GI___poll (fds=<optimized out>, nfds=<optimized out>, timeout=<optimized out>) at ../sysdeps/unix/sysv/linux/poll.c:29
+#4  0x00000000012e0ce2 in posix.poll (timeout=100) at E:\zig\zig\lib/std\posix.zig:1009
+#5  runtime.listener.waitReadable (timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:294
+#6  runtime.listener.TcpServer.acceptTimeout (self=0x7ffc80985fd0, timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:532
+#7  0x0000000001359da1 in server.Server.tcpWorkerTask (self=0x7ffc809acf90, tcp_server=0x7ffc80985fd0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:266
+#8  Io.Group.concurrent__anon_7223.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8ef0, thread=0x7b1aced6cc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af91f0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 3 (Thread 0x7b1acddac6c0 (LWP 446) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=45) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=45) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1139389 in __libc_recvfrom (fd=<optimized out>, buf=<optimized out>, len=<optimized out>, flags=<optimized out>, addr=..., addrlen=<optimized out>) at ../sysdeps/unix/sysv/linux/recvfrom.c:27
+#4  0x000000000134e5e5 in runtime.listener.receiveLinuxTimed () at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:571
+#5  0x000000000134c7a6 in runtime.listener.UdpSocket.receiveTimeout (self=..., timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:789
+#6  server.Server.udpTask (self=0x7ffc809acf90, socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:882
+#7  Io.Group.concurrent__anon_7306.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9180, thread=0x7b1acdd6bc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af9380) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7b1accdab6c0 (LWP 447) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133bd88 in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.sweepTask (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1193
+#7  Io.Group.concurrent__anon_7338.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3b05ba0, thread=0x7b1accd6ac28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3b05be0) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7b1ad13a1740 (LWP 442) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x00000000011ec47b in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.run (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:216
+#7  0x00000000011fae6c in main.main (init=...) at E:\development\zig\opentracker\ZOpenTracker/src\main.zig:385
+#8  0x00000000011ffc5b in start.callMain () at E:\zig\zig\lib/std\start.zig:778
+#9  start.callMainWithArgs () at E:\zig\zig\lib/std\start.zig:680
+#10 start.main (c_argc=3, c_argv=0x7ffc809aeab8, c_envp=0x7ffc809aead8) at E:\zig\zig\lib/std\start.zig:705
+[Inferior 1 (process 442) detached]
+===== sample 4 =====
+[New LWP 447]
+[New LWP 446]
+[New LWP 445]
+[New LWP 444]
+[New LWP 443]
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/x86_64-linux-gnu/libthread_db.so.1".
+__syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+
+warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+Thread 6 (Thread 0x7b1ad0daf6c0 (LWP 443) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133e160 in Io.sleep (duration=..., clock=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2479
+#6  0x000000000133e160 in accounting.pipeline.Pipeline.run (self=0x7ffc809a8378)
+#7  server.Server.accountingWriterTask () at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:343
+#8  Io.Group.concurrent__anon_7335.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9340, thread=0x7b1ad0d6ec28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af8fc0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 5 (Thread 0x7b1acfdae6c0 (LWP 444) "zopentracker"):
+#0  atomic.Value(Io.Threaded.Thread.Status).fetchXor () at E:\zig\zig\lib/std\atomic.zig:77
+#1  Io.Threaded.Syscall.finish () at E:\zig\zig\lib/std\Io\Threaded.zig:1390
+#2  Io.Threaded.Thread.futexWaitInner (ptr=0x7b1acfd618ac, expect=0, uncancelable=<optimized out>, timeout_ns=...) at E:\zig\zig\lib/std\Io\Threaded.zig:988
+#3  0x0000000001248621 in Io.Threaded.Thread.futexWait (ptr=0x7b1acfd618ac, expect=128) at E:\zig\zig\lib/std\Io\Threaded.zig:937
+#4  Io.Threaded.futexWait (ptr=0x7b1acfd618ac, expected=128, timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:2522
+#5  0x0000000001236e11 in Io.futexWaitTimeout__anon_24886 (expected=0, timeout=...) at E:\zig\zig\lib/std\Io.zig:1589
+#6  Io.Condition.waitTimeout (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08, timeout=...) at E:\zig\zig\lib/std\Io.zig:1728
+#7  0x000000000124c989 in Io.Condition.wait (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08) at E:\zig\zig\lib/std\Io.zig:1700
+#8  Io.TypeErasedQueue.getLocked (q=0x7ffc80985ec8, io=..., min=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2217
+#9  0x00000000013540df in Io.TypeErasedQueue.get (q=0x7ffc80985ec8, io=..., min=8) at E:\zig\zig\lib/std\Io.zig:2128
+#10 Io.Queue(*runtime.transport.Stream).get (q=0x7ffc80985ec8, io=..., min=1) at E:\zig\zig\lib/std\Io.zig:2362
+#11 Io.Queue(*runtime.transport.Stream).getOne (q=0x7ffc80985ec8, io=...) at E:\zig\zig\lib/std\Io.zig:2375
+#12 server.Server.httpWorkerTask (self=0x7ffc809acf90, worker_index=0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:435
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8fe0, thread=0x7b1acfd6dc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 4 (Thread 0x7b1acedad6c0 (LWP 445) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=0, a5=0, a6=0, nr=7) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=a4@entry=0, a5=a5@entry=0, a6=a6@entry=0, nr=7) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1127e4e in __GI___poll (fds=<optimized out>, nfds=<optimized out>, timeout=<optimized out>) at ../sysdeps/unix/sysv/linux/poll.c:29
+#4  0x00000000012e0ce2 in posix.poll (timeout=100) at E:\zig\zig\lib/std\posix.zig:1009
+#5  runtime.listener.waitReadable (timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:294
+#6  runtime.listener.TcpServer.acceptTimeout (self=0x7ffc80985fd0, timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:532
+#7  0x0000000001359da1 in server.Server.tcpWorkerTask (self=0x7ffc809acf90, tcp_server=0x7ffc80985fd0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:266
+#8  Io.Group.concurrent__anon_7223.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8ef0, thread=0x7b1aced6cc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af91f0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 3 (Thread 0x7b1acddac6c0 (LWP 446) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=44) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=44) at ./nptl/cancellation.c:75
+#3  0x00007b1ad113949c in __libc_sendto (fd=<optimized out>, buf=<optimized out>, len=<optimized out>, flags=<optimized out>, addr=..., addrlen=<optimized out>) at ../sysdeps/unix/sysv/linux/sendto.c:27
+#4  0x000000000134e8cd in runtime.listener.sendLinuxNonBlocking (destination=...) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:627
+#5  runtime.listener.UdpSocket.send (self=..., destination=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:817
+#6  0x000000000134e198 in server.Server.handleUdp (self=0x7ffc809acf90, socket=..., source_socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1103
+#7  server.Server.udpTask (self=0x7ffc809acf90, socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:898
+#8  Io.Group.concurrent__anon_7306.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9180, thread=0x7b1acdd6bc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af9380) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7b1accdab6c0 (LWP 447) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133bd88 in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.sweepTask (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1193
+#7  Io.Group.concurrent__anon_7338.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3b05ba0, thread=0x7b1accd6ac28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3b05be0) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7b1ad13a1740 (LWP 442) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x00000000011ec47b in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.run (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:216
+#7  0x00000000011fae6c in main.main (init=...) at E:\development\zig\opentracker\ZOpenTracker/src\main.zig:385
+#8  0x00000000011ffc5b in start.callMain () at E:\zig\zig\lib/std\start.zig:778
+#9  start.callMainWithArgs () at E:\zig\zig\lib/std\start.zig:680
+#10 start.main (c_argc=3, c_argv=0x7ffc809aeab8, c_envp=0x7ffc809aead8) at E:\zig\zig\lib/std\start.zig:705
+[Inferior 1 (process 442) detached]
+===== sample 5 =====
+[New LWP 447]
+[New LWP 446]
+[New LWP 445]
+[New LWP 444]
+[New LWP 443]
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/x86_64-linux-gnu/libthread_db.so.1".
+__syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+
+warning: 56	../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S: No such file or directory
+
+Thread 6 (Thread 0x7b1ad0daf6c0 (LWP 443) "zopentracker"):
+#0  0x000000000109eeda in yy_find_shift_action (iLookAhead=25, stateno=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:182619
+#1  sqlite3Parser (yyp=0x7b1ad0d6dd10, yymajor=25, yyminor=...) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:185414
+#2  sqlite3RunParser (pParse=pParse@entry=0x7b1ad0d6e280, zSql=0x3ad5b89 ",snatches=snatches+?7,updated_at=?8 WHERE user_id=?1;", zSql@entry=0x3ad5ac8 "UPDATE user_totals SET raw_uploaded=raw_uploaded+?2,raw_downloaded=raw_downloaded+?3,credited_uploaded=credited_uploaded+?4,charged_downloaded=charged_downloaded+?5,seed_seconds=seed_seconds+?6,snatch"...) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:186795
+#3  0x00000000010e1ea9 in sqlite3Prepare (db=db@entry=0x3abe958, zSql=zSql@entry=0x7b1ad1240200 "UPDATE user_totals SET raw_uploaded=raw_uploaded+?2,raw_downloaded=raw_downloaded+?3,credited_uploaded=credited_uploaded+?4,charged_downloaded=charged_downloaded+?5,seed_seconds=seed_seconds+?6,snatch"..., nBytes=246, prepFlags=128, pReprepare=<optimized out>, ppStmt=ppStmt@entry=0x7b1ad0d6e620, pzTail=0x0) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:148685
+#4  0x000000000109cf49 in sqlite3LockAndPrepare (db=0x3abe958, zSql=0x7b1ad1240200 "UPDATE user_totals SET raw_uploaded=raw_uploaded+?2,raw_downloaded=raw_downloaded+?3,credited_uploaded=credited_uploaded+?4,charged_downloaded=charged_downloaded+?5,seed_seconds=seed_seconds+?6,snatch"..., nBytes=<optimized out>, prepFlags=prepFlags@entry=128, pOld=pOld@entry=0x0, ppStmt=0x7b1ad0d6e620, pzTail=0x0) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:148767
+#5  0x000000000109110c in sqlite3_prepare_v2 (db=0x3abe958, zSql=0x7b1ad0d6de38 "J", nBytes=-9, ppStmt=0x3, pzTail=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker\vendor\sqlite-amalgamation-3530400/sqlite3.c:148856
+#6  0x000000000134095f in storage.control_store.Database.prepare (self=0x7ffc809a8388, allocator=...) at E:\development\zig\opentracker\ZOpenTracker/src\storage\control_store.zig:100
+#7  accounting.writer.updateAggregates (allocator=..., database=0x7ffc809a8388, observation=..., session_id=22962, reduction=..., session_seed_seconds=0) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:485
+#8  accounting.writer.applyOne (allocator=..., database=0x7ffc809a8388, observation=..., options=..., committed_at=<optimized out>) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:190
+#9  0x000000000133df72 in accounting.writer.applyBatch (allocator=..., options=..., committed_at=1785108633) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\writer.zig:68
+#10 accounting.pipeline.Pipeline.run (self=0x7ffc809a8378) at E:\development\zig\opentracker\ZOpenTracker/src\accounting\pipeline.zig:437
+#11 server.Server.accountingWriterTask () at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:343
+#12 Io.Group.concurrent__anon_7335.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9340, thread=0x7b1ad0d6ec28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 5 (Thread 0x7b1acfdae6c0 (LWP 444) "zopentracker"):
+#0  atomic.Value(Io.Threaded.Thread.Status).fetchXor () at E:\zig\zig\lib/std\atomic.zig:77
+#1  Io.Threaded.Syscall.finish () at E:\zig\zig\lib/std\Io\Threaded.zig:1390
+#2  Io.Threaded.Thread.futexWaitInner (ptr=0x7b1acfd618ac, expect=0, uncancelable=<optimized out>, timeout_ns=...) at E:\zig\zig\lib/std\Io\Threaded.zig:988
+#3  0x0000000001248621 in Io.Threaded.Thread.futexWait (ptr=0x7b1acfd618ac, expect=128) at E:\zig\zig\lib/std\Io\Threaded.zig:937
+#4  Io.Threaded.futexWait (ptr=0x7b1acfd618ac, expected=128, timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:2522
+#5  0x0000000001236e11 in Io.futexWaitTimeout__anon_24886 (expected=0, timeout=...) at E:\zig\zig\lib/std\Io.zig:1589
+#6  Io.Condition.waitTimeout (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08, timeout=...) at E:\zig\zig\lib/std\Io.zig:1728
+#7  0x000000000124c989 in Io.Condition.wait (cond=0x7b1acfd618a8, io=..., mutex=0x7ffc80985f08) at E:\zig\zig\lib/std\Io.zig:1700
+#8  Io.TypeErasedQueue.getLocked (q=0x7ffc80985ec8, io=..., min=<optimized out>) at E:\zig\zig\lib/std\Io.zig:2217
+#9  0x00000000013540df in Io.TypeErasedQueue.get (q=0x7ffc80985ec8, io=..., min=8) at E:\zig\zig\lib/std\Io.zig:2128
+#10 Io.Queue(*runtime.transport.Stream).get (q=0x7ffc80985ec8, io=..., min=1) at E:\zig\zig\lib/std\Io.zig:2362
+#11 Io.Queue(*runtime.transport.Stream).getOne (q=0x7ffc80985ec8, io=...) at E:\zig\zig\lib/std\Io.zig:2375
+#12 server.Server.httpWorkerTask (self=0x7ffc809acf90, worker_index=0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:435
+#13 0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8fe0, thread=0x7b1acfd6dc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#14 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#15 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+
+Thread 4 (Thread 0x7b1acedad6c0 (LWP 445) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=0, a5=0, a6=0, nr=7) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=a4@entry=0, a5=a5@entry=0, a6=a6@entry=0, nr=7) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1127e4e in __GI___poll (fds=<optimized out>, nfds=<optimized out>, timeout=<optimized out>) at ../sysdeps/unix/sysv/linux/poll.c:29
+#4  0x00000000012e0ce2 in posix.poll (timeout=100) at E:\zig\zig\lib/std\posix.zig:1009
+#5  runtime.listener.waitReadable (timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:294
+#6  runtime.listener.TcpServer.acceptTimeout (self=0x7ffc80985fd0, timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:532
+#7  0x0000000001359da1 in server.Server.tcpWorkerTask (self=0x7ffc809acf90, tcp_server=0x7ffc80985fd0) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:266
+#8  Io.Group.concurrent__anon_7223.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#9  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af8ef0, thread=0x7b1aced6cc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#10 0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#11 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#12 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af91f0) at E:\zig\zig\lib/std\Thread.zig:755
+#13 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#14 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 3 (Thread 0x7b1acddac6c0 (LWP 446) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a067c in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=45) at ./nptl/cancellation.c:49
+#2  __syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=<optimized out>, a6=<optimized out>, nr=45) at ./nptl/cancellation.c:75
+#3  0x00007b1ad1139389 in __libc_recvfrom (fd=<optimized out>, buf=<optimized out>, len=<optimized out>, flags=<optimized out>, addr=..., addrlen=<optimized out>) at ../sysdeps/unix/sysv/linux/recvfrom.c:27
+#4  0x000000000134e5e5 in runtime.listener.receiveLinuxTimed () at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:571
+#5  0x000000000134c7a6 in runtime.listener.UdpSocket.receiveTimeout (self=..., timeout_milliseconds=100) at E:\development\zig\opentracker\ZOpenTracker/src\runtime\listener.zig:789
+#6  server.Server.udpTask (self=0x7ffc809acf90, socket=..., worker_index=1) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:882
+#7  Io.Group.concurrent__anon_7306.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3af9180, thread=0x7b1acdd6bc28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3af9380) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7b1accdab6c0 (LWP 447) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x000000000133bd88 in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.sweepTask (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:1193
+#7  Io.Group.concurrent__anon_7338.TypeErased.start (context=<optimized out>) at E:\zig\zig\lib/std\Io.zig:1286
+#8  0x00000000012499ef in Io.Threaded.Group.Task.start (r=0x3b05ba0, thread=0x7b1accd6ac28, t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:552
+#9  0x0000000001249441 in Io.Threaded.worker (t=0x7ffc809ade00) at E:\zig\zig\lib/std\Io\Threaded.zig:1797
+#10 Thread.callFn__anon_28441 () at E:\zig\zig\lib/std\Thread.zig:422
+#11 Thread.PosixThreadImpl.spawn__anon_28385.Instance.entryFn (raw_arg=0x3b05be0) at E:\zig\zig\lib/std\Thread.zig:755
+#12 0x00007b1ad10a40da in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
+#13 0x00007b1ad11377ac in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7b1ad13a1740 (LWP 442) "zopentracker"):
+#0  __syscall_cancel_arch () at ../sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S:56
+#1  0x00007b1ad10a05ec in __internal_syscall_cancel (a1=<optimized out>, a2=<optimized out>, a3=<optimized out>, a4=<optimized out>, a5=a5@entry=0, a6=a6@entry=0, nr=230) at ./nptl/cancellation.c:49
+#2  0x00007b1ad10f5df2 in __GI___clock_nanosleep (clock_id=<optimized out>, flags=<optimized out>, req=<optimized out>, rem=<optimized out>) at ../sysdeps/unix/sysv/linux/clock_nanosleep.c:48
+#3  0x0000000001238165 in Io.Threaded.sleepPosix (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11746
+#4  Io.Threaded.sleep (timeout=...) at E:\zig\zig\lib/std\Io\Threaded.zig:11728
+#5  0x00000000011ec47b in Io.sleep (duration=..., clock=awake) at E:\zig\zig\lib/std\Io.zig:2479
+#6  server.Server.run (self=0x7ffc809acf90) at E:\development\zig\opentracker\ZOpenTracker/src\server.zig:216
+#7  0x00000000011fae6c in main.main (init=...) at E:\development\zig\opentracker\ZOpenTracker/src\main.zig:385
+#8  0x00000000011ffc5b in start.callMain () at E:\zig\zig\lib/std\start.zig:778
+#9  start.callMainWithArgs () at E:\zig\zig\lib/std\start.zig:680
+#10 start.main (c_argc=3, c_argv=0x7ffc809aeab8, c_envp=0x7ffc809aead8) at E:\zig\zig\lib/std\start.zig:705
+[Inferior 1 (process 442) detached]

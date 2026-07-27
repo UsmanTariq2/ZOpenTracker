@@ -11,6 +11,7 @@ pub fn main(init: std.process.Init) !void {
     var peers: usize = 32_768;
     var start: usize = 0;
     var window: usize = 1;
+    var url_data: []const u8 = "";
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const value = if (i + 1 < args.len) args[i + 1] else return error.InvalidArguments;
@@ -26,13 +27,16 @@ pub fn main(init: std.process.Init) !void {
             start = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, args[i], "--window")) {
             window = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, args[i], "--url-data")) {
+            url_data = value;
         } else {
             return error.InvalidArguments;
         }
         i += 1;
     }
     if (port == 0 or requests == 0 or swarms == 0 or peers == 0 or
-        peers > 64_000 or window == 0 or window > 256)
+        peers > 64_000 or window == 0 or window > 256 or
+        url_data.len > 255)
         return error.InvalidArguments;
     const last_operation = std.math.add(usize, start, requests - 1) catch
         return error.InvalidArguments;
@@ -47,8 +51,19 @@ pub fn main(init: std.process.Init) !void {
         .ip6 = .loopback(port),
     };
 
-    var packet: [98]u8 = @splat(0);
+    var packet: [356]u8 = @splat(0);
+    const packet_len = if (url_data.len == 0)
+        98
+    else
+        98 + 2 + url_data.len + 1;
+    if (url_data.len != 0) {
+        packet[98] = 2;
+        packet[99] = @intCast(url_data.len);
+        @memcpy(packet[100 .. 100 + url_data.len], url_data);
+        packet[100 + url_data.len] = 0;
+    }
     var response: [2048]u8 = undefined;
+    var latency_buckets: [32]u64 = @splat(0);
     var connection_id: u64 = 0;
     var token_uses: usize = 0;
     const started = std.Io.Clock.awake.now(init.io).nanoseconds;
@@ -68,6 +83,7 @@ pub fn main(init: std.process.Init) !void {
             @min(window, requests - offset),
             4096 - token_uses,
         );
+        var sent_at: [256]i96 = undefined;
         for (0..batch_len) |batch_offset| {
             const operation = start + offset + batch_offset;
             std.mem.writeInt(u64, packet[0..8], connection_id, .big);
@@ -82,8 +98,27 @@ pub fn main(init: std.process.Init) !void {
                 .little,
             );
             @memset(packet[36..56], 0);
-            std.mem.writeInt(u64, packet[36..44], @intCast(operation), .little);
+            const peer_index = operation % peers;
+            std.mem.writeInt(
+                u64,
+                packet[36..44],
+                @intCast(peer_index),
+                .little,
+            );
+            const counter_epoch: u64 = @intCast(operation / peers);
+            std.mem.writeInt(
+                u64,
+                packet[56..64],
+                counter_epoch * 32 * 1024,
+                .big,
+            );
             std.mem.writeInt(u64, packet[64..72], 1, .big);
+            std.mem.writeInt(
+                u64,
+                packet[72..80],
+                counter_epoch * 16 * 1024,
+                .big,
+            );
             std.mem.writeInt(u32, packet[92..96], 0, .big);
             std.mem.writeInt(
                 u16,
@@ -91,7 +126,9 @@ pub fn main(init: std.process.Init) !void {
                 @intCast(1024 + operation % peers),
                 .big,
             );
-            try socket.send(init.io, &destination, &packet);
+            sent_at[batch_offset] =
+                std.Io.Clock.awake.now(init.io).nanoseconds;
+            try socket.send(init.io, &destination, packet[0..packet_len]);
         }
         for (0..batch_len) |_| {
             const incoming = (try socket.receiveTimeout(
@@ -107,6 +144,12 @@ pub fn main(init: std.process.Init) !void {
             if (operation < start + offset or
                 operation >= start + offset + batch_len)
                 return error.InvalidAnnounceResponse;
+            const sent_index = operation - (start + offset);
+            recordLatency(
+                &latency_buckets,
+                std.Io.Clock.awake.now(init.io).nanoseconds -
+                    sent_at[sent_index],
+            );
         }
         offset += batch_len;
         token_uses += batch_len;
@@ -117,14 +160,48 @@ pub fn main(init: std.process.Init) !void {
         @as(f64, std.time.ns_per_s) /
         @as(f64, @floatFromInt(elapsed));
     std.debug.print(
-        "UDP load: {d} announces in {d:.3}s ({d:.0}/s)\n",
+        "UDP load: {d} announces in {d:.3}s ({d:.0}/s), " ++
+            "p50<={d}us p95<={d}us p99<={d}us\n",
         .{
             requests,
             @as(f64, @floatFromInt(elapsed)) /
                 @as(f64, std.time.ns_per_s),
             per_second,
+            percentileUpperMicroseconds(&latency_buckets, requests, 50),
+            percentileUpperMicroseconds(&latency_buckets, requests, 95),
+            percentileUpperMicroseconds(&latency_buckets, requests, 99),
         },
     );
+}
+
+fn recordLatency(buckets: *[32]u64, nanoseconds_value: i96) void {
+    const nanoseconds: u64 = @intCast(@max(nanoseconds_value, 0));
+    var index: usize = 0;
+    var upper_nanoseconds: u64 = std.time.ns_per_us;
+    while (index + 1 < buckets.len and nanoseconds > upper_nanoseconds) {
+        index += 1;
+        upper_nanoseconds *|= 2;
+    }
+    buckets[index] += 1;
+}
+
+fn percentileUpperMicroseconds(
+    buckets: *const [32]u64,
+    total: usize,
+    percentile: u8,
+) u64 {
+    const target: u64 = @max(
+        1,
+        (@as(u64, @intCast(total)) * percentile + 99) / 100,
+    );
+    var seen: u64 = 0;
+    var upper_microseconds: u64 = 1;
+    for (buckets, 0..) |count, index| {
+        seen += count;
+        if (seen >= target) return upper_microseconds;
+        if (index + 1 < buckets.len) upper_microseconds *|= 2;
+    }
+    return upper_microseconds;
 }
 
 fn connect(

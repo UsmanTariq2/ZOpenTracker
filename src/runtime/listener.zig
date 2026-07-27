@@ -20,6 +20,7 @@ const WinSock = struct {
     const so_rcvbuf = 0x1002;
     const so_rcvtimeo = 0x1006;
     const so_sndtimeo = 0x1005;
+    const tcp_nodelay = 1;
     const wsa_flag_overlapped = 1;
     const poll_read_normal = 0x0100;
     const wsae_would_block = 10035;
@@ -485,6 +486,29 @@ pub const TcpStream = struct {
         }
     }
 
+    pub fn setNoDelay(self: TcpStream) !void {
+        var enabled: c_int = 1;
+        switch (self.handle) {
+            .standard => |stream| if (comptime !native_windows) {
+                try std.posix.setsockopt(
+                    stream.socket.handle,
+                    std.posix.IPPROTO.TCP,
+                    std.posix.TCP.NODELAY,
+                    std.mem.asBytes(&enabled),
+                );
+            } else unreachable,
+            .windows => |socket| if (comptime native_windows) {
+                if (WinSock.setsockopt(
+                    socket,
+                    WinSock.ipproto_tcp,
+                    WinSock.tcp_nodelay,
+                    @ptrCast(&enabled),
+                    @sizeOf(c_int),
+                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+            } else unreachable,
+        }
+    }
+
     pub fn close(self: TcpStream, io: std.Io) void {
         switch (self.handle) {
             .standard => |stream| stream.close(io),
@@ -502,12 +526,12 @@ pub const TcpServer = struct {
     },
 
     pub fn accept(self: *TcpServer, io: std.Io) !TcpStream {
-        return switch (self.handle) {
+        var stream: TcpStream = switch (self.handle) {
             .standard => |*server| blk: {
-                const stream = try server.accept(io);
+                const accepted = try server.accept(io);
                 break :blk .{
-                    .source_address = stream.socket.address,
-                    .handle = .{ .standard = stream },
+                    .source_address = accepted.socket.address,
+                    .handle = .{ .standard = accepted },
                 };
             },
             .windows => |socket| if (comptime native_windows) blk: {
@@ -521,6 +545,9 @@ pub const TcpServer = struct {
                 };
             } else unreachable,
         };
+        errdefer stream.close(io);
+        try stream.setNoDelay();
+        return stream;
     }
 
     pub fn acceptTimeout(

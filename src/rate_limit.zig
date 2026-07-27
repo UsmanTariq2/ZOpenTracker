@@ -57,7 +57,21 @@ pub const RateLimiter = struct {
     }
 
     pub fn allow(self: *RateLimiter, source: types.IpAddress, now_seconds: u64) bool {
-        const key = prefixKey(source);
+        return self.allowKey(prefixKey(source), now_seconds);
+    }
+
+    pub fn allowPrincipal(
+        self: *RateLimiter,
+        principal_id: u64,
+        now_seconds: u64,
+    ) bool {
+        var key: Key = undefined;
+        key[0] = 0xa1;
+        std.mem.writeInt(u64, key[1..9], principal_id, .big);
+        return self.allowKey(key, now_seconds);
+    }
+
+    fn allowKey(self: *RateLimiter, key: Key, now_seconds: u64) bool {
         const shard = self.shardFor(key);
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
@@ -157,7 +171,10 @@ pub const RateLimiter = struct {
         switch (source) {
             .v4 => |bytes| {
                 key[0] = 4;
-                @memcpy(key[1..5], &bytes);
+                // Canonical IPv4 /24, matching the IPv6 /64 aggregation
+                // below. One attacker cannot multiply buckets by rotating
+                // host addresses inside the same ordinary source prefix.
+                @memcpy(key[1..4], bytes[0..3]);
             },
             .v6 => |bytes| {
                 key[0] = 6;
@@ -189,6 +206,14 @@ test "token buckets are bounded by canonical source prefix" {
     try std.testing.expect(limiter.allow(source, 10));
     try std.testing.expect(!limiter.allow(source, 10));
     try std.testing.expect(limiter.allow(source, 11));
+    try std.testing.expect(limiter.allow(
+        .{ .v4 = .{ 192, 0, 2, 250 } },
+        11,
+    ));
+    try std.testing.expect(!limiter.allow(
+        .{ .v4 = .{ 192, 0, 2, 99 } },
+        11,
+    ));
 
     const v6a: types.IpAddress = .{ .v6 = .{ 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1 } };
     const v6b: types.IpAddress = .{ .v6 = .{ 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 1 } };
@@ -211,6 +236,23 @@ test "prefix capacity is atomic under concurrent insertion" {
     );
 }
 
+test "principal token buckets are independent and bounded" {
+    var limiter = RateLimiter.init(
+        std.testing.io,
+        std.testing.allocator,
+        1,
+        2,
+        2,
+    );
+    defer limiter.deinit();
+    try std.testing.expect(limiter.allowPrincipal(42, 10));
+    try std.testing.expect(limiter.allowPrincipal(42, 10));
+    try std.testing.expect(!limiter.allowPrincipal(42, 10));
+    try std.testing.expect(limiter.allowPrincipal(43, 10));
+    try std.testing.expect(!limiter.allowPrincipal(44, 10));
+    try std.testing.expect(limiter.allowPrincipal(42, 11));
+}
+
 test "small prune budgets eventually reclaim all stale prefixes" {
     var limiter = RateLimiter.init(std.testing.io, std.testing.allocator, 1, 1, 128);
     defer limiter.deinit();
@@ -218,8 +260,8 @@ test "small prune budgets eventually reclaim all stale prefixes" {
         _ = limiter.allow(.{ .v4 = .{
             10,
             0,
-            @intCast(i >> 8),
             @intCast(i),
+            1,
         } }, 1);
     }
     var removed: usize = 0;

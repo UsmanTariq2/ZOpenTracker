@@ -150,18 +150,22 @@ def write_zig_config(path: Path, port: int, workers: int) -> None:
     path.write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": 2,
+                "data": {
+                    "database_file": str(path.parent / "zopentracker.db"),
+                },
                 "network": {
                     "mode": "ipv6_only",
                     "bind": "::1",
-                    "http_port": port,
-                    "udp_port": port,
+                    "tracker_tcp_port": port,
+                    "tracker_udp_port": port,
                     "tcp_backlog": 128,
                     "max_connections": 64,
                     "header_timeout_seconds": 2,
                     "write_timeout_seconds": 2,
                     "shutdown_grace_seconds": 4,
                 },
+                "tracker_tcp": {"transport": "plaintext"},
                 "tracker": {
                     "shards": 64,
                     "max_swarms": 10000,
@@ -181,8 +185,13 @@ def write_zig_config(path: Path, port: int, workers: int) -> None:
                     "send_buffer_bytes": 4194304,
                 },
                 "admin": {"enabled": False},
-                "persistence": {"enabled": False},
                 "rate_limits": {"enabled": False},
+                "accounting": {
+                    "enabled": True,
+                    "history_key_file": str(
+                        path.parent / "accounting-history.key"
+                    ),
+                },
             }
         ),
         encoding="utf-8",
@@ -288,6 +297,19 @@ def main() -> None:
         c_port = free_port()
         zig_config = root / "zig.json"
         c_config = root / "opentracker.conf"
+        subprocess.run(
+            [
+                str(args.zig),
+                "init",
+                "--data-dir",
+                str(root),
+                "--plaintext",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
         write_zig_config(zig_config, zig_port, args.workers)
         write_c_config(c_config, c_port, args.workers)
         common = {

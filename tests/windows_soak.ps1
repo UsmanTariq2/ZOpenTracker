@@ -71,7 +71,10 @@ function Invoke-TcpRequest {
 }
 
 function Wait-Healthy {
-    $request = "GET /healthz HTTP/1.1`r`nHost: localhost`r`nConnection: close`r`n`r`n"
+    $request = (
+        "GET /admin/v1/health HTTP/1.1`r`nHost: localhost`r`n" +
+        "Authorization: Bearer $adminToken`r`nConnection: close`r`n`r`n"
+    )
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     do {
         try {
@@ -153,19 +156,34 @@ $temporary = Join-Path `
 $process = $null
 try {
     [void][System.IO.Directory]::CreateDirectory($temporary)
+    $initOutput = (& $Executable init --data-dir $temporary --plaintext 2>&1 |
+        Out-String)
+    Assert-True ($LASTEXITCODE -eq 0) "Soak 0.2 initialization failed"
+    $tokenMatch = [regex]::Match(
+        $initOutput,
+        "admin token \(show once\): ([0-9a-f]{64})"
+    )
+    Assert-True $tokenMatch.Success "Soak bootstrap omitted admin token"
+    $adminToken = $tokenMatch.Groups[1].Value
     $configPath = Join-Path $temporary "soak.json"
     Write-Json $configPath @{
-        version = 1
+        version = 2
+        data = @{
+            database_file = "zopentracker.db"
+        }
         network = @{
             mode = "dual_stack"
             bind = "::"
-            http_port = 16972
-            udp_port = 16972
+            tracker_tcp_port = 16972
+            tracker_udp_port = 16972
             tcp_backlog = 128
             max_connections = 128
             header_timeout_seconds = 2
             write_timeout_seconds = 2
             shutdown_grace_seconds = 5
+        }
+        tracker_tcp = @{
+            transport = "plaintext"
         }
         tracker = @{
             shards = 256
@@ -179,7 +197,7 @@ try {
         }
         private = @{
             enabled = $false
-            allow_udp_bep41_announce = $true
+            allow_udp_bep41_announce = $false
         }
         udp = @{
             connection_slice_seconds = 60
@@ -189,13 +207,13 @@ try {
             enabled = $true
             bind = "::1"
             port = 19093
-            shutdown_enabled = $true
-        }
-        persistence = @{
-            enabled = $false
         }
         rate_limits = @{
             enabled = $false
+        }
+        accounting = @{
+            enabled = $true
+            history_key_file = "accounting-history.key"
         }
     }
     $process = Start-Process `
@@ -234,7 +252,10 @@ try {
     Assert-True ($rssAfterRenew -le $rssAfterFill + $allowedGrowth) `
         "Tracker RSS did not plateau after established renewals: fill=$rssAfterFill renew=$rssAfterRenew"
 
-    $metricsRequest = "GET /metrics HTTP/1.1`r`nHost: localhost`r`nConnection: close`r`n`r`n"
+    $metricsRequest = (
+        "GET /admin/v1/metrics HTTP/1.1`r`nHost: localhost`r`n" +
+        "Authorization: Bearer $adminToken`r`nConnection: close`r`n`r`n"
+    )
     $metrics = [System.Text.Encoding]::ASCII.GetString(
         (Invoke-TcpRequest 19093 $metricsRequest)
     )
@@ -243,7 +264,13 @@ try {
     Assert-True $metrics.Contains("zopentracker_peers 32768") `
         "Soak did not reach the configured peer population"
 
-    $shutdownRequest = "POST /shutdown HTTP/1.1`r`nHost: localhost`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+    $shutdownRequest = (
+        "POST /admin/v1/shutdown HTTP/1.1`r`nHost: localhost`r`n" +
+        "Authorization: Bearer $adminToken`r`n" +
+        "Idempotency-Key: windows-soak-shutdown`r`n" +
+        "Content-Type: application/json`r`n" +
+        "Content-Length: 2`r`nConnection: close`r`n`r`n{}"
+    )
     $shutdown = [System.Text.Encoding]::ASCII.GetString(
         (Invoke-TcpRequest 19093 $shutdownRequest)
     )

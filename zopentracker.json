@@ -1,26 +1,49 @@
 {
-  "version": 1,
+  "version": 2,
+  "data": {
+    "database_file": "zopentracker.db"
+  },
   "network": {
     "mode": "dual_stack",
     "bind": "::",
-    "http_port": 6969,
-    "udp_port": 6969,
+    "tracker_tcp_port": 6969,
+    "tracker_udp_port": 6969,
     "tcp_backlog": 4096,
-    "tcp_workers": 0
+    "tcp_workers": 0,
+    "max_connections": 50000,
+    "header_timeout_seconds": 10,
+    "write_timeout_seconds": 10,
+    "shutdown_grace_seconds": 20
+  },
+  "tracker_tcp": {
+    "transport": "tls",
+    "tls": {
+      "certificate_chain_file": "tls/tracker-chain.pem",
+      "private_key_file": "tls/tracker-key.pem",
+      "minimum_version": "tls1_2",
+      "handshake_timeout_seconds": 5,
+      "max_concurrent_handshakes": 512
+    }
   },
   "tracker": {
     "shards": 1024,
     "max_swarms": 2000000,
     "max_peers": 20000000,
     "max_peers_per_swarm": 200000,
+    "max_sessions": 20000000,
+    "max_sessions_per_swarm": 200000,
+    "max_endpoints_per_session": 4,
+    "max_endpoints_per_family": 2,
     "max_numwant": 200,
     "announce_interval_seconds": 1800,
     "peer_timeout_seconds": 2700,
+    "empty_swarm_timeout_seconds": 86400,
     "auto_register_public": true
   },
   "private": {
     "enabled": false,
-    "allow_udp_bep41_announce": true
+    "allow_udp_bep41_announce": false,
+    "allow_insecure_plaintext": false
   },
   "udp": {
     "connection_slice_seconds": 60,
@@ -33,15 +56,32 @@
     "bind": "::1",
     "port": 9090
   },
-  "persistence": {
-    "enabled": false,
-    "snapshot_file": "zopentracker.state",
-    "interval_seconds": 300
+  "management": {
+    "remote_enabled": false
   },
   "rate_limits": {
     "enabled": true,
     "requests_per_second": 20,
     "burst": 80,
     "max_prefixes": 100000
+  },
+  "accounting": {
+    "enabled": true,
+    "history_key_file": "accounting-history.key",
+    "queue_capacity": 4096,
+    "maximum_batch": 4096,
+    "commit_interval_milliseconds": 100,
+    "database_busy_timeout_milliseconds": 100,
+    "seed_grace_seconds": 120,
+    "wal_checkpoint_bytes": 67108864,
+    "wal_checkpoint_interval_seconds": 60
+  },
+  "reachability": {
+    "enabled": false,
+    "queue_capacity_per_worker": 64,
+    "workers": 2,
+    "connect_timeout_milliseconds": 1500,
+    "prefix_interval_seconds": 300,
+    "max_prefixes": 16384
   }
 }

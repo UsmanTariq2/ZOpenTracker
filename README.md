@@ -10,9 +10,29 @@ the same live-kernel matrix is wired into Linux CI.
 
 ```text
 zig build check
-zig build -Doptimize=ReleaseFast
-zig build run -- check-config --config zopentracker.json
-zig build run -- --config zopentracker.json
+zig build debug
+zig build release-small
+zig build release-fast
+zig build run -- init --data-dir tracker-data --admin-name admin
+zig build run -- check-config --config tracker-data/zopentracker.json
+zig build run -- --config tracker-data/zopentracker.json
+```
+
+All three named profiles retain every tracker, SQLite, TLS, accounting, and
+management feature. `release-small` minimizes the distributable size;
+`release-fast` gives throughput equal priority; `debug` retains debug
+information and, on Windows, installs its PDB. Outputs are organized as:
+
+```text
+zig-out/debug/<os>-<arch>/bin/
+zig-out/release/release-small/<os>-<arch>/bin/
+zig-out/release/release-fast/<os>-<arch>/bin/
+```
+
+Pass a target normally to build another platform, for example:
+
+```text
+zig build -Dtarget=x86_64-linux-gnu debug release-small release-fast
 ```
 
 If Zig's default global cache is not writable, use the explicit workspace
@@ -23,15 +43,16 @@ zig build --global-cache-dir ..\.zig-global-cache test
 zig build --global-cache-dir ..\.zig-global-cache
 ```
 
-On Windows, after building:
+On Windows, the complete live integration gate is:
 
 ```powershell
 zig build --global-cache-dir ..\.zig-global-cache windows-integration
 ```
 
-The live suite covers dual-stack and IPv6-only TCP/UDP, connection bounds,
-public full scrape, private HTTP and BEP 41 UDP, reload rollback/rotation,
-trust-domain peer eviction, and graceful shutdown.
+The live suite covers dual-stack and IPv6-only TCP/UDP, TLS, authenticated
+remote management, connection bounds, public full scrape, private HTTP and
+BEP 41 UDP, reload rollback/rotation, trust-domain peer eviction, and graceful
+shutdown.
 
 On a native Linux host:
 
@@ -91,21 +112,29 @@ hiding is required. Neither mode exposes private peers or counts publicly.
   for constant-time mutation at large swarm sizes.
 - Public/private/denied swarm policy and SHA-256-indexed opaque passkeys.
 - Source-bound short-lived HMAC UDP connection IDs.
-- Per-source IPv4 `/32` and IPv6 `/64` token-bucket limits.
-- Monotonic peer expiry, checksummed counter snapshots, health, and
-  Prometheus-format metrics.
+- Per-source IPv4 `/24` and IPv6 `/64` token-bucket limits.
+- Monotonic peer expiry, authenticated health, and Prometheus-format metrics.
 - Fixed-buffer JSON service logs with no success event per announce.
 
 ## Private operation
 
-Generate a random 256-bit passkey:
+ZOpenTracker 0.2 uses native TLS for the TCP tracker listener by default. Initialize
+a data directory and first administrator with:
 
 ```text
-zig build run -- generate-passkey
+zopentracker init --data-dir <path> --admin-name <name>
 ```
 
-Store only the printed SHA-256 digest in the credential file. The raw passkey
-is used in the client announce URLs:
+Install the configured certificate and private key before serving. Plaintext
+private HTTP requires both the explicit `--plaintext` initialization mode and
+the corresponding insecure-transport acknowledgement. UDP tracker traffic is
+never encrypted by BEP 15; authenticated private UDP is disabled by default
+and should be exposed only where its plaintext passkey is acceptable (for
+example, inside a trusted VPN).
+
+Issue HTTP and UDP tracker passkeys through authenticated user-management
+commands. Only digests are retained in SQLite; the one-time raw passkey is
+used in the client announce URL:
 
 ```text
 https://tracker.example/<64-character-passkey>/announce
@@ -117,30 +146,64 @@ UDP private announce requires a client that sends BEP 41 URLData. Private UDP
 scrape is intentionally unsupported because the standard scrape packet has no
 credential channel.
 
-The files in `examples/` demonstrate credential and torrent policy formats.
-Their public example passkey is
-`0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`;
-replace it before any real deployment.
+The files in `examples/import-v1/` are migration-validator fixtures only. They
+are not runtime policy or credential files.
 
 ## Operations
 
-The admin listener defaults to `[::1]:9090`:
+Health, readiness, status, metrics, reload, and shutdown are authenticated
+management resources under `/admin/v1/*`. The CLI exposes them as:
 
 ```text
-GET /healthz
-GET /metrics
-POST /reload      (only when a policy file and reload_enabled are configured)
-POST /shutdown    (only when shutdown_enabled is true)
+zopentracker health
+zopentracker ready
+zopentracker status
+zopentracker metrics
+zopentracker reload
+zopentracker shutdown
+zopentracker console
 ```
 
-The current release rejects non-loopback admin binds because an authenticated
-remote control plane is not yet implemented.
+Ordinary management commands render readable fields and lists. Pass `--json`
+for stable machine-readable API output, `--plain` for uncolored human output,
+or `--color auto|always|never` to control terminal color.
 
-`GET /metrics` is Prometheus text exposition. Its output is arranged as the
-core tracker metrics first, followed by a visibly separated overall-statistics
-section. Every numeric series has a plain-English heading describing the value
-below it. Repetitive `# TYPE` metadata is intentionally omitted for a clearer
-direct display; Prometheus still accepts and stores the numeric series.
+`zopentracker console` opens a persistent menu over the same management API.
+It provides dashboard and resource navigation plus initial user/group
+mutations without bypassing authentication, idempotency, or audit.
+
+Management profiles default to AppData on Windows and the XDG configuration
+location on Linux. `--profile-dir <absolute-path>` stores and loads credentials
+from an explicitly selected directory instead; no new environment variable is
+required.
+
+When the tracker starts in an interactive terminal, startup output uses
+descriptive UTF-8 text, semantic color, and a final success block emitted only
+after listeners, workers, management, and readiness have initialized. When
+standard error is redirected, startup and runtime logs remain bounded JSON for
+service managers and log collectors. Pass `--plain` to force uncolored human
+text or `--json` to force structured output.
+
+UTF-8 and terminal color are separate capabilities. UTF-8 encodes symbols and
+text such as `✓`, `⚠`, and box-drawing characters. Color uses ANSI/VT SGR
+control sequences; ZOpenTracker uses modern 24-bit RGB colors when color is
+enabled. PowerShell 7 hosted in Windows Terminal and common modern Unix
+terminal emulators support this presentation. `--no-color` removes color
+without removing UTF-8 text.
+
+The local management transport is restricted to the loopback admin listener.
+The optional remote management transport is a separate TLS-only AF_INET6
+listener in dual-stack or IPv6-only mode. Local and remote administration use
+the same authenticated dispatcher and resources; enabling remote management
+therefore makes health and metrics remotely available to authorized
+administrators as part of that management API. Legacy unauthenticated
+`/healthz` and `/metrics` routes are not published.
+
+The metrics output is Prometheus text exposition arranged as core tracker
+metrics first, followed by a visibly separated overall-statistics section.
+Every numeric series has a plain-English heading describing the value below
+it. Repetitive `# TYPE` metadata is intentionally omitted for a clearer direct
+display; Prometheus still accepts and stores the numeric series.
 The statistics section reports:
 
 - version, uptime, and worker counts;
@@ -159,12 +222,9 @@ version metadata; torrent hashes, passkeys, peer IDs, and addresses are never
 published. There is intentionally no `/stats` route or tracker HTML page.
 `/metrics` and `/healthz` return 404 on the public tracker listener.
 
-Persistence stores swarm policy metadata and one aggregate completed counter,
-not live peers or raw credentials. Writes use buffered streaming encoding,
-incremental SHA-256, file synchronization, and atomic replacement.
-
-The tracker process does not terminate TLS. For private operation, place it
-behind a TLS reverse proxy that redacts the passkey path segment from logs.
+Durable control and accounting state is stored in SQLite while live peers
+remain in memory. Version 1 runtime configuration and snapshot persistence are
+not supported.
 
 ## Benchmarking
 

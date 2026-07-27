@@ -7,15 +7,58 @@ pub const Snapshot = struct {
     peers: usize,
     seeds: usize,
     active_connections: usize,
+    active_tls_handshakes: usize,
     active_full_scrapes: usize,
     max_swarms: usize,
     max_peers: usize,
+    max_sessions: usize,
     max_connections: usize,
+    max_tls_handshakes: usize,
     max_peers_per_swarm: usize,
+    max_sessions_per_swarm: usize,
+    max_endpoints_per_session: u8,
     max_full_scrapes: usize,
     tcp_workers: usize,
     udp_workers: usize,
     ready: bool,
+    accounting_enabled: bool = false,
+    accounting_healthy: bool = true,
+    accounting_pending: usize = 0,
+    accounting_queue_capacity: usize = 0,
+    accounting_committed: u64 = 0,
+    accounting_queue_full: u64 = 0,
+    accounting_rejected: u64 = 0,
+    accounting_reconciliation_rejected: u64 = 0,
+    accounting_unpersisted_stops: u64 = 0,
+    accounting_incident_persist_failures: u64 = 0,
+    accounting_commit_failures: u64 = 0,
+    accounting_batches: u64 = 0,
+    accounting_last_batch_size: usize = 0,
+    accounting_last_commit_nanoseconds: u64 = 0,
+    accounting_last_commit_age_seconds: u64 = 0,
+    accounting_wal_bytes: u64 = 0,
+    accounting_checkpoints: u64 = 0,
+    accounting_checkpoint_failures: u64 = 0,
+    accounting_last_checkpoint_age_seconds: u64 = 0,
+    accounting_evidence_pruned: u64 = 0,
+    accounting_evidence_prune_failures: u64 = 0,
+    accounting_last_evidence_prune_age_seconds: u64 = 0,
+    reachability_enabled: bool = false,
+    reachability_workers: usize = 0,
+    reachability_queue_depth: usize = 0,
+    reachability_queue_capacity: usize = 0,
+    reachability_attempted: u64 = 0,
+    reachability_succeeded: u64 = 0,
+    reachability_failed: u64 = 0,
+    reachability_queue_full: u64 = 0,
+    reachability_prefix_limited: u64 = 0,
+    reachability_evidence_failures: u64 = 0,
+    management_remote_enabled: bool = false,
+    management_active_connections: usize = 0,
+    management_active_tls_handshakes: usize = 0,
+    management_max_connections: usize = 0,
+    management_max_tls_handshakes: usize = 0,
+    management_workers: usize = 0,
 };
 
 pub const Metrics = struct {
@@ -29,12 +72,22 @@ pub const Metrics = struct {
     reload_success: std.atomic.Value(u64) = .init(0),
     reload_failure: std.atomic.Value(u64) = .init(0),
     capacity_rejected: std.atomic.Value(u64) = .init(0),
-    snapshot_failure: std.atomic.Value(u64) = .init(0),
+    principal_limit_rejected: std.atomic.Value(u64) = .init(0),
     udp_connects: std.atomic.Value(u64) = .init(0),
     udp_announces: std.atomic.Value(u64) = .init(0),
     udp_scrapes: std.atomic.Value(u64) = .init(0),
     udp_errors: std.atomic.Value(u64) = .init(0),
     rate_limited: std.atomic.Value(u64) = .init(0),
+    tls_handshakes: std.atomic.Value(u64) = .init(0),
+    tls_handshake_failures: std.atomic.Value(u64) = .init(0),
+    tls_handshake_rejected: std.atomic.Value(u64) = .init(0),
+    management_requests: std.atomic.Value(u64) = .init(0),
+    management_auth_failures: std.atomic.Value(u64) = .init(0),
+    management_source_rate_limited: std.atomic.Value(u64) = .init(0),
+    management_principal_rate_limited: std.atomic.Value(u64) = .init(0),
+    management_connection_rejected: std.atomic.Value(u64) = .init(0),
+    management_tls_handshakes: std.atomic.Value(u64) = .init(0),
+    management_tls_handshake_failures: std.atomic.Value(u64) = .init(0),
     http_announce_rate: std.atomic.Value(u64) = .init(0),
     udp_announce_rate: std.atomic.Value(u64) = .init(0),
 
@@ -75,8 +128,8 @@ pub const Metrics = struct {
             \\# Announces rejected because a tracker or swarm capacity limit was reached
             \\zopentracker_capacity_rejected_total {d}
             \\
-            \\# Persistence snapshots that failed
-            \\zopentracker_snapshot_failure_total {d}
+            \\# Private announces rejected by a configured principal activity limit
+            \\zopentracker_principal_limit_rejected_total {d}
             \\
             \\# UDP connect requests received
             \\zopentracker_udp_connects_total {d}
@@ -93,19 +146,29 @@ pub const Metrics = struct {
             \\# HTTP and UDP requests rejected by the rate limiter
             \\zopentracker_rate_limited_total {d}
             \\
+            \\# TLS handshakes completed successfully
+            \\zopentracker_tls_handshakes_total {d}
+            \\
+            \\# TLS handshakes that failed
+            \\zopentracker_tls_handshake_failures_total {d}
+            \\
+            \\# TLS handshakes rejected before processing
+            \\zopentracker_tls_handshake_rejected_total {d}
+            \\
             \\# Swarms currently held in memory
             \\zopentracker_swarms {d}
             \\
-            \\# Peers currently held in memory
+            \\# Logical peers currently held in memory
             \\zopentracker_peers {d}
             \\
             \\# Tracker TCP connections currently active
             \\zopentracker_active_connections {d}
             \\
+            \\# TLS handshakes currently active
+            \\zopentracker_active_tls_handshakes {d}
+            \\
             \\# Service readiness: 1 is ready, 0 is not ready
             \\zopentracker_ready {d}
-            \\
-            \\
             \\
         , .{
             self.http_requests.load(.monotonic),
@@ -116,18 +179,182 @@ pub const Metrics = struct {
             self.reload_success.load(.monotonic),
             self.reload_failure.load(.monotonic),
             self.capacity_rejected.load(.monotonic),
-            self.snapshot_failure.load(.monotonic),
+            self.principal_limit_rejected.load(.monotonic),
             self.udp_connects.load(.monotonic),
             self.udp_announces.load(.monotonic),
             self.udp_scrapes.load(.monotonic),
             self.udp_errors.load(.monotonic),
             self.rate_limited.load(.monotonic),
+            self.tls_handshakes.load(.monotonic),
+            self.tls_handshake_failures.load(.monotonic),
+            self.tls_handshake_rejected.load(.monotonic),
             snapshot.swarms,
             snapshot.peers,
             snapshot.active_connections,
+            snapshot.active_tls_handshakes,
             @intFromBool(snapshot.ready),
         });
-        const suffix = try std.fmt.bufPrint(out[prefix.len..],
+        const management = try std.fmt.bufPrint(out[prefix.len..],
+            \\# Remote management listener: 1 is enabled, 0 is disabled
+            \\zopentracker_management_remote_enabled {d}
+            \\
+            \\# Remote management requests received after a successful TLS handshake
+            \\zopentracker_management_requests_total {d}
+            \\
+            \\# Remote management requests rejected because authentication failed
+            \\zopentracker_management_auth_failures_total {d}
+            \\
+            \\# Remote management connections rejected by the source-prefix rate limit
+            \\zopentracker_management_source_rate_limited_total {d}
+            \\
+            \\# Authenticated remote management requests rejected by the administrator-token rate limit
+            \\zopentracker_management_principal_rate_limited_total {d}
+            \\
+            \\# Remote management connections rejected because the connection limit was reached
+            \\zopentracker_management_connection_rejected_total {d}
+            \\
+            \\# Remote management TLS handshakes completed successfully
+            \\zopentracker_management_tls_handshakes_total {d}
+            \\
+            \\# Remote management TLS handshakes that failed or timed out
+            \\zopentracker_management_tls_handshake_failures_total {d}
+            \\
+            \\# Remote management connections currently active
+            \\zopentracker_management_active_connections {d}
+            \\
+            \\# Remote management TLS handshakes currently active
+            \\zopentracker_management_active_tls_handshakes {d}
+            \\
+        , .{
+            @intFromBool(snapshot.management_remote_enabled),
+            self.management_requests.load(.monotonic),
+            self.management_auth_failures.load(.monotonic),
+            self.management_source_rate_limited.load(.monotonic),
+            self.management_principal_rate_limited.load(.monotonic),
+            self.management_connection_rejected.load(.monotonic),
+            self.management_tls_handshakes.load(.monotonic),
+            self.management_tls_handshake_failures.load(.monotonic),
+            snapshot.management_active_connections,
+            snapshot.management_active_tls_handshakes,
+        });
+        const accounting = try std.fmt.bufPrint(out[prefix.len + management.len ..],
+            \\# Accounting pipeline health: 1 is healthy or disabled, 0 is degraded
+            \\zopentracker_accounting_healthy {d}
+            \\
+            \\# Accounting observations currently queued or awaiting a batch commit
+            \\zopentracker_accounting_pending {d}
+            \\
+            \\# Accounting observations committed to the durable ledger
+            \\zopentracker_accounting_committed_total {d}
+            \\
+            \\# Private announces rejected because their accounting queue was full
+            \\zopentracker_accounting_queue_full_total {d}
+            \\
+            \\# Private announces rejected because accounting capacity was unavailable
+            \\zopentracker_accounting_rejected_total {d}
+            \\
+            \\# Private announces rejected during an exact reconciliation fence
+            \\zopentracker_accounting_reconciliation_rejected_total {d}
+            \\
+            \\# Stopped announces applied to memory without a durable accounting observation
+            \\zopentracker_accounting_unpersisted_stops_total {d}
+            \\
+            \\# Attempts to persist stopped-cleanup loss evidence that failed
+            \\zopentracker_accounting_incident_persist_failures_total {d}
+            \\
+            \\# Accounting database batch commits that failed
+            \\zopentracker_accounting_commit_failures_total {d}
+            \\
+            \\# Accounting batches committed to SQLite
+            \\zopentracker_accounting_batches_total {d}
+            \\
+            \\# Number of observations in the most recently committed accounting batch
+            \\zopentracker_accounting_last_batch_size {d}
+            \\
+            \\# Duration of the most recent accounting commit in nanoseconds
+            \\zopentracker_accounting_last_commit_nanoseconds {d}
+            \\
+            \\# Seconds since the most recent accounting commit
+            \\zopentracker_accounting_last_commit_age_seconds {d}
+            \\
+            \\# Current size of the accounting SQLite write-ahead log in bytes
+            \\zopentracker_accounting_wal_bytes {d}
+            \\
+            \\# Accounting WAL checkpoints completed successfully
+            \\zopentracker_accounting_checkpoints_total {d}
+            \\
+            \\# Accounting WAL checkpoint attempts that failed or remained busy
+            \\zopentracker_accounting_checkpoint_failures_total {d}
+            \\
+            \\# Seconds since the most recent successful accounting WAL checkpoint
+            \\zopentracker_accounting_last_checkpoint_age_seconds {d}
+            \\
+            \\# Expired anomaly and source-history evidence rows removed
+            \\zopentracker_accounting_evidence_pruned_total {d}
+            \\
+            \\# Bounded evidence-retention transactions that failed
+            \\zopentracker_accounting_evidence_prune_failures_total {d}
+            \\
+            \\# Seconds since the most recent evidence-retention attempt
+            \\zopentracker_accounting_last_evidence_prune_age_seconds {d}
+            \\
+            \\# Optional source-only TCP reachability probing: 1 is enabled, 0 is disabled
+            \\zopentracker_reachability_enabled {d}
+            \\
+            \\# Reachability targets currently waiting in fixed announce-worker queues
+            \\zopentracker_reachability_queue_depth {d}
+            \\
+            \\# Source-only TCP reachability connections attempted
+            \\zopentracker_reachability_attempted_total {d}
+            \\
+            \\# Source-only TCP reachability connections completed
+            \\zopentracker_reachability_succeeded_total {d}
+            \\
+            \\# Source-only TCP reachability connections that failed or timed out
+            \\zopentracker_reachability_failed_total {d}
+            \\
+            \\# Reachability targets dropped because their fixed producer queue was full
+            \\zopentracker_reachability_queue_full_total {d}
+            \\
+            \\# Reachability targets skipped by the canonical source-prefix interval limit
+            \\zopentracker_reachability_prefix_limited_total {d}
+            \\
+            \\# Reachability failures whose bounded anomaly evidence could not be stored
+            \\zopentracker_reachability_evidence_failures_total {d}
+            \\
+            \\
+            \\
+        , .{
+            @intFromBool(snapshot.accounting_healthy),
+            snapshot.accounting_pending,
+            snapshot.accounting_committed,
+            snapshot.accounting_queue_full,
+            snapshot.accounting_rejected,
+            snapshot.accounting_reconciliation_rejected,
+            snapshot.accounting_unpersisted_stops,
+            snapshot.accounting_incident_persist_failures,
+            snapshot.accounting_commit_failures,
+            snapshot.accounting_batches,
+            snapshot.accounting_last_batch_size,
+            snapshot.accounting_last_commit_nanoseconds,
+            snapshot.accounting_last_commit_age_seconds,
+            snapshot.accounting_wal_bytes,
+            snapshot.accounting_checkpoints,
+            snapshot.accounting_checkpoint_failures,
+            snapshot.accounting_last_checkpoint_age_seconds,
+            snapshot.accounting_evidence_pruned,
+            snapshot.accounting_evidence_prune_failures,
+            snapshot.accounting_last_evidence_prune_age_seconds,
+            @intFromBool(snapshot.reachability_enabled),
+            snapshot.reachability_queue_depth,
+            snapshot.reachability_attempted,
+            snapshot.reachability_succeeded,
+            snapshot.reachability_failed,
+            snapshot.reachability_queue_full,
+            snapshot.reachability_prefix_limited,
+            snapshot.reachability_evidence_failures,
+        });
+        const suffix = try std.fmt.bufPrint(out[prefix.len + management.len + accounting.len ..],
             \\# ZOpenTracker statistics
             \\
             \\# Build and uptime
@@ -148,9 +375,9 @@ pub const Metrics = struct {
             \\zopentracker_udp_announces_per_second {d}
             \\
             \\# Swarm population
-            \\# Peers currently reporting that they have the complete torrent
+            \\# Logical sessions currently reporting that they have the complete torrent
             \\zopentracker_seeds {d}
-            \\# Peers currently reporting that they are still downloading
+            \\# Logical sessions currently reporting that they are still downloading
             \\zopentracker_leechers {d}
             \\
             \\# Capacity limits
@@ -158,10 +385,18 @@ pub const Metrics = struct {
             \\zopentracker_max_swarms {d}
             \\# Configured maximum number of peers across all swarms
             \\zopentracker_max_peers {d}
+            \\# Configured maximum number of logical sessions across all swarms
+            \\zopentracker_max_peer_sessions {d}
             \\# Configured maximum number of simultaneous TCP connections
             \\zopentracker_max_connections {d}
+            \\# Configured maximum number of simultaneous TLS handshakes
+            \\zopentracker_max_tls_handshakes {d}
             \\# Configured maximum number of peers in one swarm
             \\zopentracker_max_peers_per_swarm {d}
+            \\# Configured maximum number of logical sessions in one swarm
+            \\zopentracker_max_peer_sessions_per_swarm {d}
+            \\# Configured maximum number of endpoints in one logical session
+            \\zopentracker_max_endpoints_per_session {d}
             \\# Public full-scrape responses currently being generated
             \\zopentracker_active_full_scrapes {d}
             \\# Configured maximum number of concurrent full scrapes
@@ -172,6 +407,18 @@ pub const Metrics = struct {
             \\zopentracker_tcp_workers {d}
             \\# Configured UDP worker count
             \\zopentracker_udp_workers {d}
+            \\# Total configured accounting queue slots across announce workers
+            \\zopentracker_accounting_queue_capacity {d}
+            \\# Configured reachability probe worker count
+            \\zopentracker_reachability_workers {d}
+            \\# Total configured reachability queue slots across announce workers
+            \\zopentracker_reachability_queue_capacity {d}
+            \\# Configured remote management worker count
+            \\zopentracker_management_workers {d}
+            \\# Configured maximum number of simultaneous remote management connections
+            \\zopentracker_management_max_connections {d}
+            \\# Effective maximum number of simultaneous remote management TLS handshakes
+            \\zopentracker_management_max_tls_handshakes {d}
             \\
         , .{
             version.string,
@@ -188,14 +435,25 @@ pub const Metrics = struct {
             snapshot.peers - seeds,
             snapshot.max_swarms,
             snapshot.max_peers,
+            snapshot.max_sessions,
             snapshot.max_connections,
+            snapshot.max_tls_handshakes,
             snapshot.max_peers_per_swarm,
+            snapshot.max_sessions_per_swarm,
+            snapshot.max_endpoints_per_session,
             snapshot.active_full_scrapes,
             snapshot.max_full_scrapes,
             snapshot.tcp_workers,
             snapshot.udp_workers,
+            snapshot.accounting_queue_capacity,
+            snapshot.reachability_workers,
+            snapshot.reachability_queue_capacity,
+            snapshot.management_workers,
+            snapshot.management_max_connections,
+            snapshot.management_max_tls_handshakes,
         });
-        return out[0 .. prefix.len + suffix.len];
+        return out[0 .. prefix.len + management.len + accounting.len +
+            suffix.len];
     }
 };
 
@@ -211,20 +469,57 @@ test "metrics schema has bounded labels and no attacker values" {
     const snapshot: Snapshot = .{
         .uptime_seconds = 34_571_529,
         .swarms = 44,
-        .peers = 55,
+        .peers = 50,
         .seeds = 21,
         .active_connections = 66,
+        .active_tls_handshakes = 6,
         .active_full_scrapes = 2,
         .max_swarms = 100,
         .max_peers = 200,
+        .max_sessions = 150,
         .max_connections = 300,
+        .max_tls_handshakes = 30,
         .max_peers_per_swarm = 40,
+        .max_sessions_per_swarm = 30,
+        .max_endpoints_per_session = 4,
         .max_full_scrapes = 3,
         .tcp_workers = 4,
         .udp_workers = 5,
         .ready = true,
+        .accounting_wal_bytes = 4096,
+        .accounting_reconciliation_rejected = 3,
+        .accounting_incident_persist_failures = 4,
+        .accounting_checkpoints = 7,
+        .accounting_checkpoint_failures = 2,
+        .accounting_last_checkpoint_age_seconds = 13,
+        .accounting_evidence_pruned = 17,
+        .accounting_evidence_prune_failures = 1,
+        .accounting_last_evidence_prune_age_seconds = 19,
+        .reachability_enabled = true,
+        .reachability_workers = 2,
+        .reachability_queue_depth = 3,
+        .reachability_queue_capacity = 256,
+        .reachability_attempted = 8,
+        .reachability_succeeded = 5,
+        .reachability_failed = 3,
+        .reachability_queue_full = 4,
+        .reachability_prefix_limited = 6,
+        .reachability_evidence_failures = 1,
+        .management_remote_enabled = true,
+        .management_active_connections = 2,
+        .management_active_tls_handshakes = 1,
+        .management_max_connections = 64,
+        .management_max_tls_handshakes = 2,
+        .management_workers = 2,
     };
-    var output: [8192]u8 = undefined;
+    _ = metrics.management_requests.fetchAdd(9, .monotonic);
+    _ = metrics.management_auth_failures.fetchAdd(2, .monotonic);
+    _ = metrics.management_source_rate_limited.fetchAdd(3, .monotonic);
+    _ = metrics.management_principal_rate_limited.fetchAdd(4, .monotonic);
+    _ = metrics.management_connection_rejected.fetchAdd(5, .monotonic);
+    _ = metrics.management_tls_handshakes.fetchAdd(8, .monotonic);
+    _ = metrics.management_tls_handshake_failures.fetchAdd(1, .monotonic);
+    var output: [16 * 1024]u8 = undefined;
     const rendered = try metrics.render(&output, snapshot);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "{"));
@@ -242,7 +537,8 @@ test "metrics schema has bounded labels and no attacker values" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         rendered,
-        "zopentracker_ready 1\n\n\n# ZOpenTracker statistics\n\n",
+        "zopentracker_reachability_evidence_failures_total 1\n\n\n" ++
+            "# ZOpenTracker statistics\n\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "# TYPE ") == null);
     try std.testing.expect(std.mem.indexOf(
@@ -261,13 +557,39 @@ test "metrics schema has bounded labels and no attacker values" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "peer_id") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "address") == null);
     for ([_][]const u8{
+        "zopentracker_peer_sessions ",
+        "zopentracker_multi_endpoint_sessions ",
+        "zopentracker_endpoint_retention_skipped_total ",
+    }) |internal_metric| {
+        try std.testing.expect(
+            std.mem.indexOf(u8, rendered, internal_metric) == null,
+        );
+    }
+    for ([_][]const u8{
         "zopentracker_http_requests_total 11\n",
         "zopentracker_capacity_rejected_total 33\n",
         "zopentracker_udp_announces_total 22\n",
         "zopentracker_swarms 44\n",
-        "zopentracker_peers 55\n",
+        "zopentracker_peers 50\n",
         "zopentracker_active_connections 66\n",
+        "zopentracker_active_tls_handshakes 6\n",
         "zopentracker_ready 1\n",
+        "zopentracker_management_remote_enabled 1\n",
+        "zopentracker_management_requests_total 9\n",
+        "zopentracker_management_auth_failures_total 2\n",
+        "zopentracker_management_source_rate_limited_total 3\n",
+        "zopentracker_management_principal_rate_limited_total 4\n",
+        "zopentracker_management_connection_rejected_total 5\n",
+        "zopentracker_management_tls_handshakes_total 8\n",
+        "zopentracker_management_tls_handshake_failures_total 1\n",
+        "zopentracker_management_active_connections 2\n",
+        "zopentracker_management_active_tls_handshakes 1\n",
+        "zopentracker_accounting_wal_bytes 4096\n",
+        "zopentracker_accounting_reconciliation_rejected_total 3\n",
+        "zopentracker_accounting_incident_persist_failures_total 4\n",
+        "zopentracker_accounting_checkpoints_total 7\n",
+        "zopentracker_accounting_checkpoint_failures_total 2\n",
+        "zopentracker_accounting_last_checkpoint_age_seconds 13\n",
         "# Uptime: 400d 3h 12m 9s\n",
         "zopentracker_uptime_seconds 34571529\n",
         "zopentracker_http_announces_total 12\n",
@@ -275,15 +597,32 @@ test "metrics schema has bounded labels and no attacker values" {
         "zopentracker_http_announces_per_second 7\n",
         "zopentracker_udp_announces_per_second 8\n",
         "zopentracker_seeds 21\n",
-        "zopentracker_leechers 34\n",
+        "zopentracker_leechers 29\n",
         "zopentracker_max_swarms 100\n",
         "zopentracker_max_peers 200\n",
+        "zopentracker_max_peer_sessions 150\n",
         "zopentracker_max_connections 300\n",
+        "zopentracker_max_tls_handshakes 30\n",
         "zopentracker_max_peers_per_swarm 40\n",
+        "zopentracker_max_peer_sessions_per_swarm 30\n",
+        "zopentracker_max_endpoints_per_session 4\n",
         "zopentracker_active_full_scrapes 2\n",
         "zopentracker_max_full_scrapes 3\n",
         "zopentracker_tcp_workers 4\n",
         "zopentracker_udp_workers 5\n",
+        "zopentracker_reachability_enabled 1\n",
+        "zopentracker_reachability_queue_depth 3\n",
+        "zopentracker_reachability_attempted_total 8\n",
+        "zopentracker_reachability_succeeded_total 5\n",
+        "zopentracker_reachability_failed_total 3\n",
+        "zopentracker_reachability_queue_full_total 4\n",
+        "zopentracker_reachability_prefix_limited_total 6\n",
+        "zopentracker_reachability_evidence_failures_total 1\n",
+        "zopentracker_reachability_workers 2\n",
+        "zopentracker_reachability_queue_capacity 256\n",
+        "zopentracker_management_workers 2\n",
+        "zopentracker_management_max_connections 64\n",
+        "zopentracker_management_max_tls_handshakes 2\n",
     }) |fixture|
         try std.testing.expect(std.mem.indexOf(u8, rendered, fixture) != null);
 

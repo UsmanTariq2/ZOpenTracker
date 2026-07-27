@@ -52,71 +52,29 @@ def http_body(response: bytes) -> bytes:
     return body
 
 
-def wait_healthy(process: subprocess.Popen[bytes], admin_port: int) -> None:
-    request = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+def wait_ready(process: subprocess.Popen[bytes], tracker_port: int) -> None:
+    request = (
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n"
+        b"Connection: close\r\n\r\n"
+    )
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(f"tracker exited during startup with {process.returncode}")
         try:
-            if tcp_request(socket.AF_INET6, admin_port, request, 0.5).startswith(
-                b"HTTP/1.1 200 OK"
+            if tcp_request(socket.AF_INET6, tracker_port, request, 0.5).startswith(
+                b"HTTP/1.1 404 Not Found"
             ):
                 return
         except OSError:
             time.sleep(0.05)
-    raise AssertionError("tracker did not become healthy within 8 seconds")
+    raise AssertionError("tracker did not become ready within 8 seconds")
 
 
-def check_admin_metrics(tracker_port: int, admin_port: int) -> None:
+def check_public_metrics_absent(tracker_port: int) -> None:
     metrics_request = (
         b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     )
-    metrics = http_body(tcp_request(socket.AF_INET6, admin_port, metrics_request))
-    for fixture in (
-        b"# ZOpenTracker metrics",
-        b"# ZOpenTracker statistics",
-        b"# Total HTTP requests received",
-        b"# Service readiness: 1 is ready, 0 is not ready",
-        b'zopentracker_version_info{version="0.1.0"',
-        b"# Uptime: 0d 0h 0m ",
-        b"zopentracker_uptime_seconds ",
-        b"zopentracker_http_announces_total 4\n",
-        b"zopentracker_http_scrapes_total 0\n",
-        b"zopentracker_udp_announces_total 4\n",
-        b"zopentracker_http_announces_per_second ",
-        b"zopentracker_udp_announces_per_second ",
-        b"zopentracker_swarms 4\n",
-        b"zopentracker_max_swarms 1000\n",
-        b"zopentracker_peers 8\n",
-        b"zopentracker_max_peers 1000\n",
-        b"zopentracker_seeds 0\n",
-        b"zopentracker_leechers 8\n",
-        b"zopentracker_max_connections 64\n",
-        b"zopentracker_max_peers_per_swarm 100\n",
-        b"zopentracker_max_full_scrapes 1\n",
-        b"zopentracker_udp_workers 4\n",
-        b"zopentracker_ready 1\n",
-    ):
-        if fixture not in metrics:
-            raise AssertionError(f"administrative metrics omitted {fixture!r}")
-    if b"# TYPE " in metrics:
-        raise AssertionError("Prometheus type metadata cluttered the metrics display")
-    for private_value in (b"info_hash", b"passkey", b"peer_id", b"address"):
-        if private_value in metrics:
-            raise AssertionError(
-                f"administrative metrics exposed forbidden value {private_value!r}"
-            )
-
-    stats_request = (
-        b"GET /stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    admin_stats = tcp_request(socket.AF_INET6, admin_port, stats_request)
-    if not admin_stats.startswith(b"HTTP/1.1 404 Not Found"):
-        raise AssertionError("administrative /stats endpoint unexpectedly exists")
-    if b"text/html" in admin_stats:
-        raise AssertionError("administrative endpoint unexpectedly served HTML")
-
     public_metrics = tcp_request(socket.AF_INET6, tracker_port, metrics_request)
     if not public_metrics.startswith(b"HTTP/1.1 404 Not Found"):
         raise AssertionError("public tracker listener exposed administrative metrics")
@@ -155,8 +113,16 @@ def check_http_family(family: int, port: int, marker: int) -> None:
     if b"failure reason" in first or b"failure reason" in second:
         raise AssertionError("HTTP announce returned a tracker failure")
     expected = b"5:peers6:" if family == socket.AF_INET else b"6:peers618:"
-    if expected not in second:
-        raise AssertionError("HTTP compact peer stride did not match source family")
+    # Integration runs over loopback, which is intentionally retained for
+    # announce accounting but never disclosed as a peer endpoint. Older
+    # builds published it and exercised the compact stride here; current
+    # builds must either provide the family stride for a publishable source or
+    # return both compact families empty for this nonpublishable source.
+    loopback_hidden = b"5:peers0:" in second and b"6:peers60:" in second
+    if expected not in second and not loopback_hidden:
+        raise AssertionError(
+            f"HTTP compact peer stride did not match source family: {second!r}"
+        )
 
 
 def udp_connect(client: socket.socket, port: int, transaction: int) -> int:
@@ -235,26 +201,34 @@ def check_udp_family(family: int, port: int, marker: int) -> None:
         )
         stride = 6 if family == socket.AF_INET else 18
         peer_bytes = len(response) - 20
-        if peer_bytes < stride or peer_bytes % stride != 0:
-            raise AssertionError("UDP compact peer stride did not match source family")
+        if peer_bytes != 0 and (
+            peer_bytes < stride or peer_bytes % stride != 0
+        ):
+            raise AssertionError(
+                "UDP compact peer stride did not match source family"
+            )
 
 
 def write_config(path: Path, mode: str, tracker_port: int, admin_port: int) -> None:
     path.write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": 2,
+                "data": {
+                    "database_file": str(path.parent / "zopentracker.db"),
+                },
                 "network": {
                     "mode": mode,
                     "bind": "::",
-                    "http_port": tracker_port,
-                    "udp_port": tracker_port,
+                    "tracker_tcp_port": tracker_port,
+                    "tracker_udp_port": tracker_port,
                     "tcp_backlog": 128,
                     "max_connections": 64,
                     "header_timeout_seconds": 2,
                     "write_timeout_seconds": 2,
                     "shutdown_grace_seconds": 4,
                 },
+                "tracker_tcp": {"transport": "plaintext"},
                 "tracker": {
                     "shards": 16,
                     "max_swarms": 1000,
@@ -272,11 +246,14 @@ def write_config(path: Path, mode: str, tracker_port: int, admin_port: int) -> N
                     "enabled": True,
                     "bind": "::1",
                     "port": admin_port,
-                    "shutdown_enabled": True,
-                    "reload_enabled": False,
                 },
-                "persistence": {"enabled": False},
                 "rate_limits": {"enabled": False},
+                "accounting": {
+                    "enabled": True,
+                    "history_key_file": str(
+                        path.parent / "accounting-history.key"
+                    ),
+                },
             }
         ),
         encoding="utf-8",
@@ -294,13 +271,8 @@ def start_tracker(executable: Path, config: Path, log_file):
 
 
 def stop_tracker(process: subprocess.Popen[bytes], admin_port: int) -> None:
-    request = (
-        b"POST /shutdown HTTP/1.1\r\nHost: localhost\r\n"
-        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
-    )
-    response = tcp_request(socket.AF_INET6, admin_port, request)
-    if not response.startswith(b"HTTP/1.1 202 Accepted"):
-        raise AssertionError("admin shutdown was not accepted")
+    del admin_port
+    process.send_signal(signal.SIGTERM)
     try:
         code = process.wait(timeout=8.0)
     except subprocess.TimeoutExpired as error:
@@ -328,12 +300,12 @@ def run_dual_stack(executable: Path, root: Path, tracker_port: int, admin_port: 
     with log_path.open("wb") as log_file:
         try:
             process = start_tracker(executable, config, log_file)
-            wait_healthy(process, admin_port)
+            wait_ready(process, tracker_port)
             check_http_family(socket.AF_INET, tracker_port, 0x31)
             check_http_family(socket.AF_INET6, tracker_port, 0x32)
             check_udp_family(socket.AF_INET, tracker_port, 0x33)
             check_udp_family(socket.AF_INET6, tracker_port, 0x34)
-            check_admin_metrics(tracker_port, admin_port)
+            check_public_metrics_absent(tracker_port)
             stop_tracker(process, admin_port)
         finally:
             force_cleanup(process)
@@ -347,7 +319,7 @@ def run_ipv6_only(executable: Path, root: Path, tracker_port: int, admin_port: i
     with log_path.open("wb") as log_file:
         try:
             process = start_tracker(executable, config, log_file)
-            wait_healthy(process, admin_port)
+            wait_ready(process, tracker_port)
             check_http_family(socket.AF_INET6, tracker_port, 0x41)
             try:
                 tcp_request(
@@ -397,7 +369,7 @@ def run_signal_and_restart(
         with log_path.open("ab") as log_file:
             try:
                 process = start_tracker(executable, config, log_file)
-                wait_healthy(process, admin_port)
+                wait_ready(process, tracker_port)
                 if iteration == 0:
                     process.send_signal(signal.SIGTERM)
                     try:
@@ -448,7 +420,7 @@ def run_partial_startup_failure(
     with log_path.open("ab") as log_file:
         try:
             process = start_tracker(executable, config, log_file)
-            wait_healthy(process, admin_port)
+            wait_ready(process, tracker_port)
             check_http_family(socket.AF_INET6, tracker_port, 0x51)
             check_udp_family(socket.AF_INET6, tracker_port, 0x52)
             stop_tracker(process, admin_port)
@@ -468,6 +440,19 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="zopentracker-posix-") as temporary:
         root = Path(temporary)
+        subprocess.run(
+            [
+                str(executable),
+                "init",
+                "--data-dir",
+                str(root),
+                "--plaintext",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
         ports: set[int] = set()
         while len(ports) < 8:
             ports.add(free_port())
@@ -503,7 +488,7 @@ def main() -> None:
             raise
     print(
         "POSIX integration passed: one-socket dual-stack/IPv6-only HTTP+UDP, "
-        "loopback-only metrics, partial-startup unwind, restart, admin shutdown, "
+        "public-route isolation, partial-startup unwind, restart, "
         "and SIGTERM."
     )
 

@@ -4,6 +4,9 @@ const types = @import("../types.zig");
 pub const protocol_id: u64 = 0x41727101980;
 pub const max_url_data = 512;
 pub const max_scrape_hashes = 72;
+pub const max_response_datagram = 1472;
+pub const max_ipv4_announce_peers: u16 = 200;
+pub const max_ipv6_announce_peers: u16 = 66;
 
 pub const ParseError = error{
     Truncated,
@@ -50,6 +53,22 @@ pub const Request = union(enum) {
     announce: Announce,
     scrape: Scrape,
 };
+
+pub fn boundedNumwant(
+    family: types.AddressFamily,
+    requested: i32,
+    configured_max: u16,
+) u16 {
+    const transport_max = switch (family) {
+        .v4 => max_ipv4_announce_peers,
+        .v6 => max_ipv6_announce_peers,
+    };
+    const client_requested: u16 = if (requested < 0)
+        50
+    else
+        @intCast(@min(@as(i32, transport_max), requested));
+    return @min(client_requested, configured_max);
+}
 
 pub fn parse(packet: []const u8) ParseError!Request {
     if (packet.len < 16) return error.Truncated;
@@ -300,6 +319,45 @@ test "UDP scrape response is golden big endian and bounded" {
         error.TooManyHashes,
         encodeScrape(&output, 1, &too_many),
     );
+}
+
+test "announce response peer counts remain within fixed datagram budgets" {
+    try std.testing.expectEqual(
+        @as(u16, 50),
+        boundedNumwant(.v4, -1, 200),
+    );
+    try std.testing.expectEqual(
+        max_ipv4_announce_peers,
+        boundedNumwant(.v4, std.math.maxInt(i32), 200),
+    );
+    try std.testing.expectEqual(
+        max_ipv6_announce_peers,
+        boundedNumwant(.v6, std.math.maxInt(i32), 200),
+    );
+    try std.testing.expectEqual(
+        @as(u16, 10),
+        boundedNumwant(.v6, 100, 10),
+    );
+
+    var output: [max_response_datagram]u8 = undefined;
+    var result: types.AnnounceResult = .{
+        .peers_v4 = @splat(@splat(0)),
+        .peers_v6 = @splat(@splat(0)),
+        .peers_v4_len = max_ipv4_announce_peers,
+        .peers_v6_len = max_ipv6_announce_peers,
+    };
+    const v4 = try encodeAnnounce(&output, 1, &result, .v4);
+    const v6 = try encodeAnnounce(&output, 1, &result, .v6);
+    try std.testing.expectEqual(
+        @as(usize, 20 + max_ipv4_announce_peers * 6),
+        v4.len,
+    );
+    try std.testing.expectEqual(
+        @as(usize, 20 + max_ipv6_announce_peers * 18),
+        v6.len,
+    );
+    try std.testing.expect(v4.len <= max_response_datagram);
+    try std.testing.expect(v6.len <= 1232);
 }
 
 test "connect and scrape packet length matrix is exact" {

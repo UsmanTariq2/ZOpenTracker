@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import signal
 import socket
@@ -59,10 +60,16 @@ def body(response: bytes) -> bytes:
     return value
 
 
-def metrics(admin_port: int) -> dict[str, int]:
+def metrics(admin_port: int, token: str) -> dict[str, int]:
+    request = (
+        "GET /admin/v1/metrics HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
     response = tcp_request(
         admin_port,
-        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        request,
     )
     result: dict[str, int] = {}
     for line in body(response).decode("ascii").splitlines():
@@ -73,18 +80,23 @@ def metrics(admin_port: int) -> dict[str, int]:
     return result
 
 
-def wait_ready(process: subprocess.Popen[bytes], admin_port: int) -> None:
+def wait_ready(
+    process: subprocess.Popen[bytes],
+    admin_port: int,
+    token: str,
+) -> None:
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"tracker exited during startup with {process.returncode}")
         try:
-            response = tcp_request(
-                admin_port,
-                b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n"
-                b"Connection: close\r\n\r\n",
-                0.5,
-            )
+            request = (
+                "GET /admin/v1/health HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            response = tcp_request(admin_port, request, 0.5)
             if response.startswith(b"HTTP/1.1 200 OK"):
                 return
         except OSError:
@@ -92,11 +104,22 @@ def wait_ready(process: subprocess.Popen[bytes], admin_port: int) -> None:
     raise RuntimeError("tracker did not become ready within 8 seconds")
 
 
-def stop_tracker(process: subprocess.Popen[bytes], admin_port: int) -> None:
+def stop_tracker(
+    process: subprocess.Popen[bytes],
+    admin_port: int,
+    token: str,
+) -> None:
+    request = (
+        "POST /admin/v1/shutdown HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        "Idempotency-Key: transmission-shutdown\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+    ).encode("ascii")
     response = tcp_request(
         admin_port,
-        b"POST /shutdown HTTP/1.1\r\nHost: localhost\r\n"
-        b"Content-Length: 0\r\nConnection: close\r\n\r\n",
+        request,
     )
     if not response.startswith(b"HTTP/1.1 202 Accepted"):
         raise RuntimeError("tracker did not accept shutdown")
@@ -125,18 +148,22 @@ def write_config(path: Path, tracker_port: int, admin_port: int) -> None:
     path.write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": 2,
+                "data": {
+                    "database_file": str(path.parent / "zopentracker.db"),
+                },
                 "network": {
                     "mode": "ipv6_only",
                     "bind": "::1",
-                    "http_port": tracker_port,
-                    "udp_port": tracker_port,
+                    "tracker_tcp_port": tracker_port,
+                    "tracker_udp_port": tracker_port,
                     "tcp_backlog": 128,
                     "max_connections": 64,
                     "header_timeout_seconds": 3,
                     "write_timeout_seconds": 3,
                     "shutdown_grace_seconds": 5,
                 },
+                "tracker_tcp": {"transport": "plaintext"},
                 "tracker": {
                     "shards": 16,
                     "max_swarms": 100,
@@ -154,10 +181,14 @@ def write_config(path: Path, tracker_port: int, admin_port: int) -> None:
                     "enabled": True,
                     "bind": "::1",
                     "port": admin_port,
-                    "shutdown_enabled": True,
                 },
-                "persistence": {"enabled": False},
                 "rate_limits": {"enabled": False},
+                "accounting": {
+                    "enabled": True,
+                    "history_key_file": str(
+                        path.parent / "accounting-history.key"
+                    ),
+                },
             }
         ),
         encoding="utf-8",
@@ -197,6 +228,7 @@ def run_client_until(
     torrent: Path,
     root: Path,
     admin_port: int,
+    admin_token: str,
     metric_name: str,
     previous: int,
 ) -> None:
@@ -229,7 +261,7 @@ def run_client_until(
                     raise RuntimeError(
                         f"Transmission exited before {metric_name} advanced"
                     )
-                if metrics(admin_port).get(metric_name, 0) > previous:
+                if metrics(admin_port, admin_token).get(metric_name, 0) > previous:
                     process.send_signal(signal.SIGINT)
                     try:
                         process.wait(timeout=5.0)
@@ -259,6 +291,27 @@ def main() -> None:
         tracker_port = free_port()
         admin_port = free_port()
         config = root / "zopentracker.json"
+        initialized = subprocess.run(
+            [
+                str(args.executable),
+                "init",
+                "--data-dir",
+                str(root),
+                "--plaintext",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+        token_match = re.search(
+            r"admin token \(show once\): ([0-9a-f]{64})",
+            initialized.stdout,
+        )
+        if token_match is None:
+            raise RuntimeError("bootstrap omitted administrator token")
+        admin_token = token_match.group(1)
         write_config(config, tracker_port, admin_port)
         http_torrent = make_torrent(
             creator,
@@ -283,29 +336,31 @@ def main() -> None:
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                 )
-                wait_ready(tracker, admin_port)
-                before = metrics(admin_port)
+                wait_ready(tracker, admin_port, admin_token)
+                before = metrics(admin_port, admin_token)
                 run_client_until(
                     transmission,
                     http_torrent,
                     root,
                     admin_port,
+                    admin_token,
                     "zopentracker_http_requests_total",
                     before.get("zopentracker_http_requests_total", 0),
                 )
-                after_http = metrics(admin_port)
+                after_http = metrics(admin_port, admin_token)
                 run_client_until(
                     transmission,
                     udp_torrent,
                     root,
                     admin_port,
+                    admin_token,
                     "zopentracker_udp_announces_total",
                     after_http.get("zopentracker_udp_announces_total", 0),
                 )
-                final = metrics(admin_port)
+                final = metrics(admin_port, admin_token)
                 if final.get("zopentracker_swarms", 0) < 2:
                     raise RuntimeError("real clients did not create both swarms")
-                stop_tracker(tracker, admin_port)
+                stop_tracker(tracker, admin_port, admin_token)
             except BaseException:
                 print("--- tracker log ---")
                 print(log_path.read_text(encoding="utf-8", errors="replace"))

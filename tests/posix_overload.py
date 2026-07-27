@@ -76,31 +76,44 @@ def tcp_request(port: int, request: bytes, timeout: float = 2.0) -> bytes:
             chunks.append(chunk)
 
 
-def admin_request(port: int, method: str, path: str) -> bytes:
+def admin_request(port: int, method: str, path: str, token: str) -> bytes:
+    body = "{}" if method == "POST" else ""
+    idempotency = (
+        f"Idempotency-Key: overload-{time.monotonic_ns()}\r\n"
+        if method == "POST"
+        else ""
+    )
     return tcp_request(
         port,
         (
             f"{method} {path} HTTP/1.1\r\n"
-            "Host: localhost\r\nContent-Length: 0\r\n"
-            "Connection: close\r\n\r\n"
+            f"Host: localhost\r\nAuthorization: Bearer {token}\r\n"
+            f"{idempotency}"
+            f"{'Content-Type: application/json' + chr(13) + chr(10) if body else ''}"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n{body}"
         ).encode("ascii"),
     )
 
 
-def metrics(port: int) -> dict[bytes, int]:
-    response = admin_request(port, "GET", "/metrics")
+def metrics(port: int, token: str) -> dict[bytes, int]:
+    response = admin_request(port, "GET", "/admin/v1/metrics", token)
     if not response.startswith(b"HTTP/1.1 200 OK"):
         raise AssertionError(f"metrics failed: {response[:120]!r}")
     return {name: int(value) for name, value in METRIC_PATTERN.findall(response)}
 
 
-def wait_healthy(process: subprocess.Popen[bytes], port: int) -> None:
+def wait_healthy(
+    process: subprocess.Popen[bytes],
+    port: int,
+    token: str,
+) -> None:
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise AssertionError(f"tracker exited during startup: {process.returncode}")
         try:
-            if admin_request(port, "GET", "/healthz").startswith(
+            if admin_request(port, "GET", "/admin/v1/health", token).startswith(
                 b"HTTP/1.1 200 OK"
             ):
                 return
@@ -109,10 +122,15 @@ def wait_healthy(process: subprocess.Popen[bytes], port: int) -> None:
     raise AssertionError("tracker did not become healthy within 8 seconds")
 
 
-def wait_active(port: int, expected: int, timeout: float = 5.0) -> None:
+def wait_active(
+    port: int,
+    expected: int,
+    token: str,
+    timeout: float = 5.0,
+) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        active = metrics(port).get(b"zopentracker_active_connections", -1)
+        active = metrics(port, token).get(b"zopentracker_active_connections", -1)
         if active == expected:
             return
         time.sleep(0.025)
@@ -206,19 +224,21 @@ def stop_flood(
 
 def write_config(
     path: Path,
-    policy_path: Path,
     tracker_port: int,
     admin_port: int,
 ) -> None:
     path.write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": 2,
+                "data": {
+                    "database_file": str(path.parent / "zopentracker.db"),
+                },
                 "network": {
                     "mode": "ipv6_only",
                     "bind": "::1",
-                    "http_port": tracker_port,
-                    "udp_port": tracker_port,
+                    "tracker_tcp_port": tracker_port,
+                    "tracker_udp_port": tracker_port,
                     "tcp_backlog": 128,
                     "tcp_workers": 8,
                     "max_connections": 8,
@@ -226,6 +246,7 @@ def write_config(
                     "write_timeout_seconds": 2,
                     "shutdown_grace_seconds": 4,
                 },
+                "tracker_tcp": {"transport": "plaintext"},
                 "tracker": {
                     "shards": 64,
                     "max_swarms": 65536,
@@ -243,10 +264,7 @@ def write_config(
                         "max_response_bytes": 8 * 1024 * 1024,
                     },
                 },
-                "private": {
-                    "enabled": False,
-                    "policy_file": str(policy_path),
-                },
+                "private": {"enabled": False},
                 "udp": {
                     "connection_slice_seconds": 60,
                     "workers": 4,
@@ -257,11 +275,14 @@ def write_config(
                     "enabled": True,
                     "bind": "::1",
                     "port": admin_port,
-                    "shutdown_enabled": True,
-                    "reload_enabled": True,
                 },
-                "persistence": {"enabled": False},
                 "rate_limits": {"enabled": False},
+                "accounting": {
+                    "enabled": True,
+                    "history_key_file": str(
+                        path.parent / "accounting-history.key"
+                    ),
+                },
             }
         ),
         encoding="utf-8",
@@ -278,14 +299,30 @@ def main() -> None:
         root = Path(temporary)
         tracker_port = free_port()
         admin_port = free_port()
-        policy_path = root / "policy.json"
         config_path = root / "tracker.json"
         log_path = root / "tracker.log"
-        policy_path.write_text(
-            json.dumps({"version": 1, "torrents": []}),
-            encoding="utf-8",
+        initialized = subprocess.run(
+            [
+                str(args.executable),
+                "init",
+                "--data-dir",
+                str(root),
+                "--plaintext",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
         )
-        write_config(config_path, policy_path, tracker_port, admin_port)
+        token_match = re.search(
+            r"admin token \(show once\): ([0-9a-f]{64})",
+            initialized.stdout,
+        )
+        if token_match is None:
+            raise AssertionError("bootstrap omitted administrator token")
+        admin_token = token_match.group(1)
+        write_config(config_path, tracker_port, admin_port)
 
         process = None
         slow_clients: list[socket.socket] = []
@@ -298,20 +335,30 @@ def main() -> None:
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                 )
-                wait_healthy(process, admin_port)
+                wait_healthy(process, admin_port, admin_token)
                 baseline_rss, baseline_hwm = memory_kib(process)
 
                 slow_clients = open_slow_headers(tracker_port, 8)
-                wait_active(admin_port, 8)
+                wait_active(admin_port, 8, admin_token)
                 flood = start_flood(tracker_port)
                 flood_deadline = time.monotonic() + 1.5
                 reloads = 0
                 while time.monotonic() < flood_deadline:
-                    response = admin_request(admin_port, "POST", "/reload")
+                    response = admin_request(
+                        admin_port,
+                        "POST",
+                        "/admin/v1/reload",
+                        admin_token,
+                    )
                     if not response.startswith(b"HTTP/1.1 200 OK"):
                         raise AssertionError(f"reload failed under flood: {response[:120]!r}")
                     reloads += 1
-                    health = admin_request(admin_port, "GET", "/healthz")
+                    health = admin_request(
+                        admin_port,
+                        "GET",
+                        "/admin/v1/health",
+                        admin_token,
+                    )
                     if not health.startswith(b"HTTP/1.1 200 OK"):
                         raise AssertionError("health failed under UDP/TCP saturation")
                 flooded_packets = stop_flood(*flood)
@@ -329,7 +376,7 @@ def main() -> None:
                     )
 
                 close_clients(slow_clients)
-                wait_active(admin_port, 0)
+                wait_active(admin_port, 0, admin_token)
                 announce = tcp_request(
                     tracker_port,
                     (
@@ -357,14 +404,15 @@ def main() -> None:
                         b"GET /scrape HTTP/1.1\r\nHost: localhost\r\n"
                         b"Connection: close\r\n\r\n"
                     )
-                    wait_active(admin_port, 1)
-                    wait_active(admin_port, 0, timeout=6.0)
+                    wait_active(admin_port, 1, admin_token)
+                    wait_active(admin_port, 0, admin_token, timeout=6.0)
                 finally:
                     slow_scrape.close()
                 if not admin_request(
                     admin_port,
                     "GET",
-                    "/healthz",
+                    "/admin/v1/health",
+                    admin_token,
                 ).startswith(b"HTTP/1.1 200 OK"):
                     raise AssertionError("health failed after slow full scrape")
                 _, scrape_hwm = memory_kib(process)
@@ -375,10 +423,15 @@ def main() -> None:
                     )
 
                 slow_clients = open_slow_headers(tracker_port, 8)
-                wait_active(admin_port, 8)
+                wait_active(admin_port, 8, admin_token)
                 flood = start_flood(tracker_port)
                 shutdown_started = time.monotonic()
-                shutdown = admin_request(admin_port, "POST", "/shutdown")
+                shutdown = admin_request(
+                    admin_port,
+                    "POST",
+                    "/admin/v1/shutdown",
+                    admin_token,
+                )
                 if not shutdown.startswith(b"HTTP/1.1 202 Accepted"):
                     raise AssertionError("shutdown was not accepted under saturation")
                 code = process.wait(timeout=7.0)
