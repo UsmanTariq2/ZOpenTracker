@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import pathlib
 import shutil
@@ -13,6 +14,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+import threading
 
 
 def request(
@@ -201,6 +203,21 @@ def main() -> None:
             if alpn_13 != "http/1.1":
                 raise AssertionError(f"unexpected TLS 1.3 ALPN: {alpn_13!r}")
 
+            # Drive all four handshake workers through real key exchanges.
+            # Repeated waves exercise the shared certificate and PSA key slots.
+            barrier = threading.Barrier(4, timeout=10)
+
+            def parallel_handshake(index: int) -> None:
+                version = readiness_version if index % 2 == 0 else ssl.TLSVersion.TLSv1_3
+                barrier.wait()
+                body, alpn = request(args.port, version, version)
+                if not body.startswith(b"HTTP/1.1 404 Not Found\r\n") or alpn != "http/1.1":
+                    raise AssertionError(f"unexpected concurrent TLS response for {version}")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+                for _ in range(6):
+                    list(workers.map(parallel_handshake, range(4)))
+
             slow_clients: list[socket.socket] = []
             try:
                 for _ in range(4):
@@ -253,7 +270,7 @@ def main() -> None:
                 )
 
     print(
-        "POSIX native TLS interoperability, version floor, ALPN, "
+        "POSIX native TLS interoperability, 24 concurrent client exchanges, version floor, ALPN, "
         f"and saturation isolation passed ({args.minimum_version})"
     )
 

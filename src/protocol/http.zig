@@ -59,7 +59,7 @@ pub fn parseHead(head: []const u8) ParseError!Request {
     if (head.len > 8192) return error.HeaderTooLarge;
     if (std.mem.findScalar(u8, head, 0) != null) return error.InvalidRequestLine;
     if (!std.mem.endsWith(u8, head, "\r\n\r\n")) return error.Incomplete;
-    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return error.Incomplete;
+    const line_end = std.mem.find(u8, head, "\r\n") orelse return error.Incomplete;
     const line = head[0..line_end];
     var parts = std.mem.splitScalar(u8, line, ' ');
     const method = parts.next() orelse return error.InvalidRequestLine;

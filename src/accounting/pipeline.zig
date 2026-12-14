@@ -40,7 +40,7 @@ pub const Pipeline = struct {
     options: Options,
     ids: observation.IdGenerator,
     fingerprint_secret: [16]u8,
-    state_value: std.atomic.Value(u8) = .init(@intFromEnum(State.healthy)),
+    state_value: std.atomic.Value(u8) = .init(@backingInt(State.healthy)),
     stop_requested: std.atomic.Value(bool) = .init(false),
     queue_full_total: std.atomic.Value(u64) = .init(0),
     reservation_rejected_total: std.atomic.Value(u64) = .init(0),
@@ -232,7 +232,7 @@ pub const Pipeline = struct {
     }
 
     pub fn state(self: *const Pipeline) State {
-        return @enumFromInt(self.state_value.load(.acquire));
+        return @fromBackingInt(@intCast(self.state_value.load(.acquire)));
     }
 
     pub fn isHealthy(self: *const Pipeline) bool {
@@ -318,7 +318,7 @@ pub const Pipeline = struct {
 
     pub fn requestStop(self: *Pipeline) void {
         self.stop_requested.store(true, .release);
-        self.state_value.store(@intFromEnum(State.draining), .release);
+        self.state_value.store(@backingInt(State.draining), .release);
     }
 
     pub fn pendingApprox(self: *const Pipeline) usize {
@@ -395,7 +395,7 @@ pub const Pipeline = struct {
                         );
                         consecutive_commit_failures +|= 1;
                         self.state_value.store(
-                            @intFromEnum(State.degraded),
+                            @backingInt(State.degraded),
                             .release,
                         );
                         if (stopping and
@@ -403,7 +403,7 @@ pub const Pipeline = struct {
                                 max_drain_commit_attempts)
                         {
                             self.state_value.store(
-                                @intFromEnum(State.failed),
+                                @backingInt(State.failed),
                                 .release,
                             );
                             return;
@@ -414,7 +414,7 @@ pub const Pipeline = struct {
                     reported_unpersisted_stops = unpersisted_stops;
                     consecutive_commit_failures = 0;
                     self.state_value.store(
-                        @intFromEnum(if (stopping)
+                        @backingInt(if (stopping)
                             State.draining
                         else
                             State.healthy),
@@ -492,7 +492,7 @@ pub const Pipeline = struct {
                     _ = self.commit_failure_total.fetchAdd(1, .monotonic);
                     consecutive_commit_failures +|= 1;
                     self.state_value.store(
-                        @intFromEnum(State.degraded),
+                        @backingInt(State.degraded),
                         .release,
                     );
                     if (stopping and
@@ -500,7 +500,7 @@ pub const Pipeline = struct {
                             max_drain_commit_attempts)
                     {
                         self.state_value.store(
-                            @intFromEnum(State.failed),
+                            @backingInt(State.failed),
                             .release,
                         );
                         return;
@@ -536,7 +536,7 @@ pub const Pipeline = struct {
                 self.batch_pending.store(0, .release);
                 last_commit = now;
                 self.state_value.store(
-                    @intFromEnum(if (stopping)
+                    @backingInt(if (stopping)
                         State.draining
                     else
                         State.healthy),
@@ -548,7 +548,7 @@ pub const Pipeline = struct {
                 self.checkpoint(
                     std.Io.Clock.real.now(self.io).toSeconds(),
                 );
-                self.state_value.store(@intFromEnum(State.stopped), .release);
+                self.state_value.store(@backingInt(State.stopped), .release);
                 return;
             }
             try self.io.sleep(.fromMilliseconds(1), .awake);
@@ -701,7 +701,7 @@ test "pipeline allocates one bounded producer queue per worker" {
     reservation.cancel();
     try std.testing.expectEqual(@as(usize, 0), pipeline.pendingApprox());
 
-    pipeline.state_value.store(@intFromEnum(State.degraded), .release);
+    pipeline.state_value.store(@backingInt(State.degraded), .release);
     try std.testing.expect((try pipeline.reserve(2)) == null);
     var cleanup = (try pipeline.reserveCleanup(2)).?;
     cleanup.cancel();

@@ -8,6 +8,20 @@ pub const Response = struct {
     body: []const u8,
 };
 
+// Zig 0.17 validates DNS names separately from bracketed IPv6 literals.
+// Return the unbracketed address for both the socket and TLS verifier.
+fn endpointHost(uri: std.Uri, buffer: *[std.Io.net.HostName.max_len]u8) ![]const u8 {
+    const component = uri.host orelse return error.InvalidEndpoint;
+    const host = component.percent_encoded;
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        const literal = host[1 .. host.len - 1];
+        _ = std.Io.net.IpAddress.parseIp6(literal, 0) catch return error.InvalidEndpoint;
+        return literal;
+    }
+    const name = std.Io.net.HostName.fromUri(uri, buffer) catch return error.InvalidEndpoint;
+    return name.bytes;
+}
+
 pub fn validateEndpoint(endpoint: []const u8) !void {
     if (endpoint.len == 0 or endpoint.len > 2048)
         return error.InvalidEndpoint;
@@ -20,8 +34,7 @@ pub fn validateEndpoint(endpoint: []const u8) !void {
         uri.fragment != null)
         return error.InvalidEndpoint;
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = uri.getHost(&host_buffer) catch return error.InvalidEndpoint;
-    if (host.bytes.len == 0) return error.InvalidEndpoint;
+    _ = try endpointHost(uri, &host_buffer);
     const path = uri.path.percent_encoded;
     if (path.len != 0 and !std.mem.eql(u8, path, "/"))
         return error.InvalidEndpoint;
@@ -152,15 +165,7 @@ fn requestImpl(
     const endpoint_uri = std.Uri.parse(endpoint) catch
         return error.InvalidEndpoint;
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const endpoint_host = endpoint_uri.getHost(&host_buffer) catch
-        return error.InvalidEndpoint;
-    const literal_host =
-        if (endpoint_host.bytes.len >= 2 and
-        endpoint_host.bytes[0] == '[' and
-        endpoint_host.bytes[endpoint_host.bytes.len - 1] == ']')
-            endpoint_host.bytes[1 .. endpoint_host.bytes.len - 1]
-        else
-            endpoint_host.bytes;
+    const literal_host = try endpointHost(endpoint_uri, &host_buffer);
     const endpoint_port: u16 = endpoint_uri.port orelse
         if (std.mem.eql(u8, endpoint_uri.scheme, "https")) 443 else 80;
     if (std.Io.net.IpAddress.parse(
@@ -216,7 +221,7 @@ fn requestImpl(
     var extra_headers_buffer: [1]std.http.Header = undefined;
     const extra_headers: []const std.http.Header = if (idempotency_key) |key| blk: {
         if (key.len == 0 or key.len > 128 or
-            std.mem.indexOfAny(u8, key, "\r\n") != null)
+            std.mem.findAny(u8, key, "\r\n") != null)
             return error.InvalidIdempotencyKey;
         extra_headers_buffer[0] = .{
             .name = "Idempotency-Key",
@@ -262,7 +267,7 @@ fn requestIpLiteral(
 ) !Response {
     const idempotency_header = if (idempotency_key) |key| blk: {
         if (key.len == 0 or key.len > 128 or
-            std.mem.indexOfAny(u8, key, "\r\n") != null)
+            std.mem.findAny(u8, key, "\r\n") != null)
             return error.InvalidIdempotencyKey;
         break :blk try std.fmt.allocPrint(
             allocator,
@@ -281,7 +286,7 @@ fn requestIpLiteral(
         null;
     defer if (content_header) |header| allocator.free(header);
     const port = address.getPort();
-    const host_header = if (std.mem.indexOfScalar(u8, host, ':') != null)
+    const host_header = if (std.mem.findScalar(u8, host, ':') != null)
         try std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ host, port })
     else
         try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
@@ -385,11 +390,11 @@ fn readLiteralResponse(
 }
 
 fn parseLiteralResponse(bytes: []u8) ?Response {
-    const marker = std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse
+    const marker = std.mem.find(u8, bytes, "\r\n\r\n") orelse
         return null;
     const header_end = marker + 4;
     if (header_end > 16 * 1024) return null;
-    const first_line_end = std.mem.indexOf(u8, bytes[0..marker], "\r\n") orelse
+    const first_line_end = std.mem.find(u8, bytes[0..marker], "\r\n") orelse
         return null;
     const first_line = bytes[0..first_line_end];
     if (first_line.len < 13 or
@@ -401,7 +406,7 @@ fn parseLiteralResponse(bytes: []u8) ?Response {
         first_line[9..12],
         10,
     ) catch return null;
-    const status: std.http.Status = @enumFromInt(status_number);
+    const status: std.http.Status = @fromBackingInt(@intCast(status_number));
     var content_length: ?usize = null;
     var lines = std.mem.splitSequence(
         u8,
@@ -409,7 +414,7 @@ fn parseLiteralResponse(bytes: []u8) ?Response {
         "\r\n",
     );
     while (lines.next()) |line| {
-        const separator = std.mem.indexOfScalar(u8, line, ':') orelse
+        const separator = std.mem.findScalar(u8, line, ':') orelse
             return null;
         const name = std.mem.trim(u8, line[0..separator], " \t");
         const value = std.mem.trim(u8, line[separator + 1 ..], " \t");
@@ -434,6 +439,9 @@ fn parseLiteralResponse(bytes: []u8) ?Response {
 
 test "management endpoints reject ambiguous or credential-bearing URLs" {
     try validateEndpoint("http://[::1]:9090");
+    try validateEndpoint("https://[2001:db8::1]:9443");
+    try validateEndpoint("http://127.0.0.1:9090");
+    try std.testing.expectError(error.InvalidEndpoint, validateEndpoint("https://[invalid]:9443"));
     try validateEndpoint("https://admin.example.test:9443/");
     try std.testing.expectError(
         error.InvalidEndpointScheme,

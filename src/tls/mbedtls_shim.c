@@ -10,6 +10,15 @@
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/x509_csr.h"
 #include "psa/crypto.h"
+#include "tf-psa-crypto/build_info.h"
+
+#if !defined(MBEDTLS_THREADING_C) || !defined(MBEDTLS_THREADING_PTHREAD)
+#error "Concurrent tracker and management TLS workers require the PSA pthread backend"
+#endif
+
+#if TF_PSA_CRYPTO_VERSION_NUMBER != 0x01030000
+#error "Refresh Mbed TLS and its pinned TF-PSA-Crypto 1.3.0 sources together"
+#endif
 
 #include <ctype.h>
 #include <stdio.h>

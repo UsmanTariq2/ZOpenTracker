@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
         try init.io.sleep(.fromMilliseconds(hold_ms), .awake);
     }
     if (!std.mem.startsWith(u8, request_path, "/") or
-        std.mem.indexOfAny(u8, request_path, "\r\n") != null)
+        std.mem.findAny(u8, request_path, "\r\n") != null)
         return error.InvalidRequestPath;
     var request_buffer: [2048]u8 = undefined;
     const request = if (declared_body_bytes) |body_bytes|

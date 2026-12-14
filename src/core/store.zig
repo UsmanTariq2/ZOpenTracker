@@ -608,6 +608,18 @@ pub const Store = struct {
         if (request.port == 0) return error.InvalidPort;
         if (request.event == .completed and request.left != 0) return error.InvalidCompletion;
 
+        // Only immutable store configuration and request data are needed
+        // for these hashes. Keep them out of the shared critical section.
+        const wanted: usize = if (request.event == .stopped)
+            0
+        else
+            @min(
+                @min(request.numwant, self.options.max_numwant),
+                types.max_numwant,
+            );
+        const random_seed = if (wanted == 0) 0 else self.sampleSeed(request);
+        const session_tag = session_set.deriveTag(self.session_secret, request);
+
         const shard = self.shardFor(request.info_hash);
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
@@ -630,35 +642,6 @@ pub const Store = struct {
         swarm.last_activity_seconds = request.now_seconds;
         const seeder = request.left == 0;
         const completed = request.event == .completed;
-        const wanted: usize = if (request.event == .stopped)
-            0
-        else
-            @min(
-                @min(request.numwant, self.options.max_numwant),
-                types.max_numwant,
-            );
-        var endpoint_material: [18]u8 = undefined;
-        const endpoint_len: usize = switch (request.source) {
-            .v4 => |address| blk: {
-                @memcpy(endpoint_material[0..4], &address);
-                std.mem.writeInt(u16, endpoint_material[4..6], request.port, .big);
-                break :blk 6;
-            },
-            .v6 => |address| blk: {
-                @memcpy(endpoint_material[0..16], &address);
-                std.mem.writeInt(u16, endpoint_material[16..18], request.port, .big);
-                break :blk 18;
-            },
-        };
-        const random_seed = std.hash.Wyhash.hash(
-            self.shard_seed ^ request.now_seconds,
-            &request.info_hash,
-        ) ^ std.hash.Wyhash.hash(
-            self.shard_seed ^ request.key,
-            endpoint_material[0..endpoint_len],
-        );
-
-        const session_tag = session_set.deriveTag(self.session_secret, request);
         const replacement_cutoff =
             request.now_seconds -| self.options.peer_timeout_seconds;
         const endpoint: types.Endpoint = .{
@@ -817,7 +800,9 @@ pub const Store = struct {
                     request.principal_limits,
                     reservation,
                 );
-            _ = swarm.sessions.setVisibility(session_tag, request.visible);
+            if (inspection.visible != request.visible) {
+                _ = swarm.sessions.setVisibility(session_tag, request.visible);
+            }
             std.debug.assert(
                 update.inserted_session == inserting_session and
                     update.inserted_endpoint == inserting_endpoint,
@@ -851,55 +836,37 @@ pub const Store = struct {
         result.downloaded = swarm.completed;
         result.interval_seconds = self.options.announce_interval_seconds;
 
-        self.fillPeers(
-            swarm,
+        if (wanted != 0) swarm.sessions.sampleCompact(
             result,
             wanted,
             session_tag,
             request.source,
-            request.response_mode,
+            if (request.response_mode == .same_family) request.source.family() else null,
             random_seed,
         );
     }
 
-    fn fillPeers(
-        self: *Store,
-        swarm: *const Swarm,
-        result: *types.AnnounceResult,
-        wanted: usize,
-        exclude: session_set.SessionTag,
-        requester: types.IpAddress,
-        mode: types.ResponseMode,
-        seed: u64,
-    ) void {
-        _ = self;
-        if (wanted == 0) return;
-        var samples: [types.max_numwant]session_set.Sample = undefined;
-        const count = swarm.sessions.sample(
-            samples[0..wanted],
-            exclude,
-            requester,
-            if (mode == .same_family) requester.family() else null,
-            seed,
+    fn sampleSeed(self: *const Store, request: types.AnnounceRequest) u64 {
+        var endpoint_material: [18]u8 = undefined;
+        const endpoint_len: usize = switch (request.source) {
+            .v4 => |address| blk: {
+                @memcpy(endpoint_material[0..4], &address);
+                std.mem.writeInt(u16, endpoint_material[4..6], request.port, .big);
+                break :blk 6;
+            },
+            .v6 => |address| blk: {
+                @memcpy(endpoint_material[0..16], &address);
+                std.mem.writeInt(u16, endpoint_material[16..18], request.port, .big);
+                break :blk 18;
+            },
+        };
+        return std.hash.Wyhash.hash(
+            self.shard_seed ^ request.now_seconds,
+            &request.info_hash,
+        ) ^ std.hash.Wyhash.hash(
+            self.shard_seed ^ request.key,
+            endpoint_material[0..endpoint_len],
         );
-        for (samples[0..count]) |sample| {
-            const compact_endpoint: types.Endpoint = .{
-                .address = sample.endpoint.address,
-                .port = sample.endpoint.port,
-            };
-            switch (sample.endpoint.address) {
-                .v4 => {
-                    result.peers_v4[result.peers_v4_len] =
-                        compact_endpoint.compactV4().?;
-                    result.peers_v4_len += 1;
-                },
-                .v6 => {
-                    result.peers_v6[result.peers_v6_len] =
-                        compact_endpoint.compactV6().?;
-                    result.peers_v6_len += 1;
-                },
-            }
-        }
     }
 
     pub fn scrape(
@@ -2422,4 +2389,70 @@ fn transitionAnnounceTask(
             while (!transitions_started.load(.acquire))
                 std.atomic.spinLoopHint();
     }
+}
+
+test "hidden inserts and visibility changes update scrape and sample together" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{ .shard_count = 8 });
+    defer store.deinit();
+    var peer: types.AnnounceRequest = .{
+        .info_hash = @splat(13),
+        .source = .{ .v4 = .{ 10, 0, 0, 1 } },
+        .port = 6881,
+        .left = 0,
+        .numwant = 0,
+        .now_seconds = 100,
+    };
+    var observer = peer;
+    observer.port += 1;
+    observer.left = 1;
+    observer.numwant = 50;
+    var result: types.AnnounceResult = .{};
+    for ([_]bool{ false, false, true, true, false }) |visible| {
+        peer.visible = visible;
+        try store.announce(peer, &result);
+        try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
+        const stats = store.scrape(peer.info_hash, .public).?;
+        try std.testing.expectEqual(@as(u32, @intFromBool(visible)), stats.complete);
+        try store.announce(observer, &result);
+        try std.testing.expectEqual(@as(usize, @intFromBool(visible)), result.totalPeers());
+        try std.testing.expectEqual(@as(u32, 1), result.incomplete);
+        peer.now_seconds += 1;
+        observer.now_seconds += 1;
+    }
+}
+
+test "same-family announce returns only an eligible sibling across stop and policy eviction" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{ .shard_count = 4 });
+    defer store.deinit();
+    var result: types.AnnounceResult = .{};
+    const own: types.AnnounceRequest = .{
+        .info_hash = @splat(5),
+        .source = .{ .v4 = .{ 192, 0, 2, 8 } },
+        .port = 6000,
+        .left = 5,
+        .now_seconds = 1,
+        .response_mode = .same_family,
+    };
+    var other = own;
+    other.source = .{ .v6 = @splat(0x20) };
+    for (0..64) |i| {
+        other.port = @intCast(6001 + i);
+        try store.announce(other, &result);
+    }
+    try store.announce(own, &result);
+    try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
+    var sibling = own;
+    sibling.port += 1;
+    try store.announce(sibling, &result);
+    try store.announce(own, &result);
+    try std.testing.expectEqual(@as(u16, 1), result.peers_v4_len);
+    sibling.event = .stopped;
+    try store.announce(sibling, &result);
+    try store.announce(own, &result);
+    try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
+    try store.registerSwarm(own.info_hash, .denied, 0, 2);
+    try store.registerSwarm(own.info_hash, .public, 0, 3);
+    try store.announce(own, &result);
+    try std.testing.expectEqual(@as(u32, 1), result.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
 }

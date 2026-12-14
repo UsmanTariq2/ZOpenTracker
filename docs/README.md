@@ -1,10 +1,25 @@
-# ZOpenTracker user documentation
+# ZOpenTracker documentation
 
-These guides describe the current ZOpenTracker 0.2 runtime and CLI.
-They are intended for operators and tracker users, rather than developers
-working on the source code.
+Use the operator guides to run a standalone service. For a host application,
+start with the embedding guide. For browser integrations, start with the
+management API and its listener requirements.
 
-## Guides
+## Architecture and development
+
+- [Architecture](architecture.md) describes ownership, concurrency and
+  runtime boundaries.
+- [Implementation guide](implementation.md) maps those decisions to code
+  and verification steps.
+- [Core review](core-review.md) covers the original performance goals,
+  data structures, measured behavior and optimization priorities.
+- [Core implementation](core-implementation.md) explains the swarm mutation
+  sequence, sampling, quota boundaries and test strategy.
+- [Embedding](embedding.md) explains the Zig module, lifetime, host
+  responsibilities and examples.
+- [Web administration and management API](web-api.md) covers the browser
+  console, HTTP contract, paging, route ownership, tests and extension plan.
+
+## Operating the tracker
 
 1. [Getting started](getting-started.md) — install, initialize, configure TLS,
    start the tracker, connect the management CLI, and exercise common public
@@ -14,8 +29,8 @@ working on the source code.
    troubleshooting.
 3. [User-facing features](user-features.md) — everything a BitTorrent client
    user can use or observe.
-4. [Administrator-facing features](administrator-features.md) — complete
-   management and policy feature reference, including the CLI command surface.
+4. [Administrator-facing features](administrator-features.md) — management
+   commands, account controls and policy features.
 
 ## Terminology
 
@@ -28,6 +43,7 @@ working on the source code.
 - **Management profile** means a local CLI file containing an administration
   endpoint, administrator token, and optional certificate-authority path.
 
-ZOpenTracker has no tracker website, user signup page, or public statistics
-page. Tracker traffic uses the announce/scrape protocols; administration uses
-the authenticated CLI and `/admin/v1/*` management API.
+The public tracker serves BitTorrent clients. Operators use the CLI or
+the browser console at `/admin/` on a management listener. Both clients
+use the authenticated `/admin/v1/` API. The console has no public signup,
+torrent hosting or public statistics pages.

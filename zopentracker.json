@@ -48,6 +48,7 @@
   "udp": {
     "connection_slice_seconds": 60,
     "workers": 0,
+    "receive_batch_size": 1,
     "receive_buffer_bytes": 4194304,
     "send_buffer_bytes": 4194304
   },

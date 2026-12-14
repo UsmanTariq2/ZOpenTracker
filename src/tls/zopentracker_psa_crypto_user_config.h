@@ -6,6 +6,11 @@
  * X.509 certificate parsing, and P-256 certificate lifecycle commands.
  * This header is applied after TF-PSA-Crypto's default configuration.
  */
+/* Tracker and management TLS workers share process-wide PSA state.
+ * The Zig Windows GNU toolchain supplies the Winpthreads implementation. */
+#define MBEDTLS_THREADING_C
+#define MBEDTLS_THREADING_PTHREAD
+
 #undef PSA_WANT_ALG_CBC_NO_PADDING
 #undef PSA_WANT_ALG_CBC_PKCS7
 #undef PSA_WANT_ALG_CCM

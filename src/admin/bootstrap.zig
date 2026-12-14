@@ -278,7 +278,7 @@ test "initialization creates TLS-default database and rejects reuse" {
         .limited(64 * 1024),
     );
     defer std.testing.allocator.free(config);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         config,
         "\"transport\": \"tls\"",
@@ -334,12 +334,12 @@ test "explicit plaintext initialization never pretends to be TLS" {
         .limited(64 * 1024),
     );
     defer std.testing.allocator.free(config);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         config,
         "\"transport\": \"plaintext\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, config, "\"tls\"") == null);
+    try std.testing.expect(std.mem.find(u8, config, "\"tls\"") == null);
     const tls_path = try std.fs.path.join(
         std.testing.allocator,
         &.{ path, "tls" },

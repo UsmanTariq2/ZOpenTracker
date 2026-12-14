@@ -523,46 +523,46 @@ test "metrics schema has bounded labels and no attacker values" {
     const rendered = try metrics.render(&output, snapshot);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "{"));
-    const metrics_heading = std.mem.indexOf(
+    const metrics_heading = std.mem.find(
         u8,
         rendered,
         "# ZOpenTracker metrics",
     ).?;
-    const statistics_heading = std.mem.indexOf(
+    const statistics_heading = std.mem.find(
         u8,
         rendered,
         "# ZOpenTracker statistics",
     ).?;
     try std.testing.expect(metrics_heading < statistics_heading);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         rendered,
         "zopentracker_reachability_evidence_failures_total 1\n\n\n" ++
             "# ZOpenTracker statistics\n\n",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "# TYPE ") == null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, rendered, "# TYPE ") == null);
+    try std.testing.expect(std.mem.find(
         u8,
         rendered,
         "# Total HTTP requests received\nzopentracker_http_requests_total 11\n",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         rendered,
         "# Service readiness: 1 is ready, 0 is not ready\nzopentracker_ready 1\n",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "zopentracker_version_info{version=") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "info_hash") == null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "passkey") == null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "peer_id") == null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "address") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "zopentracker_version_info{version=") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "info_hash") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "passkey") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "peer_id") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "address") == null);
     for ([_][]const u8{
         "zopentracker_peer_sessions ",
         "zopentracker_multi_endpoint_sessions ",
         "zopentracker_endpoint_retention_skipped_total ",
     }) |internal_metric| {
         try std.testing.expect(
-            std.mem.indexOf(u8, rendered, internal_metric) == null,
+            std.mem.find(u8, rendered, internal_metric) == null,
         );
     }
     for ([_][]const u8{
@@ -624,7 +624,7 @@ test "metrics schema has bounded labels and no attacker values" {
         "zopentracker_management_max_connections 64\n",
         "zopentracker_management_max_tls_handshakes 2\n",
     }) |fixture|
-        try std.testing.expect(std.mem.indexOf(u8, rendered, fixture) != null);
+        try std.testing.expect(std.mem.find(u8, rendered, fixture) != null);
 
     var too_small: [64]u8 = undefined;
     try std.testing.expectError(

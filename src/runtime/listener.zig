@@ -586,6 +586,64 @@ pub const IncomingDatagram = struct {
     truncated: bool,
 };
 
+/// One instance per UDP worker. The iovecs point into this object, so
+/// initialize in place and never move it while receiving.
+pub const LinuxBatch = struct {
+    const linux = std.os.linux;
+    buffers: [16][2048]u8 = undefined,
+    sources: [16]linux.sockaddr.in6 = undefined,
+    vectors: [16]std.posix.iovec = undefined,
+    messages: [16]linux.mmsghdr = undefined,
+    size: u8,
+
+    pub fn init(self: *LinuxBatch, size: u8) void {
+        std.debug.assert(size >= 2 and size <= self.messages.len);
+        self.size = size;
+        for (0..size) |i| {
+            self.vectors[i] = .{ .base = &self.buffers[i], .len = self.buffers[i].len };
+            self.messages[i] = .{ .len = 0, .hdr = .{
+                .name = @ptrCast(&self.sources[i]),
+                .namelen = @sizeOf(linux.sockaddr.in6),
+                .iov = self.vectors[i..].ptr,
+                .iovlen = 1,
+                .control = null,
+                .controllen = 0,
+                .flags = 0,
+            } };
+        }
+    }
+
+    pub fn receive(self: *LinuxBatch, socket: UdpSocket) !usize {
+        // MSG_WAITFORONE only waits for the first datagram, bounded by the
+        // socket's existing SO_RCVTIMEO. Subsequent reads are nonblocking.
+        const n = linux.recvmmsg(socket.handle.standard.handle, &self.messages, self.size, linux.MSG.WAITFORONE | linux.MSG.TRUNC, null);
+        switch (linux.errno(n)) {
+            .SUCCESS => return n,
+            .INTR, .AGAIN => return 0,
+            else => return error.BatchReceiveFailed,
+        }
+    }
+
+    pub fn at(self: *LinuxBatch, i: usize) ?IncomingDatagram {
+        const source = self.sources[i];
+        const msg = &self.messages[i];
+        const len = msg.hdr.namelen;
+        msg.hdr.namelen = @sizeOf(linux.sockaddr.in6);
+        if (len < @sizeOf(linux.sockaddr.in6) or source.family != linux.AF.INET6)
+            return null;
+        return .{
+            .from = .{ .ip6 = .{
+                .port = std.mem.bigToNative(u16, source.port),
+                .bytes = source.addr,
+                .flow = source.flowinfo,
+                .interface = .{ .index = source.scope_id },
+            } },
+            .data = self.buffers[i][0..@min(msg.len, self.buffers[i].len)],
+            .truncated = msg.len > self.buffers[i].len or msg.hdr.flags & linux.MSG.TRUNC != 0,
+        };
+    }
+};
+
 fn receiveLinuxTimed(
     socket: std.Io.net.Socket,
     buffer: []u8,

@@ -485,12 +485,12 @@ test "personalization replaces tracker URLs without changing the tracker hash" {
         &original.info_hash,
         &rewritten.info_hash,
     );
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         personalized,
         "old.example",
     ) == null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         personalized,
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

@@ -80,6 +80,7 @@ pub const Udp = struct {
     connection_secret_file: ?[]const u8 = null,
     connection_slice_seconds: u64 = 60,
     workers: u16 = 0,
+    receive_batch_size: u8 = 1,
     receive_buffer_bytes: u32 = 4 * 1024 * 1024,
     send_buffer_bytes: u32 = 4 * 1024 * 1024,
 };
@@ -240,6 +241,9 @@ pub const Config = struct {
             return error.InvalidConnectionSlice;
         if (self.udp.workers > 64)
             return error.InvalidUdpWorkers;
+        if (self.udp.receive_batch_size == 0 or self.udp.receive_batch_size > 16 or
+            (self.udp.receive_batch_size != 1 and @import("builtin").os.tag != .linux))
+            return error.InvalidUdpBatchSize;
         if (self.udp.receive_buffer_bytes < 64 * 1024 or
             self.udp.receive_buffer_bytes > 64 * 1024 * 1024 or
             self.udp.send_buffer_bytes < 64 * 1024 or
@@ -689,4 +693,17 @@ test "remote management is disabled by default and strictly TLS only" {
         error.InvalidManagementTlsLimit,
         config.validate(),
     );
+}
+
+test "UDP receive batching is bounded and Linux-only" {
+    var config = plaintextTestConfig();
+    for ([_]u8{ 0, 17 }) |invalid| {
+        config.udp.receive_batch_size = invalid;
+        try std.testing.expectError(error.InvalidUdpBatchSize, config.validate());
+    }
+    config.udp.receive_batch_size = 16;
+    if (@import("builtin").os.tag == .linux)
+        try config.validate()
+    else
+        try std.testing.expectError(error.InvalidUdpBatchSize, config.validate());
 }

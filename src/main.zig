@@ -3856,7 +3856,7 @@ fn runTorrentPersonalize(
     const destination = output_path orelse return error.MissingOutputPath;
     if (!(std.mem.startsWith(u8, base, "https://") or
         std.mem.startsWith(u8, base, "http://")) or
-        std.mem.indexOfAny(u8, base, "?#") != null)
+        std.mem.findAny(u8, base, "?#") != null)
         return error.InvalidTrackerBase;
 
     var stdin_buffer: [256]u8 = undefined;

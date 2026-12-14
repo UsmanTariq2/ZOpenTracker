@@ -4,28 +4,58 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: 0.17.0-dev.877+a3ae499dc
-      - run: zig build check
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - run: zig build check example-embedded
       - run: zig build windows-integration
+      - run: zig build windows-storage-fault
       - run: zig build windows-soak
 
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: 0.17.0-dev.877+a3ae499dc
-      - run: python3 -m py_compile tests/posix_integration.py tests/posix_overload.py tests/transmission_interop.py bench/compare_udp.py bench/compare_http.py
-      - run: zig build check
-      - run: zig build posix-integration -Doptimize=ReleaseSafe
-      - run: zig build posix-overload -Doptimize=ReleaseSafe
-      - run: zig build -Dtarget=x86_64-linux -Doptimize=ReleaseSafe
-      - run: zig build -Dtarget=aarch64-linux -Doptimize=ReleaseSafe
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Rebuild admin bundle
+        working-directory: webui
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run test
+          bun run build
+      - run: git diff --exit-code -- src/admin/app.bundle
+      - run: python3 -m py_compile tests/*.py bench/*.py tools/verify_vendor.py
+      - run: zig build check example-embedded
+      - run: zig test src/embedded.zig
+      - name: Exercise management API and browser
+        run: |
+          export ZOT_BROWSER="$(command -v google-chrome)"
+          test -x "$ZOT_BROWSER"
+          python3 -B tests/web_ui.py --executable zig-out/bin/zopentracker
+      - run: zig build posix-integration -Doptimize=safe
+      - run: zig build posix-tls -Doptimize=safe
+      - run: zig build posix-storage-fault -Doptimize=safe
+      - run: zig build posix-overload -Doptimize=safe
+      - run: zig build -Dtarget=x86_64-linux -Doptimize=safe --prefix zig-out-linux
+      - run: zig build -Dtarget=aarch64-linux -Doptimize=safe --prefix zig-out-arm64

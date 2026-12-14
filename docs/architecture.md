@@ -1,0 +1,282 @@
+# ZOpenTracker architecture
+
+14 December 2026 • Zig 0.17.1 • design review against Git baseline `d9ff63d`
+
+Read this first when changing the runtime. The [core implementation guide](core-implementation.md)
+records the sparse-family design, implementation and validation. The [measured store
+review](core-review.md), [embedding contract](embedding.md) and [web and
+management contract](web-api.md) cover their respective boundaries.
+
+## Goals, history and decisions
+
+The historical documents are in the original project's `opentracker/docs/design`
+directory. Read 02 for the original requirements, 03 and 09 for the July
+architecture, 11 for logical identity and 12–15 for TLS, management, accounting
+and the private roadmap. The corresponding working reports are in
+`opentracker/implementation`. Those documents describe multiple points in
+time. The following decisions reconcile them with the source in this checkout.
+
+| Original intention | Current design | Open question or acceptance gate |
+|---|---|---|
+| Small single-node public and private tracker | One process with one sharded soft-state store and distinct trust classes | Keep administrative data and private swarm existence out of public responses |
+| No database query on announce | Published in-memory policy plus bounded private observations | Exercise degraded storage, queue pressure, restart reconciliation and stop cleanup |
+| CLI-only administration | CLI and WebUI share the authenticated management API | Keep static assets free of operator data, exercise both management listeners |
+| Embedded storage | SQLite remains internal to standalone. A separate Zig module provides an in-process tracker | Hosts supply scheduling, security decisions and durability. No C ABI is implied |
+| One keyed shard per announce, work proportional to requested peers | Full-hash routing and bounded output, with a potentially linear search for scarce eligible sessions | Absent and requester-only families can exit early. Sparse eligible addresses can still require a long walk |
+| Cross-platform deployment | Zig 0.17.1 compiler, portable receive path, Linux batching available explicitly | Run native Linux x86-64, Linux aarch64 and Windows x86-64 tests. Cross-compilation alone only checks the build |
+| High throughput on contemporary CPUs | Shorter store critical sections and separate accounting cursor ownership | Benchmark hot and dispersed traffic independently. Measure p99 and loss before changing defaults |
+
+An operator console changes the earlier exclusion of a web UI. Public torrent
+hosting, end-user accounts for a website, public search, distributed consensus
+and cross-process peer replication remain outside this architecture. The CLI,
+management UI and embedding API serve different callers.
+
+## Components and ownership
+
+```text
+Standalone process
+  tracker TCP/TLS + UDP → admission → protocol codecs → policy → swarm store
+                                                          ↘ private reservation
+  store transition → one queue per worker → reducer and writer → SQLite
+  CLI / browser → management listener → API → control transaction → SQLite
+  SQLite → control snapshot → policy publication → swarm registration updates
+
+Host process
+  verified typed request or borrowed HTTP / UDP input → embedded.Tracker
+  embedded.Tracker → its own swarm store → caller-owned response
+```
+
+The reservation happens **before** the private store mutation. An accepted
+transition supplies the data that completes the reservation. No live state is
+shared between independently created trackers.
+
+| Boundary | Owner and lifetime | Change here |
+|---|---|---|
+| Initialization | [main.zig](../src/main.zig) owns allocator-backed state until server tasks finish | Config validation, opening storage, startup policy, selected worker counts |
+| Network | [runtime](../src/runtime/) owns listener operations and transport adapters. [server.zig](../src/server.zig) owns worker groups and connection limits | Timeouts, queueing, error handling, I/O cancellation |
+| Tracker wire contract | [protocol](../src/protocol/) consumes bounded inputs and formats responses | Parse and encode before changing state or sending bytes respectively |
+| Policy | [control/cache.zig](../src/control/cache.zig) builds a candidate. [core/policy.zig](../src/core/policy.zig) guards the published maps | Credential channels, groups, bans, limits and versioned decisions |
+| Peer state | [core/store.zig](../src/core/store.zig) owns shards, swarms and activity manager. [session_set.zig](../src/core/session_set.zig) owns records, optional index and overflow | Registration, announce, scrape, sampling, expiry |
+| Accounting | [pipeline.zig](../src/accounting/pipeline.zig) owns queues, batch buffer and accounting database connection | Admission, reconciliation, drain, commit failure and recovery |
+| Administration | [management](../src/management/) and server handlers share CLI and browser operations. [storage](../src/storage/) owns migrations and transactions | Keep authority and validation at the server boundary |
+| Embedded host | [embedded.zig](../src/embedded.zig) wraps a store, connection tokens, optional limiter and private resolver | No implicit files, listeners, worker threads or SQL |
+
+The standalone build links SQLite and Mbed TLS. A host can import
+`zopentracker-core` independently. A live tracker must stay at a stable
+address. The embedding host retains the allocator and I/O backend, joins
+callers before destruction, supplies a trustworthy source and identity, calls
+maintenance and keeps each output buffer alive through transmission. A typed
+private request is already trusted by the host. Wire adapters depend on the
+host resolver for private credentials. Neither interface silently inherits
+standalone bans, accounting, audit, TLS or service lifecycle.
+
+## Request path and lock ordering
+
+1. A tracker worker receives a bounded request. The canonical family comes
+   from the transport, including normalization of IPv4-mapped addresses.
+   Source admission and parser validation precede swarm mutation. UDP uses a
+   source-bound connection token. [BEP 15](https://www.bittorrent.org/beps/bep_0015.html)
+   defines the UDP message format and family-specific compact peers.
+2. Standalone obtains the policy gate for shared reading, identifies the
+   credential channel and applies access decisions. A restricted leecher
+   can be tracked as hidden with zero peers requested. Its accounting
+   transition and peer publication are distinct decisions.
+3. When private accounting applies, the worker reserves its own queue slot.
+   Normal admission fails when capacity or writer health is insufficient.
+   Cleanup has special rules below. No SQLite call is made by the store.
+4. The store validates port and completion, clamps requested count to the
+   configured and compiled cap (200), derives a session tag and only
+   calculates the sampling seed when needed. A per-process seeded Wyhash of
+   the full 20-byte info hash selects a power-of-two shard. One shard mutex
+   protects authorization, public auto-registration, capacity checks,
+   mutation, count changes and sampling. A denied or unregistered private
+   request cannot auto-create a public swarm.
+5. Private changes may acquire one of 64 principal locks while holding the
+   swarm lock. Principal limits span torrents. Reserve capacity before
+   mutation, undo failed reservations and commit activity only on success.
+   The principal guard leaves before normal sampling. Store counters shared
+   across shards use atomics. An aggregate read across counters is approximate.
+6. The store returns copied values. The caller publishes a completed
+   observation or cancels the reservation. Certain rejected requests can
+   publish rejection evidence. Success encoding and network writes use
+   caller-owned buffers after the shard lock is released.
+
+| Operation | Required order and consequences |
+|---|---|
+| Standalone announce | Shared policy gate → optional queue reservation → one swarm shard → optional principal lock. Never acquire a shard from a principal guard |
+| Expiry | One shard at a time → principal activity removal when needed. Removal callbacks run while records remain valid |
+| Registration replacement | Exclusive policy gate in standalone or registration mutex in embedded mode → all shard locks in ascending order, release in reverse. This is an administrative operation |
+| Scrape | A single hash locks one shard. Multi-scrape visits hashes separately. Public pages copy entries under one shard lock and can be empty before completion |
+| Durable writer | Reads published slots, reduces observations, commits batches. It must never wait for a producer to release a swarm lock before it can drain a queue |
+
+**Latency risk.** Some standalone failure paths return a send operation
+from inside the shared policy scope. Full scrape also awaits the streaming
+worker under that gate. A slow reader can delay exclusive policy publication
+even though no swarm lock covers the network write. Measure publication
+latency under a slow full scrape. To change this, copy failure decisions
+before writing, and define revocation semantics for full scrape pages before
+shortening the policy read lifetime. Avoid retaining policy pointers past
+unlock.
+
+## State model and invariants
+
+A shard maps an info hash to a separately allocated swarm and tracks sweep
+keys and a cursor. One swarm owns its access class, groups, completion count
+and SessionSet. Dense records use swap removal. A small set uses linear
+lookup, attempts an index at 48 records and drops it below 24. The moved
+record's tag must point to its new slot. Index creation can fall back to
+linear lookup on allocation failure. A record stores one endpoint inline and
+allocates three overflow slots only when needed. Limits are four addresses
+total and two per family or lower configured values.
+
+A process-secret SipHash-128 tag binds the torrent, peer ID, public/private
+domain and private principal where applicable. A present key permits
+cross-address correlation even when clients use different socket keys.
+An omitted HTTP key adds the source endpoint to the identity. This follows
+the project's design 11 compatibility choice. [BEP 7](https://www.bittorrent.org/beps/bep_0007.html)
+recommends a stable key across addresses. A public tag grants no authority.
+An incarnation distinguishes recreation and a sequence orders observations
+within a session.
+
+* Announcing a known address can refresh its port. A fresh full set may
+  accept a session-only renewal. Stale replacement must respect both caps.
+* Stop removes only a retained source address. A correlated stop for an
+  unretained address may advance sequencing without deleting siblings.
+  Expiry visits individual endpoints and removes the record after its last
+  endpoint goes away.
+* Visible seeders and leechers are **sessions**. Peer capacity concerns
+  **endpoints**. One dual-stack session contributes at most one response
+  address. The requester, hidden sessions and incompatible scopes are
+  excluded. Mixed responses prefer the requester family. Same-family
+  responses require it. ULA sharing uses the matching /48 and private IPv4
+  uses a compatible private realm.
+* An empty unregistered public swarm can age out. A registered swarm remains
+  governed by policy. The startup snapshot imports persisted registered
+  completion totals. Live peers, auto-created swarms and in-flight
+  observations must be treated as volatile. Verify restart behavior per
+  access class before promising durable public scrape counts.
+
+For same-family sampling, SessionSet maintains a count of retained IPv6
+endpoints and infers IPv4 from the total. It bounds the number of responses
+by the matching endpoint count, subtracting requester addresses when the
+lookup is cheap. With no remaining candidates it skips the permutation.
+A retained address can be hidden or unreachable. A positive bound therefore
+still requires the normal visibility, family and scope checks. The
+[implementation and measurements](core-implementation.md#8-measured-results)
+show the workload where this helps and the cost per swarm.
+
+The sweeper rotates shards and charges for swarm visits and endpoint checks,
+with up to 64 endpoint checks per visit. Empty shard traversal and lock waits
+still consume wall time. Budget both sweep frequency and work per call.
+Avoid interpreting a budget of one as one endpoint guaranteed to expire.
+
+## Accounting and cache behavior
+
+[The queue](../src/accounting/spsc_queue.zig) has exactly one producer per
+worker and one consumer. Power-of-two capacities span 2–65,536 slots. A
+reservation remains invisible until publication. The producer stores the
+observation then release-stores its write cursor. The consumer acquires that
+cursor before reading and release-stores the read cursor after copying.
+Each side refreshes its cached opposite cursor with acquire ordering only on
+apparent full or empty. The private cache is conservative. A stale bound
+can prompt a refresh and must never permit overwriting a live slot.
+
+Producer and consumer state are independently aligned to
+`std.atomic.cache_line`. This aims to reduce cache-line ownership transfers.
+See the Linux guides on [circular buffers](https://www.kernel.org/doc/html/latest/core-api/circular-buffers.html)
+and [false sharing](https://docs.kernel.org/kernel-hacking/false-sharing.html).
+`countApprox` samples read then write, uses wrapping subtraction and clamps to
+capacity. A third party can observe different instants. Use the reconciliation
+barrier and writer acknowledgement for an exact accounting cut. Queue depth
+alone cannot prove durability. Size memory by worker count × capacity ×
+observation size, plus batch buffers, alignment, live store and SQLite.
+
+The writer processes bounded batches. [SQLite WAL](https://www.sqlite.org/wal.html)
+allows concurrent readers but serializes writers. Track busy failures, WAL
+size, commit latency, queue rejections and unpersisted stops together.
+Cleanup reservations can proceed while degraded. A stop with unavailable
+capacity may still remove live state and increment the unpersisted-stop
+counter. An active reconciliation barrier rejects private reservations.
+Acknowledging an announce precedes durable commit. On graceful stop, readiness
+falls, workers drain or cancel within configured connection handling rules,
+then accounting receives its stop request. A failed drain is an error.
+
+## Linux receive batching and measured default
+
+`udp.receive_batch_size` defaults to **1**. Linux accepts 2–16. Other
+targets require 1. A Linux batch worker initializes a fixed array in place.
+Its vectors point into its own 16 × 2,048-byte buffers, so moving it would
+invalidate pointers. [recvmmsg(2)](https://man7.org/linux/man-pages/man2/recvmmsg.2.html)
+with `MSG_WAITFORONE` waits for the first packet under the socket receive
+timeout and then reads available datagrams without waiting to fill the batch.
+`MSG_TRUNC` and length checks reject oversized packets. Interrupted and
+would-block reads retry. A hard receive error increments UDP errors and the
+worker falls back to individual receives. Processing and replies remain
+per-datagram. This feature does not batch sends.
+
+[The comparison harness](../bench/udp_batch.py) alternated five pairs on a
+shared Linux host. Each run used a temporary instance, IPv6 loopback, four
+UDP workers, 64 shards, 32,768 population requests, 1,024 swarms, 200,000
+measured requests, one client and a window of 64.
+
+| Receive size | Requests/s in run order | Median |
+|---|---|---:|
+| 1 | 475617, 463615, 472262, 451064, 461477 | 463615 |
+| 8 | 463544, 468378, 456391, 447176, 450940 | 456391 |
+
+Size 8 was 1.56% below size 1 by median, and ranges overlap. Keep it opt-in.
+Before choosing another default, repeat on a real NIC and an independent
+load generator, varying workers, fan-in and burst size. Collect loss,
+p50/p99 response latency, CPU per accepted request, system calls and queue
+overruns. Confirm the batch path stayed active. Compare 1, 2, 4, 8 and 16
+with identical datasets, then test idle shutdown and partial batches.
+
+The [store-only tests](core-review.md) saw 16-worker medians of 24.07 million
+announces/s across dispersed swarms and 1.21 million/s on one hot swarm.
+The latter trails a single worker on that same swarm. Adding shards does
+not split one hash. Test owner queues only when measured contention justifies
+their extra copying, queueing and lifecycle complexity. For modern machines,
+sweep physical cores and SMT separately, then compare NUMA placement and
+cache traffic. Preserve portable builds. A fixed SIMD width or unconditional
+CPU affinity has no evidence here.
+
+## Verification and release sequence
+
+Use disposable data for integration checks. The existing deployment contains
+private state and is outside the test fixture. Run from the checkout.
+
+```sh
+zig version
+zig build check
+zig build test
+zig build example-embedded
+zig build bench-store
+zig build bench-hot-swarm
+zig build bench-sparse-family
+zig build bench-session-memory
+zig build -Doptimize=fast --prefix zig-out-fast install install-loadgen
+python3 -B bench/udp_batch.py
+```
+
+The final two commands target Linux. The default-profile commands exercise
+the package graph. The bench steps use optimized targets. Repeat the
+[WebUI tests](web-api.md) and native platform integrations separately. These
+commands specify validation steps and do not assert every platform has run.
+
+1. Pin the compiler and baseline revision. Preserve the config, database
+   backup and matching secrets through the documented backup procedure.
+   Verify restore in isolation. Record worker counts, limits and defaults.
+2. Exercise public/private separation, IPv4-mapped and native IPv6,
+   stale replacement, full scrape, concurrent policy replacement, queue
+   wraparound, storage failure, TLS reload and bounded shutdown. Validate
+   embedded mode with no listener or database. Confirm static console assets
+   are confined to management listeners.
+3. Stage with receive size 1. Monitor error rates, p99, queue depth, commit
+   latency, dropped stops, scope correctness, memory per session and restart
+   recovery. A single incorrect peer disclosure or count mismatch blocks
+   rollout irrespective of throughput.
+4. Evaluate one change at a time. Return batching to 1 and restart to undo
+   that experiment. For a code regression drain the service, deploy the
+   previous compatible binary and config, and verify state compatibility
+   before opening the database. Never run two writers against the same test
+   deployment for a performance comparison.

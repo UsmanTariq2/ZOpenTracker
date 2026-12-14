@@ -327,10 +327,10 @@ test "human output renders fields and nested lists without raw JSON" {
         .{ .mode = .human, .color = .never, .use_color = false },
     );
     defer std.testing.allocator.free(rendered);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "Generation: 4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "Users (1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "Name: alice") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "{\"ok\"") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "Generation: 4") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "Users (1)") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "Name: alice") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "{\"ok\"") == null);
 }
 
 test "json output remains byte-for-byte stable" {

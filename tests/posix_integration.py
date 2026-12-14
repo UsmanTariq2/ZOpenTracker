@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import struct
+import sys
 import subprocess
 import tempfile
 import time
@@ -139,6 +140,28 @@ def udp_connect(client: socket.socket, port: int, transaction: int) -> int:
     return connection_id
 
 
+def check_udp_burst(port: int) -> None:
+    # Interleave different source sockets, a truncated frame and valid BEP 15
+    # connects. Replies can arrive out of order across the four workers.
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as a, socket.socket(
+        socket.AF_INET, socket.SOCK_DGRAM
+    ) as b:
+        for i in range(64):
+            client = (a, b)[i % 2]
+            target = endpoint(client.family, port)
+            if i == 16:
+                client.sendto(struct.pack(">QII", PROTOCOL_ID, 0, 999) + bytes(4096), target)
+            client.sendto(struct.pack(">QII", PROTOCOL_ID, 0, i), target)
+        for parity, client in enumerate((a, b)):
+            client.settimeout(2)
+            seen = set()
+            for _ in range(32):
+                action, transaction, _ = struct.unpack(">IIQ", client.recv(2048))
+                assert action == 0
+                seen.add(transaction)
+            assert seen == set(range(parity, 64, 2)), seen
+
+
 def udp_announce(
     client: socket.socket,
     port: int,
@@ -241,7 +264,11 @@ def write_config(path: Path, mode: str, tracker_port: int, admin_port: int) -> N
                     "auto_register_public": True,
                 },
                 "private": {"enabled": False},
-                "udp": {"connection_slice_seconds": 60, "workers": 4},
+                "udp": {
+                    "connection_slice_seconds": 60,
+                    "workers": 4,
+                    "receive_batch_size": 8 if mode == "dual_stack" and sys.platform == "linux" else 1,
+                },
                 "admin": {
                     "enabled": True,
                     "bind": "::1",
@@ -305,6 +332,7 @@ def run_dual_stack(executable: Path, root: Path, tracker_port: int, admin_port: 
             check_http_family(socket.AF_INET6, tracker_port, 0x32)
             check_udp_family(socket.AF_INET, tracker_port, 0x33)
             check_udp_family(socket.AF_INET6, tracker_port, 0x34)
+            check_udp_burst(tracker_port)
             check_public_metrics_absent(tracker_port)
             stop_tracker(process, admin_port)
         finally:

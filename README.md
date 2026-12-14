@@ -1,21 +1,33 @@
 # ZOpenTracker
 
-ZOpenTracker is a small, high-throughput BitTorrent tracker written in Zig.
-It is the implementation of the architecture in `../docs/design/`.
+ZOpenTracker is a BitTorrent tracker for public and authenticated private
+swarms. Run it as a standalone service with a CLI and browser console, or
+embed its in-memory tracker in another Zig application.
 
-The current development baseline is Zig `0.17.0-dev.877+a3ae499dc`.
-ZOpenTracker has native Windows and POSIX socket backends. Windows and WSL2
-Linux have live integration coverage for dual-stack and IPv6-only TCP and UDP;
-the same live-kernel matrix is wired into Linux CI.
+Start with the [documentation index](docs/README.md),
+[architecture](docs/architecture.md) and
+[implementation and release guide](docs/implementation.md).
+
+| Goal | Entry point |
+| --- | --- |
+| Run a standalone service | [Getting started](docs/getting-started.md) and [administrator guide](docs/administrator-guide.md) |
+| Manage it from a browser or HTTP client | [Web console and management API](docs/web-api.md) |
+| Import a socket-free tracker | [Embedding guide](docs/embedding.md) and [runnable example](examples/embedded.zig) |
+| Evaluate performance | [Store measurements](docs/core-review.md) and [sampling implementation](docs/core-implementation.md) |
+
+## Build
+
+Use Zig `0.17.1`. The standalone build includes the browser assets and
+[vendored sources](THIRD_PARTY_NOTICES.md) for SQLite 3.55.0, Mbed TLS 4.3.0
+and TF-PSA-Crypto 1.3.0. The core-only `zopentracker-core` module uses Zig
+without these C dependencies. Run `zig build example-embedded` to exercise
+a typed announce and an HTTP scrape without starting a server.
 
 ```text
 zig build check
 zig build debug
 zig build release-small
 zig build release-fast
-zig build run -- init --data-dir tracker-data --admin-name admin
-zig build run -- check-config --config tracker-data/zopentracker.json
-zig build run -- --config tracker-data/zopentracker.json
 ```
 
 All three named profiles retain every tracker, SQLite, TLS, accounting, and
@@ -35,18 +47,14 @@ Pass a target normally to build another platform, for example:
 zig build -Dtarget=x86_64-linux-gnu debug release-small release-fast
 ```
 
-If Zig's default global cache is not writable, use the explicit workspace
-cache instead of changing the shell environment:
+If the default compiler cache is unavailable, point `ZIG_GLOBAL_CACHE_DIR`
+at a writable directory before running Zig.
 
-```text
-zig build --global-cache-dir ..\.zig-global-cache test
-zig build --global-cache-dir ..\.zig-global-cache
-```
-
-On Windows, the complete live integration gate is:
+On native Windows, run the integration and storage recovery suites.
 
 ```powershell
-zig build --global-cache-dir ..\.zig-global-cache windows-integration
+zig build windows-integration
+zig build windows-storage-fault
 ```
 
 The live suite covers dual-stack and IPv6-only TCP/UDP, TLS, authenticated
@@ -57,8 +65,10 @@ shutdown.
 On a native Linux host:
 
 ```text
-zig build posix-integration -Doptimize=ReleaseSafe
-zig build posix-overload -Doptimize=ReleaseSafe
+zig build posix-integration -Doptimize=safe
+zig build posix-tls -Doptimize=safe
+zig build posix-storage-fault -Doptimize=safe
+zig build posix-overload -Doptimize=safe
 ```
 
 Those suites additionally exercise partial-startup unwind, immediate same-port
@@ -76,7 +86,9 @@ python3 tests/transmission_interop.py \
 It creates real torrents and proves native-IPv6 HTTP and BEP 15 UDP announces.
 
 `udp.workers: 0` selects `min(logical CPUs, 8)`; explicit values from 1
-through 64 remain available. The cap comes from the matched WSL2 scaling
+through 64 remain available. Linux can opt into batched reception with
+`udp.receive_batch_size` from 1 to 16. The default is 1 on every platform.
+The worker cap comes from the matched WSL2 scaling
 report in `bench/results/2026-07-26-wsl-udp-comparison.md`.
 
 `network.tcp_workers: 0` selects
@@ -108,8 +120,8 @@ hiding is required. Neither mode exposes private peers or counts publicly.
 - Immediate IPv4-mapped normalization with family-correct compact responses.
 - Keyed power-of-two swarm shards.
 - Separate process-wide and per-swarm peer insertion caps.
-- Dense family-specific peer arrays which upgrade to endpoint→index hash maps
-  for constant-time mutation at large swarm sizes.
+- Logical sessions with bounded IPv4 and IPv6 endpoints, a tag index for
+  large swarms and compact peer sampling.
 - Public/private/denied swarm policy and SHA-256-indexed opaque passkeys.
 - Source-bound short-lived HMAC UDP connection IDs.
 - Per-source IPv4 `/24` and IPv6 `/64` token-bucket limits.
@@ -150,6 +162,12 @@ The files in `examples/import-v1/` are migration-validator fixtures only. They
 are not runtime policy or credential files.
 
 ## Operations
+
+Open `http://[::1]:9090/admin/` with the default loopback management
+configuration and enter the administrator token printed at initialization.
+For remote operation, use the configured TLS management listener. The
+public tracker port serves BitTorrent traffic. The [API guide](docs/web-api.md)
+explains authentication, paging, writes, retries and the browser build.
 
 Health, readiness, status, metrics, reload, and shutdown are authenticated
 management resources under `/admin/v1/*`. The CLI exposes them as:
@@ -233,10 +251,11 @@ not supported.
 The checksum-protected store benchmark is always built in ReleaseFast:
 
 ```text
-zig build --global-cache-dir ..\.zig-global-cache bench-store -- --operations 5000000
-zig build --global-cache-dir ..\.zig-global-cache bench-peer-set
-zig build --global-cache-dir ..\.zig-global-cache bench-hot-swarm
-zig build --global-cache-dir ..\.zig-global-cache windows-soak
+zig build bench-store -- --operations 5000000
+zig build bench-peer-set
+zig build bench-hot-swarm
+zig build bench-sparse-family
+zig build windows-soak
 ```
 
 Method and recorded results live in `bench/`. Store numbers do not substitute

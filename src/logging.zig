@@ -7,7 +7,7 @@ const Presentation = enum(u8) {
 };
 
 var presentation: std.atomic.Value(u8) = .init(
-    @intFromEnum(Presentation.structured),
+    @backingInt(Presentation.structured),
 );
 
 pub fn configure(human: bool, color: bool) void {
@@ -17,7 +17,7 @@ pub fn configure(human: bool, color: bool) void {
         .human_color
     else
         .human_plain;
-    presentation.store(@intFromEnum(selected), .release);
+    presentation.store(@backingInt(selected), .release);
 }
 
 pub fn err(comptime format: []const u8, args: anytype) void {
@@ -37,7 +37,7 @@ pub fn success(comptime format: []const u8, args: anytype) void {
 }
 
 pub fn debug(comptime format: []const u8, args: anytype) void {
-    if (@import("builtin").mode == .Debug)
+    if (@import("builtin").mode == .debug)
         write("debug", format, args);
 }
 
@@ -59,9 +59,9 @@ fn writeWithLevels(
     const message = std.fmt.bufPrint(&message_buffer, format, args) catch
         "log message exceeded fixed buffer";
     var line_buffer: [8192]u8 = undefined;
-    const selected: Presentation = @enumFromInt(
+    const selected: Presentation = @fromBackingInt(@intCast(
         presentation.load(.acquire),
-    );
+    ));
     const line = switch (selected) {
         .structured => render(&line_buffer, structured_level, message),
         .human_plain => renderHuman(
@@ -172,7 +172,7 @@ test "human logger output uses UTF-8 descriptions without JSON fields" {
         "\n✓  SUCCESS\n   ZOpenTracker is ready.\n\n",
         line,
     );
-    try std.testing.expect(std.mem.indexOf(u8, line, "\"level\"") == null);
+    try std.testing.expect(std.mem.find(u8, line, "\"level\"") == null);
 }
 
 test "colored human logger output uses true-color terminal sequences" {

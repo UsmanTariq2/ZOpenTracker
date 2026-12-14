@@ -114,7 +114,7 @@ test "announce response is compact bencode" {
     var output: [256]u8 = undefined;
     const encoded = try announce(&output, &result);
     try std.testing.expect(std.mem.startsWith(u8, encoded, "d8:completei1e"));
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "5:peers6:") != null);
+    try std.testing.expect(std.mem.find(u8, encoded, "5:peers6:") != null);
 }
 
 test "scrape hides absent entries" {
@@ -125,8 +125,8 @@ test "scrape hides absent entries" {
     };
     var output: [256]u8 = undefined;
     const encoded = try scrape(&output, &hashes, &stats);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, &hashes[0]) != null);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, &hashes[1]) == null);
+    try std.testing.expect(std.mem.find(u8, encoded, &hashes[0]) != null);
+    try std.testing.expect(std.mem.find(u8, encoded, &hashes[1]) == null);
 }
 
 test "full scrape entry is independently bounded" {
@@ -138,6 +138,6 @@ test "full scrape entry is independently bounded" {
         .downloaded = 3,
     });
     try std.testing.expect(std.mem.startsWith(u8, encoded, "20:"));
-    try std.testing.expect(std.mem.indexOf(u8, encoded, &hash) != null);
+    try std.testing.expect(std.mem.find(u8, encoded, &hash) != null);
     try std.testing.expect(std.mem.endsWith(u8, encoded, "10:incompletei2ee"));
 }

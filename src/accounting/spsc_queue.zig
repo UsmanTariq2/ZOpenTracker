@@ -11,10 +11,18 @@ pub const Queue = struct {
     allocator: std.mem.Allocator,
     slots: []observation.Observation,
     mask: usize,
-    write_position: std.atomic.Value(u64) = .init(0),
-    read_position: std.atomic.Value(u64) = .init(0),
-    producer_reserved: bool = false,
-    reserved_position: u64 = 0,
+    // Keep the producer's writes off the consumer's cache line. Each side
+    // refreshes its private bound only when it would otherwise stall.
+    producer: struct {
+        write_position: std.atomic.Value(u64) = .init(0),
+        cached_read: u64 = 0,
+        producer_reserved: bool = false,
+        reserved_position: u64 = 0,
+    } align(std.atomic.cache_line) = .{},
+    consumer: struct {
+        read_position: std.atomic.Value(u64) = .init(0),
+        cached_write: u64 = 0,
+    } align(std.atomic.cache_line) = .{},
 
     pub const Reservation = struct {
         queue: *Queue,
@@ -26,21 +34,21 @@ pub const Queue = struct {
             value: observation.Observation,
         ) void {
             std.debug.assert(self.active);
-            std.debug.assert(self.queue.producer_reserved);
-            std.debug.assert(self.queue.reserved_position == self.position);
+            std.debug.assert(self.queue.producer.producer_reserved);
+            std.debug.assert(self.queue.producer.reserved_position == self.position);
             const index = @as(usize, @intCast(self.position)) &
                 self.queue.mask;
             self.queue.slots[index] = value;
-            self.queue.producer_reserved = false;
+            self.queue.producer.producer_reserved = false;
             self.active = false;
-            self.queue.write_position.store(self.position +% 1, .release);
+            self.queue.producer.write_position.store(self.position +% 1, .release);
         }
 
         pub fn cancel(self: *Reservation) void {
             std.debug.assert(self.active);
-            std.debug.assert(self.queue.producer_reserved);
-            std.debug.assert(self.queue.reserved_position == self.position);
-            self.queue.producer_reserved = false;
+            std.debug.assert(self.queue.producer.producer_reserved);
+            std.debug.assert(self.queue.producer.reserved_position == self.position);
+            self.queue.producer.producer_reserved = false;
             self.active = false;
         }
     };
@@ -64,7 +72,7 @@ pub const Queue = struct {
     }
 
     pub fn deinit(self: *Queue) void {
-        std.debug.assert(!self.producer_reserved);
+        std.debug.assert(!self.producer.producer_reserved);
         self.allocator.free(self.slots);
         self.* = undefined;
     }
@@ -74,30 +82,36 @@ pub const Queue = struct {
     }
 
     pub fn reserve(self: *Queue) ?Reservation {
-        std.debug.assert(!self.producer_reserved);
-        const write = self.write_position.load(.monotonic);
-        const read = self.read_position.load(.acquire);
-        if (write -% read >= self.slots.len) return null;
-        self.producer_reserved = true;
-        self.reserved_position = write;
+        std.debug.assert(!self.producer.producer_reserved);
+        const write = self.producer.write_position.load(.monotonic);
+        if (write -% self.producer.cached_read >= self.slots.len) {
+            self.producer.cached_read = self.consumer.read_position.load(.acquire);
+            if (write -% self.producer.cached_read >= self.slots.len) return null;
+        }
+        self.producer.producer_reserved = true;
+        self.producer.reserved_position = write;
         return .{ .queue = self, .position = write };
     }
 
     pub fn pop(self: *Queue) ?observation.Observation {
-        const read = self.read_position.load(.monotonic);
-        const write = self.write_position.load(.acquire);
-        if (read == write) return null;
+        const read = self.consumer.read_position.load(.monotonic);
+        if (read == self.consumer.cached_write) {
+            self.consumer.cached_write = self.producer.write_position.load(.acquire);
+            if (read == self.consumer.cached_write) return null;
+        }
         const result = self.slots[
             @as(usize, @intCast(read)) & self.mask
         ];
-        self.read_position.store(read +% 1, .release);
+        self.consumer.read_position.store(read +% 1, .release);
         return result;
     }
 
     pub fn countApprox(self: *const Queue) usize {
-        const write = self.write_position.load(.acquire);
-        const read = self.read_position.load(.acquire);
-        return @intCast(write -% read);
+        // Read the consumer first so a concurrent drain cannot underflow.
+        // The producer may lap this snapshot while the observer is preempted.
+        const read = self.consumer.read_position.load(.acquire);
+        const write = self.producer.write_position.load(.acquire);
+        return @intCast(@min(write -% read, self.slots.len));
     }
 };
 
@@ -183,4 +197,26 @@ test "single producer and consumer preserve 100000 observations across wraparoun
     }
     producer.join();
     try std.testing.expectEqual(@as(usize, 0), queue.countApprox());
+}
+
+test "cached SPSC cursors cross u64 rollover and telemetry stays bounded" {
+    var q = try Queue.init(std.testing.allocator, 2);
+    defer q.deinit();
+    const end = std.math.maxInt(u64);
+    q.producer.write_position.store(end, .monotonic);
+    q.consumer.read_position.store(end, .monotonic);
+    q.producer.cached_read = end;
+    q.consumer.cached_write = end;
+    for (0..2) |i| {
+        var r = q.reserve().?;
+        r.publish(fixture(i));
+    }
+    try std.testing.expect(q.reserve() == null);
+    try std.testing.expectEqual(2, q.countApprox());
+    for (0..2) |i| try std.testing.expectEqual(i, q.pop().?.session_sequence);
+    try std.testing.expect(q.pop() == null);
+    try std.testing.expectEqual(0, q.countApprox());
+    // Simulate a stale read snapshot across more than a full ring.
+    q.producer.write_position.store(8, .monotonic);
+    try std.testing.expectEqual(q.capacity(), q.countApprox());
 }

@@ -2,6 +2,8 @@ const std = @import("std");
 const schema = @import("schema.zig");
 
 const sqlite = @import("sqlite");
+extern fn zot_bind_text(*sqlite.sqlite3_stmt, c_int, [*]const u8, c_int) c_int;
+extern fn zot_bind_blob(*sqlite.sqlite3_stmt, c_int, [*]const u8, c_int) c_int;
 
 pub const OpenMode = enum {
     create,
@@ -136,22 +138,20 @@ pub const Statement = struct {
     }
 
     pub fn bindText(self: *Statement, index: c_int, value: []const u8) !void {
-        if (sqlite.sqlite3_bind_text(
+        if (zot_bind_text(
             self.handle,
             index,
             value.ptr,
             @intCast(value.len),
-            sqlite.SQLITE_TRANSIENT,
         ) != sqlite.SQLITE_OK) return error.DatabaseBindFailed;
     }
 
     pub fn bindBlob(self: *Statement, index: c_int, value: []const u8) !void {
-        if (sqlite.sqlite3_bind_blob(
+        if (zot_bind_blob(
             self.handle,
             index,
             value.ptr,
             @intCast(value.len),
-            sqlite.SQLITE_TRANSIENT,
         ) != sqlite.SQLITE_OK) return error.DatabaseBindFailed;
     }
 
@@ -527,6 +527,11 @@ fn migrationSql(version: i64) ?[]const u8 {
         11 => schema.migration_11,
         else => null,
     };
+}
+
+test "linked SQLite version matches the pinned amalgamation" {
+    try std.testing.expectEqual(@as(c_int, 3_055_000), sqlite.sqlite3_libversion_number());
+    try std.testing.expectEqual(sqlite.SQLITE_VERSION_NUMBER, sqlite.sqlite3_libversion_number());
 }
 
 test "control store creates and verifies the complete schema" {

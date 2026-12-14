@@ -28,7 +28,7 @@ pub const Server = struct {
         const handle = c.zot_tls_server_create(
             certificate_chain_file,
             private_key_file,
-            @intFromEnum(minimum_version),
+            @backingInt(minimum_version),
             error_buffer,
             error_buffer.len,
         ) orelse return error.ConfigurationFailed;
@@ -307,8 +307,8 @@ pub fn generateSelfSigned(
     };
 }
 
-test "linked Mbed TLS version is the pinned LTS release" {
-    try std.testing.expectEqualStrings("Mbed TLS 4.1.1", version());
+test "linked Mbed TLS version is the pinned release" {
+    try std.testing.expectEqualStrings("Mbed TLS 4.3.0", version());
 }
 
 test "certificate lifecycle generates ECDSA PEM material with bounded inputs" {
@@ -410,7 +410,7 @@ test "certificate lifecycle encodes IPv4 and IPv6 identities as IP SANs" {
             &inspection_buffer,
             &error_buffer,
         );
-        try std.testing.expect(std.mem.indexOf(
+        try std.testing.expect(std.mem.find(
             u8,
             inspection,
             "iPAddress",

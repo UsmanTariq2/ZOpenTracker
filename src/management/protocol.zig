@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const paging = @import("page.zig");
+
 pub const max_header_bytes: usize = 16 * 1024;
 pub const max_body_bytes: usize = 64 * 1024;
 pub const max_request_bytes: usize = max_header_bytes + max_body_bytes;
@@ -18,6 +20,7 @@ pub const Method = enum {
 pub const Request = struct {
     method: Method,
     path: []const u8,
+    page: paging.Page = .{},
     authorization: ?[]const u8,
     idempotency_key: ?[]const u8,
     content_type_json: bool,
@@ -31,7 +34,7 @@ pub const HeaderState = struct {
 
 pub fn requiredLength(bytes: []const u8) !?HeaderState {
     if (bytes.len > max_request_bytes) return error.RequestTooLarge;
-    const marker = std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse {
+    const marker = std.mem.find(u8, bytes, "\r\n\r\n") orelse {
         if (bytes.len >= max_header_bytes) return error.HeadersTooLarge;
         return null;
     };
@@ -45,7 +48,7 @@ pub fn requiredLength(bytes: []const u8) !?HeaderState {
     while (lines.next()) |line| {
         count += 1;
         if (count > max_headers) return error.TooManyHeaders;
-        const separator = std.mem.indexOfScalar(u8, line, ':') orelse
+        const separator = std.mem.findScalar(u8, line, ':') orelse
             return error.MalformedHeader;
         const name = std.mem.trim(u8, line[0..separator], " \t");
         const value = std.mem.trim(u8, line[separator + 1 ..], " \t");
@@ -80,12 +83,12 @@ pub fn parse(bytes: []const u8) !Request {
     const request_line = lines.next() orelse return error.MalformedRequest;
     var pieces = std.mem.splitScalar(u8, request_line, ' ');
     const method_text = pieces.next() orelse return error.MalformedRequestLine;
-    const path = pieces.next() orelse return error.MalformedRequestLine;
+    const target = pieces.next() orelse return error.MalformedRequestLine;
     const version = pieces.next() orelse return error.MalformedRequestLine;
     if (pieces.next() != null or
         !std.mem.eql(u8, version, "HTTP/1.1") or
-        path.len == 0 or path[0] != '/' or
-        std.mem.indexOfAny(u8, path, "?#\r\n") != null)
+        target.len == 0 or target[0] != '/' or
+        std.mem.findAny(u8, target, "#\r\n") != null)
         return error.MalformedRequestLine;
     const method: Method = if (std.mem.eql(u8, method_text, "GET"))
         .get
@@ -100,12 +103,21 @@ pub fn parse(bytes: []const u8) !Request {
     else
         return error.MethodNotAllowed;
 
+    var path = target;
+    var page: paging.Page = .{};
+    if (std.mem.findScalar(u8, target, '?')) |pos| {
+        if (method != .get) return error.InvalidPage;
+        path = target[0..pos];
+        const resource = paging.Resource.fromPath(path) orelse return error.InvalidPage;
+        page = try paging.Page.parse(resource, target[pos + 1 ..]);
+    }
+
     var authorization: ?[]const u8 = null;
     var idempotency_key: ?[]const u8 = null;
     var content_type_json = false;
     var content_length: ?usize = null;
     while (lines.next()) |line| {
-        const separator = std.mem.indexOfScalar(u8, line, ':') orelse
+        const separator = std.mem.findScalar(u8, line, ':') orelse
             return error.MalformedHeader;
         const name = std.mem.trim(u8, line[0..separator], " \t");
         const value = std.mem.trim(u8, line[separator + 1 ..], " \t");
@@ -146,6 +158,7 @@ pub fn parse(bytes: []const u8) !Request {
     return .{
         .method = method,
         .path = path,
+        .page = page,
         .authorization = authorization,
         .idempotency_key = idempotency_key,
         .content_type_json = content_type_json,
@@ -218,4 +231,27 @@ test "parser rejects smuggling, ambiguity, and unbounded inputs" {
     );
     try std.testing.expect(bearerToken("Basic abc") == null);
     try std.testing.expect(bearerToken("Bearer short") == null);
+}
+
+test "only bounded list requests accept query parameters" {
+    const page = (try parse("GET /admin/v1/audit?limit=25&cursor=92 HTTP/1.1\r\n\r\n")).page;
+    try std.testing.expectEqual(25, page.limit);
+    try std.testing.expectEqual(92, page.id.?);
+    const settings = try parse("GET /admin/v1/settings?cursor=ratio.a1 HTTP/1.1\r\n\r\n");
+    try std.testing.expectEqualStrings("ratio.a1", settings.page.key);
+    for ([_][]const u8{
+        "GET /admin/v1/users?cursor=0",
+        "GET /admin/v1/users?cursor=9223372036854775808",
+        "GET /admin/v1/users?limit=101",
+        "GET /admin/v1/users?limit=2&limit=1",
+        "GET /admin/v1/users?token=123",
+        "GET /admin/v1/settings?cursor=foo%20",
+        "GET /admin/v1/status?limit=1",
+        "POST /admin/v1/users?limit=1",
+    }) |line| {
+        var buf: [128]u8 = undefined;
+        try std.testing.expectError(error.InvalidPage, parse(
+            try std.fmt.bufPrint(&buf, "{s} HTTP/1.1\r\n\r\n", .{line}),
+        ));
+    }
 }

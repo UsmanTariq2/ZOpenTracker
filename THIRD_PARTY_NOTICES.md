@@ -1,34 +1,126 @@
 # Third-party notices
 
-ZOpenTracker includes or is designed to include the following pinned source
-dependencies.
+## SQLite 3.55.0
 
-## SQLite 3.53.4
+[`vendor/sqlite-amalgamation-3550000`](vendor/sqlite-amalgamation-3550000)
+contains the SQLite implementation and headers from the
+[official amalgamation](https://sqlite.org/2026/sqlite-amalgamation-3550000.zip).
+SQLite is in the [public domain](https://sqlite.org/copyright.html).
 
-Source: `vendor/sqlite-amalgamation-3530400`
+Archive SHA3-256 `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214`.
 
-Official archive: `sqlite-amalgamation-3530400.zip`
+## Mbed TLS 4.3.0 and TF-PSA-Crypto 1.3.0
 
-SHA3-256:
-`628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e`
+The native TLS backend uses a source subset from the
+[official Mbed TLS release](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-4.3.0),
+including its bundled TF-PSA-Crypto release.
 
-SQLite is in the public domain. See <https://sqlite.org/copyright.html>.
+Archive SHA-256 for `mbedtls-4.3.0.tar.bz2` is
+`1c87cba094cb40f097ebe0eba440a74939b71dab4e1d0d566bc90749ff381d18`.
 
-## Mbed TLS 4.1.1 LTS
-
-Mbed TLS is selected for the native TLS implementation but is not yet copied
-into this source tree at this implementation phase.
-
-Official archive: `mbedtls-4.1.1.tar.bz2`
-
-SHA-256:
-`3359a349e23db3d5536fcee032ae7b2ecbfc08972fab643089b5cbf2a375c98c`
-
-The planned integration uses Mbed TLS under its Apache License 2.0 option.
-The upstream license is at
-<https://github.com/Mbed-TLS/mbedtls/blob/mbedtls-4.1.1/LICENSE>.
+ZOpenTracker uses the Apache License 2.0 option for
+[Mbed TLS](vendor/mbedtls-4.3.0/LICENSE) and
+[TF-PSA-Crypto](vendor/mbedtls-4.3.0/tf-psa-crypto/LICENSE).
+The included Everest and HACL sources retain the copyright notices of
+INRIA and Microsoft Corporation under Apache 2.0. Per-file notices are
+preserved in the upstream sources. Include the license texts and notices
+when distributing the standalone binary. See the
+[implementation guide](docs/implementation.md) for the verified source
+selection and refresh procedure.
 
 ## Project license
 
 The ZOpenTracker project's own license requires an explicit owner choice and
 has not been inferred from dependency licenses.
+
+## Preact 11.3.0
+
+The MIT License (MIT)
+
+Copyright (c) 2015-present Jason Miller
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## Winpthreads in the Windows GNU build
+
+Zig 0.17.1 provides the MinGW-w64 threading runtime. The following
+notices come from its pthread header and mutex implementation.
+
+```text
+/*
+   Copyright (c) 2011-2016 mingw-w64 project
+   Copyright (c) 2011, 2014 mingw-w64 project
+   Copyright (c) 2015 Intel Corporation
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of this software and associated documentation files (the "Software"),
+   to deal in the Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, sublicense,
+   and/or sell copies of the Software, and to permit persons to whom the
+   Software is furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+*/
+
+/*
+ * Parts of this library are derived by:
+ *
+ * Posix Threads library for Microsoft Windows
+ *
+ * Use at own risk, there is no implied warranty to this code.
+ * It uses undocumented features of Microsoft Windows that can change
+ * at any time in the future.
+ *
+ * (C) 2010 Lockless Inc.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without modification,
+ * are permitted provided that the following conditions are met:
+ *
+ *
+ *  * Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *  * Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *  * Neither the name of Lockless Inc. nor the names of its contributors may be
+ *    used to endorse or promote products derived from this software without
+ *    specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AN
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+ * INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+ * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+```

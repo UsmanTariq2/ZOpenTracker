@@ -4,7 +4,7 @@ const std = @import("std");
 /// Four fractional digits are retained exactly; floating point is never used.
 pub fn parseMultiplierBasisPoints(value: []const u8) !u32 {
     if (value.len == 0) return error.InvalidMultiplier;
-    const separator = std.mem.indexOfScalar(u8, value, '.');
+    const separator = std.mem.findScalar(u8, value, '.');
     const whole_text = if (separator) |index| value[0..index] else value;
     const fraction_text = if (separator) |index| value[index + 1 ..] else "";
     if (whole_text.len == 0) return error.InvalidMultiplier;
@@ -12,7 +12,7 @@ pub fn parseMultiplierBasisPoints(value: []const u8) !u32 {
         (fraction_text.len == 0 or fraction_text.len > 4))
         return error.InvalidMultiplier;
     if (separator) |index| {
-        if (std.mem.indexOfScalar(u8, value[index + 1 ..], '.') != null)
+        if (std.mem.findScalar(u8, value[index + 1 ..], '.') != null)
             return error.InvalidMultiplier;
     }
     for (whole_text) |byte| {
@@ -63,7 +63,7 @@ pub fn parseDurationSeconds(value: []const u8) !u64 {
 /// accepted, so management commands never depend on floating-point rounding.
 pub fn parseBonusMicropoints(value: []const u8) !i64 {
     if (value.len == 0) return error.InvalidBonusPoints;
-    const separator = std.mem.indexOfScalar(u8, value, '.');
+    const separator = std.mem.findScalar(u8, value, '.');
     const whole_text = if (separator) |index| value[0..index] else value;
     const fraction_text = if (separator) |index| value[index + 1 ..] else "";
     if (whole_text.len == 0) return error.InvalidBonusPoints;
@@ -71,7 +71,7 @@ pub fn parseBonusMicropoints(value: []const u8) !i64 {
         (fraction_text.len == 0 or fraction_text.len > 6))
         return error.InvalidBonusPoints;
     if (separator) |index| {
-        if (std.mem.indexOfScalar(u8, value[index + 1 ..], '.') != null)
+        if (std.mem.findScalar(u8, value[index + 1 ..], '.') != null)
             return error.InvalidBonusPoints;
     }
     for (whole_text) |byte| {

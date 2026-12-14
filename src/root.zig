@@ -1,3 +1,4 @@
+pub const embedded = @import("embedded.zig");
 pub const types = @import("types.zig");
 pub const version = @import("version.zig");
 pub const logging = @import("logging.zig");
@@ -42,6 +43,7 @@ pub const control_schema = @import("storage/schema.zig");
 pub const tls = @import("tls/mbedtls.zig");
 
 test {
+    _ = embedded;
     _ = types;
     _ = version;
     _ = logging;

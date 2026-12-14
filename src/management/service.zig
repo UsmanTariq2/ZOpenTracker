@@ -5,6 +5,56 @@ const policy = @import("../core/policy.zig");
 const control_store = @import("../storage/control_store.zig");
 const accounting_arithmetic = @import("../accounting/arithmetic.zig");
 
+const paging = @import("page.zig");
+
+/// Step one extra row before returning a continuation. Never retain a pointer
+/// to SQLite text after the next step, and reserve space for a full final row.
+const PageRows = struct {
+    left: u8,
+    last_id: i64 = 0,
+    last_key: [64]u8 = undefined,
+    key_len: usize = 0,
+    more: bool = false,
+
+    fn init(query: *control_store.Statement, page: paging.Page, order: enum { ascending, descending, settings }) !PageRows {
+        switch (order) {
+            .ascending => try query.bindInt(1, page.id orelse 0),
+            .descending => try query.bindInt(1, if (page.id) |id| id - 1 else std.math.maxInt(i64)),
+            .settings => try query.bindText(1, page.key),
+        }
+        try query.bindInt(2, @as(i64, page.limit) + 1);
+        return .{ .left = page.limit };
+    }
+
+    fn next(self: *PageRows, query: *control_store.Statement, writer: *std.Io.Writer, comptime settings: bool) !bool {
+        if (try query.step() != .row) return false;
+        if (self.left == 0 or ((self.last_id != 0 or self.key_len != 0) and writer.unusedCapacityLen() < 4096)) {
+            self.more = true;
+            return false;
+        }
+        self.left -= 1;
+        if (settings) {
+            const key = try query.columnText(0);
+            if (key.len > self.last_key.len) return error.InvalidSetting;
+            @memcpy(self.last_key[0..key.len], key);
+            self.key_len = key.len;
+        } else self.last_id = query.columnInt(0);
+        return true;
+    }
+
+    fn finish(self: *const PageRows, writer: *std.Io.Writer) !void {
+        try writer.writeAll("],\"next_cursor\":");
+        if (!self.more) {
+            try writer.writeAll("null");
+        } else if (self.key_len != 0) {
+            try std.json.Stringify.value(self.last_key[0..self.key_len], .{}, writer);
+        } else {
+            try writer.print("\"{d}\"", .{self.last_id});
+        }
+        try writer.writeByte('}');
+    }
+};
+
 pub const AdminPrincipal = struct {
     admin_id: i64,
     token_id: i64,
@@ -372,19 +422,47 @@ pub const Service = struct {
         };
     }
 
+    pub fn listPage(self: *Service, resource: paging.Resource, page: paging.Page, output: []u8) ![]const u8 {
+        if (page.limit == 0 or page.limit > 100 or (page.id orelse 1) < 1 or
+            (resource == .settings and page.id != null) or
+            (resource != .settings and page.key.len != 0) or page.key.len > 64)
+            return error.InvalidPage;
+        return switch (resource) {
+            .admins => self.listAdminsPage(page, output),
+            .@"admin-tokens" => self.listAdminTokensPage(page, output),
+            .users => self.listUsersPage(page, output),
+            .@"user-passkeys" => self.listPasskeysPage(page, output),
+            .groups => self.listGroupsPage(page, output),
+            .settings => self.listSettingsPage(page, output),
+            .audit => self.listAuditPage(page, output),
+            .torrents => self.listTorrentsPage(page, output),
+            .bans => self.listBansPage(page, output),
+            .@"client-rules" => self.listClientRulesPage(page, output),
+            .anomalies => self.listAnomaliesPage(page, output),
+            .@"held-credits" => self.listHeldCreditsPage(page, output),
+            .@"accounting/sessions" => self.listAccountingSessionsPage(page, output),
+            .@"accounting/snatches" => self.listAccountingSnatchesPage(page, output),
+        };
+    }
+
     pub fn listAdmins(self: *Service, output: []u8) ![]const u8 {
+        return self.listAdminsPage(.{}, output);
+    }
+
+    fn listAdminsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT id,name,enabled,created_at,last_seen_at " ++
-                "FROM admins ORDER BY id LIMIT 100;",
+                "FROM admins WHERE id>?1 ORDER BY id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"admins\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -408,24 +486,29 @@ pub const Service = struct {
             else
                 try writer.print("{d}}}", .{query.columnInt(4)});
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
     pub fn listAdminTokens(self: *Service, output: []u8) ![]const u8 {
+        return self.listAdminTokensPage(.{}, output);
+    }
+
+    fn listAdminTokensPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT t.id,a.id,a.name,t.created_at,t.expires_at," ++
                 "t.revoked_at,t.label FROM admin_tokens t " ++
-                "JOIN admins a ON a.id=t.admin_id ORDER BY t.id LIMIT 100;",
+                "JOIN admins a ON a.id=t.admin_id WHERE t.id>?1 ORDER BY t.id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"tokens\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -461,7 +544,7 @@ pub const Service = struct {
                 );
             try writer.writeByte('}');
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -1224,6 +1307,10 @@ pub const Service = struct {
     }
 
     pub fn listPasskeys(self: *Service, output: []u8) ![]const u8 {
+        return self.listPasskeysPage(.{}, output);
+    }
+
+    fn listPasskeysPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -1231,13 +1318,14 @@ pub const Service = struct {
             "SELECT c.id,u.id,u.name,c.scope,c.created_at,c.not_before," ++
                 "c.expires_at,c.revoked_at,c.label " ++
                 "FROM tracker_credentials c JOIN users u ON u.id=c.user_id " ++
-                "ORDER BY c.id LIMIT 100;",
+                "WHERE c.id>?1 ORDER BY c.id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"credentials\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -1278,7 +1366,7 @@ pub const Service = struct {
                 );
             try writer.writeByte('}');
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -1621,18 +1709,23 @@ pub const Service = struct {
     }
 
     pub fn listUsers(self: *Service, output: []u8) ![]const u8 {
+        return self.listUsersPage(.{}, output);
+    }
+
+    fn listUsersPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT id,name,state,created_at FROM users " ++
-                "ORDER BY id LIMIT 100;",
+                "WHERE id>?1 ORDER BY id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"users\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -1649,7 +1742,7 @@ pub const Service = struct {
                 .{ try query.columnText(2), query.columnInt(3) },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -2144,6 +2237,10 @@ pub const Service = struct {
     }
 
     pub fn listAnomalies(self: *Service, output: []u8) ![]const u8 {
+        return self.listAnomaliesPage(.{}, output);
+    }
+
+    fn listAnomaliesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -2154,13 +2251,14 @@ pub const Service = struct {
                 "FROM anomalies a JOIN users u ON u.id=a.user_id " ++
                 "LEFT JOIN anomaly_score_contributions c " ++
                 "ON c.anomaly_id=a.id LEFT JOIN user_anomaly_scores s " ++
-                "ON s.user_id=a.user_id ORDER BY a.id DESC LIMIT 100;",
+                "ON s.user_id=a.user_id WHERE a.id<=?1 ORDER BY a.id DESC LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .descending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"anomalies\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -2193,7 +2291,7 @@ pub const Service = struct {
                 },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -2282,6 +2380,10 @@ pub const Service = struct {
     }
 
     pub fn listHeldCredits(self: *Service, output: []u8) ![]const u8 {
+        return self.listHeldCreditsPage(.{}, output);
+    }
+
+    fn listHeldCreditsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -2290,13 +2392,14 @@ pub const Service = struct {
                 "h.policy_generation,h.held_at,h.state,h.restored_at," ++
                 "h.restoration_adjustment_id,h.reason " ++
                 "FROM held_credits h JOIN users u ON u.id=h.user_id " ++
-                "ORDER BY h.id DESC LIMIT 100;",
+                "WHERE h.id<=?1 ORDER BY h.id DESC LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .descending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"held_credits\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -2340,7 +2443,7 @@ pub const Service = struct {
                 });
             try writer.writeByte('}');
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -4921,6 +5024,10 @@ pub const Service = struct {
         self: *Service,
         output: []u8,
     ) ![]const u8 {
+        return self.listAccountingSessionsPage(.{}, output);
+    }
+
+    fn listAccountingSessionsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -4932,13 +5039,14 @@ pub const Service = struct {
                 "s.session_incarnation " ++
                 "FROM accounting_sessions s JOIN users u ON u.id=s.user_id " ++
                 "JOIN torrents t ON t.id=s.torrent_id " ++
-                "ORDER BY s.id DESC LIMIT 100;",
+                "WHERE s.id<=?1 ORDER BY s.id DESC LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .descending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"sessions\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             const hash = try query.columnBlob(4);
             if (hash.len != 20) return error.InvalidTorrentRecord;
             if (!first) try writer.writeByte(',');
@@ -4979,7 +5087,7 @@ pub const Service = struct {
                 },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -4987,6 +5095,10 @@ pub const Service = struct {
         self: *Service,
         output: []u8,
     ) ![]const u8 {
+        return self.listAccountingSnatchesPage(.{}, output);
+    }
+
+    fn listAccountingSnatchesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -4999,13 +5111,14 @@ pub const Service = struct {
                 "n.allowed_active_violations " ++
                 "FROM snatches n JOIN users u ON u.id=n.user_id " ++
                 "JOIN torrents t ON t.id=n.torrent_id " ++
-                "ORDER BY n.id DESC LIMIT 100;",
+                "WHERE n.id<=?1 ORDER BY n.id DESC LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .descending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"snatches\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             const hash = try query.columnBlob(4);
             if (hash.len != 20) return error.InvalidTorrentRecord;
             if (!first) try writer.writeByte(',');
@@ -5048,7 +5161,7 @@ pub const Service = struct {
                 .{ query.columnInt(14), query.columnInt(15) },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -5452,18 +5565,23 @@ pub const Service = struct {
     }
 
     pub fn listGroups(self: *Service, output: []u8) ![]const u8 {
+        return self.listGroupsPage(.{}, output);
+    }
+
+    fn listGroupsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT id,name,hot_slot FROM tracker_groups " ++
-                "WHERE enabled=1 ORDER BY id LIMIT 100;",
+                "WHERE enabled=1 AND id>?1 ORDER BY id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"groups\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print("{{\"id\":{d},\"name\":", .{query.columnInt(0)});
@@ -5474,23 +5592,28 @@ pub const Service = struct {
             );
             try writer.print(",\"slot\":{d}}}", .{query.columnInt(2)});
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
     pub fn listSettings(self: *Service, output: []u8) ![]const u8 {
+        return self.listSettingsPage(.{}, output);
+    }
+
+    fn listSettingsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT key,value,generation,updated_at FROM settings " ++
-                "WHERE key<>'control.generation' ORDER BY key LIMIT 100;",
+                "WHERE key<>'control.generation' AND key>?1 ORDER BY key LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .settings);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"settings\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, true)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.writeAll("{\"key\":");
@@ -5510,11 +5633,15 @@ pub const Service = struct {
                 .{ query.columnInt(2), query.columnInt(3) },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
     pub fn listAudit(self: *Service, output: []u8) ![]const u8 {
+        return self.listAuditPage(.{}, output);
+    }
+
+    fn listAuditPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -5524,13 +5651,14 @@ pub const Service = struct {
                 "l.request_id,l.remote_fingerprint,l.success," ++
                 "l.detail_json FROM audit_log l " ++
                 "LEFT JOIN admins a ON a.id=l.admin_id " ++
-                "ORDER BY l.id DESC LIMIT 100;",
+                "WHERE l.id<=?1 ORDER BY l.id DESC LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .descending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"events\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -5608,7 +5736,7 @@ pub const Service = struct {
                 },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -6031,6 +6159,10 @@ pub const Service = struct {
     }
 
     pub fn listTorrents(self: *Service, output: []u8) ![]const u8 {
+        return self.listTorrentsPage(.{}, output);
+    }
+
+    fn listTorrentsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
@@ -6043,13 +6175,14 @@ pub const Service = struct {
                 "FROM torrents t LEFT JOIN torrent_seed_policies tsp " ++
                 "ON tsp.torrent_id=t.id LEFT JOIN seed_policies sp " ++
                 "ON sp.id=tsp.policy_id AND sp.enabled=1 " ++
-                "ORDER BY t.id LIMIT 100;",
+                "WHERE t.id>?1 ORDER BY t.id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"torrents\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             const hash = try query.columnBlob(1);
             if (hash.len != 20) return error.InvalidTorrentRecord;
             if (!first) try writer.writeByte(',');
@@ -6092,7 +6225,7 @@ pub const Service = struct {
                 );
             }
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -6734,19 +6867,24 @@ pub const Service = struct {
     }
 
     pub fn listBans(self: *Service, output: []u8) ![]const u8 {
+        return self.listBansPage(.{}, output);
+    }
+
+    fn listBansPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT id,subject_type,subject_value,starts_at,expires_at," ++
                 "enabled,reason,created_by,created_at FROM bans " ++
-                "ORDER BY id LIMIT 100;",
+                "WHERE id>?1 ORDER BY id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"bans\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             const kind = std.meta.stringToEnum(
@@ -6784,7 +6922,7 @@ pub const Service = struct {
                 .{ query.columnInt(7), query.columnInt(8) },
             );
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -6936,19 +7074,24 @@ pub const Service = struct {
     }
 
     pub fn listClientRules(self: *Service, output: []u8) ![]const u8 {
+        return self.listClientRulesPage(.{}, output);
+    }
+
+    fn listClientRulesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         var query = try self.store.database.prepare(
             self.allocator,
             "SELECT id,action,peer_id_prefix,user_agent_pattern," ++
                 "starts_at,expires_at,reason FROM client_rules " ++
-                "ORDER BY id LIMIT 100;",
+                "WHERE id>?1 ORDER BY id LIMIT ?2;",
         );
         defer query.finalize();
+        var rows = try PageRows.init(&query, page, .ascending);
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"client_rules\":[");
         var first = true;
-        while (try query.step() == .row) {
+        while (try rows.next(&query, &writer, false)) {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -6993,7 +7136,7 @@ pub const Service = struct {
             );
             try writer.writeByte('}');
         }
-        try writer.writeAll("],\"next_cursor\":null}");
+        try rows.finish(&writer);
         return writer.buffered();
     }
 
@@ -8287,7 +8430,7 @@ test "administrator creation is secret-safe and prevents total disablement" {
     );
     defer created.deinit();
     const marker = "\"value\":\"";
-    const token_start = (std.mem.indexOf(u8, created.json, marker) orelse
+    const token_start = (std.mem.find(u8, created.json, marker) orelse
         return error.MissingOneTimeAdminToken) + marker.len;
     try std.testing.expect(created.json.len >= token_start + 64);
     var operator_raw: [64]u8 = undefined;
@@ -8300,11 +8443,11 @@ test "administrator creation is secret-safe and prevents total disablement" {
             "WHERE request_id='admin-add-operator';",
     );
     defer std.testing.allocator.free(stored);
-    try std.testing.expect(std.mem.indexOf(u8, stored, "value") == null);
+    try std.testing.expect(std.mem.find(u8, stored, "value") == null);
     var listed_buffer: [4096]u8 = undefined;
     const listed = try service.listAdminTokens(&listed_buffer);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "digest") == null);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "value") == null);
+    try std.testing.expect(std.mem.find(u8, listed, "digest") == null);
+    try std.testing.expect(std.mem.find(u8, listed, "value") == null);
 
     var disabled = try service.setAdminState(
         principal,
@@ -8347,7 +8490,7 @@ test "administrator creation is secret-safe and prevents total disablement" {
         207,
     );
     defer issued.deinit();
-    const issued_start = (std.mem.indexOf(u8, issued.json, marker) orelse
+    const issued_start = (std.mem.find(u8, issued.json, marker) orelse
         return error.MissingOneTimeAdminToken) + marker.len;
     var issued_raw: [64]u8 = undefined;
     @memcpy(&issued_raw, issued.json[issued_start..][0..64]);
@@ -8374,7 +8517,7 @@ test "administrator creation is secret-safe and prevents total disablement" {
         211,
     );
     defer rotated.deinit();
-    const rotated_start = (std.mem.indexOf(u8, rotated.json, marker) orelse
+    const rotated_start = (std.mem.find(u8, rotated.json, marker) orelse
         return error.MissingOneTimeAdminToken) + marker.len;
     var rotated_raw: [64]u8 = undefined;
     @memcpy(&rotated_raw, rotated.json[rotated_start..][0..64]);
@@ -8543,12 +8686,12 @@ test "ban and client-rule mutations are canonical transactional and publishable"
     );
     var list_buffer: [8192]u8 = undefined;
     const listed = try service.listBans(&list_buffer);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         listed,
         "\"subject_type\":\"prefix\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         listed,
         "\"subject\":\"192.0.2.0/24\"",
@@ -8568,12 +8711,12 @@ test "ban and client-rule mutations are canonical transactional and publishable"
     defer rule.deinit();
     var rule_list_buffer: [8192]u8 = undefined;
     const rules = try service.listClientRules(&rule_list_buffer);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         rules,
         "\"peer_id_prefix_hex\":\"2d5858\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         rules,
         "\"user_agent_pattern\":\"blocked client\"",
@@ -8741,7 +8884,7 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
     );
     defer created.deinit();
     try std.testing.expectEqual(@as(u16, 201), created.status);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         created.json,
         "\"http_passkey\":\"",
@@ -8777,7 +8920,7 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
     );
     var audit_output: [4096]u8 = undefined;
     const audit = try service.listAudit(&audit_output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         audit,
         "\"remote_source_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
@@ -8788,7 +8931,7 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
             "WHERE request_id='request-user-alice';",
     );
     defer std.testing.allocator.free(stored_response);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         stored_response,
         "passkey",
@@ -8804,7 +8947,7 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
     );
     defer replay.deinit();
     try std.testing.expect(replay.replayed);
-    try std.testing.expect(std.mem.indexOf(u8, replay.json, "passkey") == null);
+    try std.testing.expect(std.mem.find(u8, replay.json, "passkey") == null);
     try std.testing.expectEqual(
         @as(i64, 1),
         try store.database.queryInt(
@@ -9084,7 +9227,7 @@ test "torrent policy mutations publish complete cache state" {
     );
     var output: [4096]u8 = undefined;
     const listed = try service.listTorrents(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         listed,
         "\"allowed_active_violations\":2",
@@ -9098,12 +9241,12 @@ test "torrent policy mutations publish complete cache state" {
         .{},
     );
     defer parsed_shown.deinit();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"configured_access\":\"private\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"groups\":[{\"id\":1,\"name\":\"members\"}]",
@@ -9126,7 +9269,7 @@ test "torrent policy mutations publish complete cache state" {
         209,
     );
     defer removed.deinit();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         removed.json,
         "\"enabled\":false",
@@ -9168,7 +9311,7 @@ test "torrent policy mutations publish complete cache state" {
         .{},
     );
     defer parsed_removed.deinit();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown_removed,
         "\"enabled\":false",
@@ -9232,7 +9375,7 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
         300,
     );
     defer rotated.deinit();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         rotated.json,
         "\"passkey\":\"",
@@ -9251,7 +9394,7 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
             "WHERE request_id='rotation-passkey';",
     );
     defer std.testing.allocator.free(stored);
-    try std.testing.expect(std.mem.indexOf(u8, stored, "passkey") == null);
+    try std.testing.expect(std.mem.find(u8, stored, "passkey") == null);
     const newest_id = try store.database.queryInt(
         std.testing.allocator,
         "SELECT max(id) FROM tracker_credentials;",
@@ -9286,8 +9429,8 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     );
     var output: [4096]u8 = undefined;
     const listed = try service.listPasskeys(&output);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "digest") == null);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "passkey") == null);
+    try std.testing.expect(std.mem.find(u8, listed, "digest") == null);
+    try std.testing.expect(std.mem.find(u8, listed, "passkey") == null);
     try std.testing.expectEqual(
         @as(i64, 1),
         try store.database.queryInt(
@@ -9399,12 +9542,12 @@ test "dynamic settings are bounded, versioned, and snapshot-published" {
     );
     var audit_output: [4096]u8 = undefined;
     const audit = try service.listAudit(&audit_output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         audit,
         "\"operation\":\"setting.set\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         audit,
         "\"admin_token_id\":1",
@@ -9461,18 +9604,18 @@ test "accounting reads expose exact ratios and bounded durable history" {
     };
     var output: [16 * 1024]u8 = undefined;
     const user = try service.showUserAccounting("Alice Example", &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         user,
         "\"credited_uploaded\":75",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         user,
         "\"ratio\":{\"unlimited\":true,\"numerator\":75,\"denominator\":0}",
     ) != null);
     const torrent = try service.showTorrentAccounting("1", &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         torrent,
         "\"active_sessions\":1",
@@ -9482,31 +9625,31 @@ test "accounting reads expose exact ratios and bounded durable history" {
         "1",
         &output,
     );
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         pair,
         "\"last_activity_at\":200",
     ) != null);
     const sessions = try service.listAccountingSessions(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         sessions,
         "\"session_incarnation\":3",
     ) != null);
     const snatches = try service.listAccountingSnatches(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         snatches,
         "\"obligation_state\":\"open\"",
     ) != null);
     const reconciliation = try service.reconcileAccounting(0, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciliation,
         "\"consistent\":true",
     ) != null);
     const pending = try service.reconcileAccounting(1, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         pending,
         "\"consistent\":false",
@@ -9518,12 +9661,12 @@ test "accounting reads expose exact ratios and bounded durable history" {
             ") VALUES('stopped_cleanup_unpersisted',1,2,2,'{}','open');",
     );
     const known_loss = try service.reconcileAccounting(0, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         known_loss,
         "\"consistent\":false",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         known_loss,
         "\"stopped_cleanup_losses\":2",
@@ -9583,7 +9726,7 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
         200,
     );
     defer response.deinit();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         response.json,
         "\"upload_credit_delta\":25",
@@ -9641,12 +9784,12 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
 
     var output: [4096]u8 = undefined;
     const reconciled = try service.reconcileAccounting(0, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"consistent\":true",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"adjustment_rows\":1",
@@ -9776,23 +9919,23 @@ test "bonus adjustments and redemption are durable idempotent and reconcilable" 
     );
     var output: [4096]u8 = undefined;
     const shown = try service.showBonus("Alice", &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"current_micropoints\":500000",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"spent_micropoints\":1000000",
     ) != null);
     const reconciled = try service.reconcileAccounting(0, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"consistent\":true",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"bonus_rows\":3",
@@ -9887,7 +10030,7 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
     try std.testing.expect(replay.replayed);
     var policy_output: [4096]u8 = undefined;
     const shown_policy = try service.showBonusPolicy(&policy_output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown_policy,
         "\"micropoints_per_seed_hour\":3600000",
@@ -9956,7 +10099,7 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
     const repeated = try service.evaluateBonusAccrual(256, 2001, 0);
     try std.testing.expectEqual(@as(usize, 0), repeated.examined);
     const reconciled = try service.reconcileAccounting(0, &policy_output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"consistent\":true",
@@ -10021,12 +10164,12 @@ test "principal limits are audited idempotent published and clearable" {
     try std.testing.expect(replay.replayed);
     var output: [4096]u8 = undefined;
     const shown = try service.showPrincipalLimits("Alice", &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"scope\":\"user\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"request_burst\":20",
@@ -10047,7 +10190,7 @@ test "principal limits are audited idempotent published and clearable" {
     );
     defer cleared.deinit();
     const inherited = try service.showPrincipalLimits("Alice", &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         inherited,
         "\"scope\":\"default\"",
@@ -10137,12 +10280,12 @@ test "anomaly policy is validated audited and idempotent" {
 
     var output: [4096]u8 = undefined;
     const shown = try service.showAnomalyPolicy(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"maximum_upload_bytes_per_second\":1000000000",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"retention_seconds\":2592000",
@@ -10328,12 +10471,12 @@ test "heuristic policy management is complete audited and idempotent" {
     defer kind.deinit();
     var output: [32 * 1024]u8 = undefined;
     const shown = try service.showHeuristicPolicy(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"enabled\":true",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"kind\":\"counter_reset\",\"enabled\":true,\"points\":10",
@@ -10408,13 +10551,13 @@ test "anomaly review lifecycle is bounded audited and idempotent" {
 
     var output: [64 * 1024]u8 = undefined;
     const listed = try service.listAnomalies(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         listed,
         "\"kind\":\"counter_reset\"",
     ) != null);
     const shown = try service.showAnomaly(1, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"evidence\":{\"sequence\":7}",
@@ -10534,7 +10677,7 @@ test "held upload credit restoration is exact audited and reconcilable" {
 
     var output: [64 * 1024]u8 = undefined;
     const listed = try service.listHeldCredits(&output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         listed,
         "\"amount\":200",
@@ -10586,7 +10729,7 @@ test "held upload credit restoration is exact audited and reconcilable" {
         ),
     );
     const reconciled = try service.reconcileAccounting(0, &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"consistent\":true",
@@ -10660,7 +10803,7 @@ test "reachability failures coalesce without retaining a source address" {
         "{\"detail\":\"tcp_connect_failed\"}",
         evidence,
     );
-    try std.testing.expect(std.mem.indexOf(u8, evidence, "2001") == null);
+    try std.testing.expect(std.mem.find(u8, evidence, "2001") == null);
     const evaluation = try service.evaluateHeuristicResponses(256, 256, 120);
     try std.testing.expectEqual(@as(usize, 1), evaluation.anomalies_examined);
     try std.testing.expectEqual(@as(usize, 0), evaluation.response_transitions);
@@ -10764,12 +10907,12 @@ test "ratio policy evaluator honors grace exact boundary and idempotent recovery
     defer set.deinit();
     var output: [4096]u8 = undefined;
     const shown = try service.showRatioPolicy("Alice", &output);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"scope\":\"user\"",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         shown,
         "\"minimum_ratio_bp\":7500",

@@ -94,6 +94,8 @@ pub const Preview = enum {
 };
 
 pub const ActivityInspection = struct {
+    // A newly inserted session starts visible.
+    visible: bool = true,
     preview: Preview,
     owner_id: u64 = 0,
     seeder_before: ?bool = null,
@@ -120,6 +122,8 @@ pub const SessionSet = struct {
     seed_count: u32 = 0,
     visible_count: usize = 0,
     endpoint_count: usize = 0,
+    // Includes hidden and non-publishable addresses, just like endpoint_count.
+    ipv6_endpoint_count: usize = 0,
     expiry_session_cursor: usize = 0,
     expiry_endpoint_cursor: usize = 0,
     next_incarnation: u64 = 1,
@@ -139,6 +143,16 @@ pub const SessionSet = struct {
 
     pub fn endpointCount(self: *const SessionSet) usize {
         return self.endpoint_count;
+    }
+
+    fn retainEndpoint(self: *SessionSet, address: types.IpAddress) void {
+        self.endpoint_count += 1;
+        self.ipv6_endpoint_count += @intFromBool(address == .v6);
+    }
+
+    fn releaseEndpoint(self: *SessionSet, address: types.IpAddress) void {
+        self.endpoint_count -= 1;
+        self.ipv6_endpoint_count -= @intFromBool(address == .v6);
     }
 
     pub fn visibleCount(self: *const SessionSet) usize {
@@ -186,25 +200,13 @@ pub const SessionSet = struct {
         max_endpoints: usize,
         max_per_family: usize,
     ) Preview {
-        const record_index = self.findIndex(tag) orelse
-            return .insert_session;
-        const record = &self.records.items[record_index];
-        for (0..record.endpoint_count) |i| {
-            if (endpointAt(record, i).address.eql(address))
-                return .renewal;
-        }
-        if (record.endpoint_count < max_endpoints and
-            familyCount(record, address.family()) < max_per_family)
-            return .insert_endpoint;
-        return if (findReplacement(
-            record,
-            address.family(),
+        return self.inspectUpsertWithLimits(
+            tag,
+            address,
             replace_before_seconds,
+            max_endpoints,
             max_per_family,
-        ) != null)
-            .replace_stale_endpoint
-        else
-            .session_only_renewal;
+        ).preview;
     }
 
     pub fn inspectUpsertWithLimits(
@@ -215,36 +217,36 @@ pub const SessionSet = struct {
         max_endpoints: usize,
         max_per_family: usize,
     ) ActivityInspection {
-        const preview = self.previewUpsertWithLimits(
-            tag,
-            address,
-            replace_before_seconds,
-            max_endpoints,
-            max_per_family,
-        );
         const record_index = self.findIndex(tag) orelse
-            return .{ .preview = preview };
+            return .{ .preview = .insert_session };
         const record = &self.records.items[record_index];
-        const replacement = if (preview == .replace_stale_endpoint)
-            findReplacement(
-                record,
-                address.family(),
-                replace_before_seconds,
-                max_per_family,
-            )
-        else
-            null;
-        return .{
-            .preview = preview,
+        var inspection: ActivityInspection = .{
+            .preview = .renewal,
+            .visible = record.visible,
             .owner_id = record.owner_id,
             .seeder_before = record.seeder,
             .endpoint_count = record.endpoint_count,
             .last_seen_seconds = record.last_seen_seconds,
-            .replaced_address = if (replacement) |index_value|
-                endpointAt(record, index_value).address
-            else
-                null,
         };
+        for (0..record.endpoint_count) |i| {
+            if (endpointAt(record, i).address.eql(address)) return inspection;
+        }
+        if (record.endpoint_count < max_endpoints and
+            familyCount(record, address.family()) < max_per_family)
+        {
+            inspection.preview = .insert_endpoint;
+        } else if (findReplacement(
+            record,
+            address.family(),
+            replace_before_seconds,
+            max_per_family,
+        )) |index_value| {
+            inspection.preview = .replace_stale_endpoint;
+            inspection.replaced_address = endpointAt(record, index_value).address;
+        } else {
+            inspection.preview = .session_only_renewal;
+        }
+        return inspection;
     }
 
     pub fn inspectStop(
@@ -408,7 +410,10 @@ pub const SessionSet = struct {
                         .session_incarnation = record.incarnation,
                     };
                 };
-                endpointAtPtr(record, replace_index).* = .{
+                const slot = endpointAtPtr(record, replace_index);
+                self.releaseEndpoint(slot.address);
+                self.retainEndpoint(endpoint.address);
+                slot.* = .{
                     .address = endpoint.address,
                     .scope = endpoint.address.scope(),
                     .port = endpoint.port,
@@ -440,7 +445,7 @@ pub const SessionSet = struct {
                 .last_seen_seconds = now_seconds,
             };
             record.endpoint_count += 1;
-            self.endpoint_count += 1;
+            self.retainEndpoint(endpoint.address);
             const completion_transition =
                 completed and !record.completed_reported;
             adjustSeeder(self, record, seeder);
@@ -490,7 +495,7 @@ pub const SessionSet = struct {
             self.buildIndex(allocator) catch {};
         }
         self.next_incarnation += 1;
-        self.endpoint_count += 1;
+        self.retainEndpoint(endpoint.address);
         self.visible_count += 1;
         if (seeder) self.seed_count += 1;
         return .{
@@ -598,7 +603,8 @@ pub const SessionSet = struct {
             self.visible_count -= 1;
             if (removed.seeder) self.seed_count -= 1;
         }
-        self.endpoint_count -= removed.endpoint_count;
+        // Both stop and expiry release the final endpoint before removal.
+        std.debug.assert(removed.endpoint_count == 0);
         if (removed.overflow) |overflow| allocator.destroy(overflow);
         _ = self.records.swapRemove(index_value);
         if (self.index) |*index| {
@@ -720,8 +726,64 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
     ) usize {
+        return self.sampleInto(output, output.len, exclude, requester, required_family, random_seed);
+    }
+
+    /// Write peers directly into an announce result, preserving its statistics.
+    pub fn sampleCompact(
+        self: *const SessionSet,
+        result: *types.AnnounceResult,
+        wanted: usize,
+        exclude: ?SessionTag,
+        requester: types.IpAddress,
+        required_family: ?types.AddressFamily,
+        random_seed: u64,
+    ) void {
+        result.peers_v4_len = 0;
+        result.peers_v6_len = 0;
+        _ = self.sampleInto(result, @min(wanted, types.max_numwant), exclude, requester, required_family, random_seed);
+    }
+
+    // At most one returned peer per eligible endpoint. Hidden sessions,
+    // duplicate families and incompatible scopes can only lower this bound.
+    fn familyLimit(
+        self: *const SessionSet,
+        requested: usize,
+        exclude: ?SessionTag,
+        family: types.AddressFamily,
+    ) usize {
+        const total = switch (family) {
+            .v4 => self.endpoint_count - self.ipv6_endpoint_count,
+            .v6 => self.ipv6_endpoint_count,
+        };
+        if (total == 0) return 0;
+        if (total -| max_endpoints_per_session >= requested) return requested;
+        if (exclude) |tag| {
+            // Only pay for a linear lookup when the requester might own
+            // the whole family. Skip it if a large set failed to build its index.
+            if (self.index != null or (total <= max_endpoints_per_session and self.count() < index_upgrade_threshold)) {
+                if (self.findIndex(tag)) |index| {
+                    const own = familyCount(&self.records.items[index], family);
+                    return @min(requested, total - own);
+                }
+            }
+        }
+        return @min(requested, total);
+    }
+
+    fn sampleInto(
+        self: *const SessionSet,
+        output: anytype,
+        limit: usize,
+        exclude: ?SessionTag,
+        requester: types.IpAddress,
+        required_family: ?types.AddressFamily,
+        random_seed: u64,
+    ) usize {
         const count_value = self.records.items.len;
-        if (count_value == 0 or output.len == 0) return 0;
+        if (self.visible_count == 0 or limit == 0) return 0;
+        const wanted = if (required_family) |family| self.familyLimit(limit, exclude, family) else limit;
+        if (wanted == 0) return 0;
         const requester_scope = requester.scope();
         var stride: usize = @intCast((random_seed >> 32) % count_value);
         stride |= 1;
@@ -733,7 +795,7 @@ pub const SessionSet = struct {
         var cursor: usize = @intCast(random_seed % count_value);
         var visited: usize = 0;
         var written: usize = 0;
-        while (visited < count_value and written < output.len) : (visited += 1) {
+        while (visited < count_value and written < wanted) : (visited += 1) {
             const record = &self.records.items[cursor];
             if (record.visible and (exclude == null or
                 !std.mem.eql(u8, &record.tag, &exclude.?)))
@@ -745,15 +807,32 @@ pub const SessionSet = struct {
                     required_family,
                     random_seed ^ cursor,
                 )) |endpoint| {
-                    output[written] = .{
-                        .tag = record.tag,
-                        .endpoint = endpoint,
-                        .seeder = record.seeder,
-                    };
+                    if (@TypeOf(output) == *types.AnnounceResult) {
+                        const peer: types.Endpoint = .{ .address = endpoint.address, .port = endpoint.port };
+                        switch (peer.address) {
+                            .v4 => {
+                                output.peers_v4[output.peers_v4_len] = peer.compactV4().?;
+                                output.peers_v4_len += 1;
+                            },
+                            .v6 => {
+                                output.peers_v6[output.peers_v6_len] = peer.compactV6().?;
+                                output.peers_v6_len += 1;
+                            },
+                        }
+                    } else {
+                        output[written] = .{
+                            .tag = record.tag,
+                            .endpoint = endpoint,
+                            .seeder = record.seeder,
+                        };
+                    }
                     written += 1;
                 }
             }
-            cursor = (cursor + stride) % count_value;
+            // Both operands are below count_value (stride can equal 1 for
+            // a singleton), so one subtraction replaces a runtime division.
+            cursor += stride;
+            if (cursor >= count_value) cursor -= count_value;
         }
         return written;
     }
@@ -888,11 +967,11 @@ fn removeEndpointAt(
     record: *Record,
     index: usize,
 ) void {
+    self.releaseEndpoint(endpointAt(record, index).address);
     const last_index: usize = record.endpoint_count - 1;
     if (index != last_index)
         endpointAtPtr(record, index).* = endpointAt(record, last_index);
     record.endpoint_count -= 1;
-    self.endpoint_count -= 1;
     if (record.endpoint_count == 1) {
         const overflow = record.overflow.?;
         allocator.destroy(overflow);
@@ -914,6 +993,18 @@ fn chooseEndpoint(
     required_family: ?types.AddressFamily,
     rotation_seed: u64,
 ) ?EndpointRecord {
+    if (record.endpoint_count == 1) {
+        const endpoint = record.inline_endpoint;
+        if (required_family) |family| {
+            if (endpoint.address.family() != family) return null;
+        }
+        return if (types.IpAddress.canReachScoped(
+            requester,
+            requester_scope,
+            endpoint.address,
+            endpoint.scope,
+        )) endpoint else null;
+    }
     const preferred_family = requester.family();
     var chosen: ?EndpointRecord = null;
     var equivalent: usize = 0;
@@ -1233,6 +1324,7 @@ test "configured family replacement does not evict another address family" {
     try std.testing.expect(set.inspectStop(tag, old_v6) == null);
     try std.testing.expect(set.inspectStop(tag, new_v6) != null);
     try std.testing.expect(set.inspectStop(tag, v4) != null);
+    try std.testing.expectEqual(@as(usize, 1), set.ipv6_endpoint_count);
 }
 
 test "second endpoint allocation failure leaves the session unchanged" {
@@ -1268,6 +1360,7 @@ test "second endpoint allocation failure leaves the session unchanged" {
     );
     try std.testing.expectEqual(@as(usize, 1), set.count());
     try std.testing.expectEqual(@as(usize, 1), set.endpointCount());
+    try std.testing.expectEqual(@as(usize, 1), set.ipv6_endpoint_count);
 }
 
 test "sampling never leaks ULA realms or nonpublishable endpoints" {
@@ -1492,17 +1585,22 @@ test "randomized session state agrees with a bounded reference model" {
 
         var expected_sessions: usize = 0;
         var expected_endpoints: usize = 0;
+        var expected_v6: usize = 0;
         var expected_seeds: u32 = 0;
         var expected_multi: usize = 0;
         for (model) |session| {
             if (!session.present) continue;
             expected_sessions += 1;
             expected_endpoints += session.endpoint_count;
+            for (session.endpoints[0..session.endpoint_count]) |endpoint| {
+                expected_v6 += @intFromBool(endpoint.? == .v6);
+            }
             expected_seeds += @intFromBool(session.seeder);
             expected_multi += @intFromBool(session.endpoint_count > 1);
         }
         try std.testing.expectEqual(expected_sessions, set.count());
         try std.testing.expectEqual(expected_endpoints, set.endpointCount());
+        try std.testing.expectEqual(expected_v6, set.ipv6_endpoint_count);
         try std.testing.expectEqual(expected_seeds, set.seed_count);
         try std.testing.expectEqual(expected_multi, set.multiEndpointCount());
     }
@@ -1547,4 +1645,158 @@ fn modelAddress(
         } },
         else => unreachable,
     };
+}
+
+test "compact sampler matches rich samples across wrap, visibility, scope and family filters" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const requester: types.IpAddress = .{ .v4 = .{ 192, 0, 2, 250 } };
+    const exclude: SessionTag = @splat(2);
+    var result: types.AnnounceResult = .{ .downloaded = 123 };
+    var samples: [60]Sample = undefined;
+    for (0..60) |i| {
+        const id: u8 = @intCast(i);
+        const tag: SessionTag = @splat(id);
+        const address: types.IpAddress = switch (i % 3) {
+            0 => .{ .v4 = .{ 192, 0, 2, id } },
+            1 => .{ .v4 = .{ 10, 0, 0, id } },
+            else => .{ .v6 = .{ 0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, id } },
+        };
+        _ = try set.upsert(std.testing.allocator, tag, .{ .address = address, .port = 6000 }, 100, false, false, false, 0);
+        if (i == 3) try std.testing.expect(set.setVisibility(tag, false));
+        if (i == 4) {
+            _ = try set.upsert(std.testing.allocator, tag, .{ .address = requester, .port = 6001 }, 101, false, false, false, 0);
+        }
+    }
+
+    for ([_]?types.AddressFamily{ null, .v4, .v6 }) |family| {
+        for ([_]u64{ 0, 59, 0x0000_000f_1234_5678, std.math.maxInt(u64) }) |seed| {
+            for ([_]usize{ 0, 1, 17, 60 }) |wanted| {
+                const n = set.sample(samples[0..wanted], exclude, requester, family, seed);
+                const eligible: usize = if (family == null) 39 else if (family.? == .v4) 20 else 19;
+                try std.testing.expectEqual(@min(wanted, eligible), n);
+                set.sampleCompact(&result, wanted, exclude, requester, family, seed);
+                try std.testing.expectEqual(@as(u64, 123), result.downloaded);
+                try std.testing.expectEqual(n, result.totalPeers());
+                var seen: [60]bool = @splat(false);
+                var v4: usize = 0;
+                var v6: usize = 0;
+                for (samples[0..n]) |sample| {
+                    const id = sample.tag[0];
+                    try std.testing.expect(!seen[id] and id != 2 and id != 3);
+                    seen[id] = true;
+                    const peer: types.Endpoint = .{ .address = sample.endpoint.address, .port = sample.endpoint.port };
+                    try std.testing.expect(requester.canReach(peer.address));
+                    switch (peer.address) {
+                        .v4 => {
+                            try std.testing.expectEqual(peer.compactV4().?, result.peers_v4[v4]);
+                            v4 += 1;
+                        },
+                        .v6 => {
+                            try std.testing.expectEqual(peer.compactV6().?, result.peers_v6[v6]);
+                            v6 += 1;
+                        },
+                    }
+                }
+                try std.testing.expectEqual(v4, result.peers_v4_len);
+                try std.testing.expectEqual(v6, result.peers_v6_len);
+            }
+        }
+    }
+}
+
+// Use the original full permutation with modulo and no family aggregate.
+// Check both the ordered tags and the compact bytes against this walk.
+fn expectFamilyParity(set: *const SessionSet, requester: types.IpAddress, exclude: ?SessionTag) !void {
+    const family = requester.family();
+    var result: types.AnnounceResult = .{ .peers_v4_len = 1, .peers_v6_len = 1 };
+    var samples: [types.max_numwant]Sample = undefined;
+    const n = set.count();
+    var seed: u64 = 0x86f1_12c8_aee9_cdb3;
+    for (0..12) |_| {
+        seed = sessionRandom(seed);
+        var stride: usize = @intCast((seed >> 32) % n);
+        stride |= 1;
+        if (stride >= n) stride = 1;
+        while (greatestCommonDivisor(stride, n) != 1) {
+            stride += 2;
+            if (stride >= n) stride = 1;
+        }
+        for ([_]usize{ 0, 1, 50, types.max_numwant }) |wanted| {
+            const actual = set.sample(samples[0..wanted], exclude, requester, family, seed);
+            set.sampleCompact(&result, wanted, exclude, requester, family, seed);
+            var expected: usize = 0;
+            for (0..n) |i| {
+                if (expected == wanted) break;
+                const cursor: usize = @intCast((seed % n + i * stride) % n);
+                const record = &set.records.items[cursor];
+                if (!record.visible or (exclude != null and std.mem.eql(u8, &record.tag, &exclude.?))) continue;
+                const slot = chooseEndpoint(record, requester, requester.scope(), family, seed ^ cursor) orelse continue;
+                try std.testing.expect(expected < actual);
+                try std.testing.expectEqual(record.tag, samples[expected].tag);
+                try std.testing.expectEqual(slot, samples[expected].endpoint);
+                const peer: types.Endpoint = .{ .address = slot.address, .port = slot.port };
+                switch (family) {
+                    .v4 => try std.testing.expectEqual(peer.compactV4().?, result.peers_v4[expected]),
+                    .v6 => try std.testing.expectEqual(peer.compactV6().?, result.peers_v6[expected]),
+                }
+                expected += 1;
+            }
+            try std.testing.expectEqual(expected, actual);
+            try std.testing.expectEqual(expected, result.totalPeers());
+        }
+    }
+}
+
+test "same-family bounds preserve the full permutation across index transitions and requester exclusions" {
+    for ([_]usize{ 0, 2 }) |majority| {
+        var set: SessionSet = .{};
+        defer set.deinit(std.testing.allocator);
+        const own: SessionTag = @splat(100);
+        const requester = modelAddress(100, 2 - majority);
+        for (0..64) |i| {
+            const tag: SessionTag = @splat(@intCast(i));
+            _ = try set.upsert(std.testing.allocator, tag, .{ .address = modelAddress(i, majority), .port = 6010 }, 1, false, false, false, 0);
+        }
+        try std.testing.expect(set.index != null);
+        try std.testing.expectEqual(@as(usize, 0), set.familyLimit(50, own, requester.family()));
+        try expectFamilyParity(&set, requester, own);
+        for (0..2) |i| {
+            _ = try set.upsert(std.testing.allocator, own, .{ .address = modelAddress(100, 2 - majority + i), .port = 6011 }, 2, false, false, false, 0);
+            try std.testing.expectEqual(@as(usize, 0), set.familyLimit(50, own, requester.family()));
+            try expectFamilyParity(&set, requester, own);
+        }
+        try expectFamilyParity(&set, requester, null);
+        try expectFamilyParity(&set, requester, @splat(199));
+        try std.testing.expect(set.setVisibility(own, false));
+        for (64..70) |i| {
+            _ = try set.upsert(std.testing.allocator, @splat(@intCast(i)), .{ .address = modelAddress(i, 2 - majority), .port = 6012 }, 3, false, false, false, 0);
+        }
+        try expectFamilyParity(&set, requester, own);
+        try expectFamilyParity(&set, modelAddress(0, majority), null);
+        for (0..50) |i| {
+            const removed = set.stop(std.testing.allocator, @splat(@intCast(i)), modelAddress(i, majority));
+            try std.testing.expect(removed.removed_session);
+        }
+        try std.testing.expect(set.index == null);
+        try expectFamilyParity(&set, requester, own);
+        try expectFamilyParity(&set, modelAddress(0, majority), null);
+    }
+}
+
+test "family counts follow cross-family stale replacement, expiry swap and overflow collapse" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const tag: SessionTag = @splat(7);
+    for ([_]usize{ 0, 1, 2 }, 0..) |index, i| {
+        const update = try set.upsertWithLimits(std.testing.allocator, tag, .{ .address = modelAddress(7, index), .port = 6000 }, i + 1, false, false, false, 1, 2, 2);
+        try std.testing.expectEqual(i == 2, update.replaced_stale_endpoint);
+    }
+    try std.testing.expectEqual(@as(usize, 1), set.ipv6_endpoint_count);
+    const expired = set.expireBefore(std.testing.allocator, 3, 4);
+    try std.testing.expectEqual(@as(usize, 1), expired.removed_endpoints);
+    try std.testing.expectEqual(@as(usize, 0), set.ipv6_endpoint_count);
+    try std.testing.expectEqual(@as(usize, 1), set.endpointCount());
+    _ = set.expireBefore(std.testing.allocator, 4, 4);
+    try std.testing.expectEqual(@as(usize, 0), set.endpointCount());
 }

@@ -5,6 +5,23 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const core = b.addModule("zopentracker-core", .{
+        .root_source_file = b.path("src/embedded.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const embedded = b.addExecutable(.{
+        .name = "embedded-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/embedded.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zopentracker-core", .module = core }},
+        }),
+    });
+    const example_step = b.step("example-embedded", "Run the socket-free tracker example");
+    example_step.dependOn(&b.addRunArtifact(embedded).step);
+
     const mod = b.addModule("zopentracker", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -21,7 +38,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize != .Debug,
+            .strip = optimize != .debug,
             .imports = &.{
                 .{ .name = "zopentracker", .module = mod },
             },
@@ -39,10 +56,10 @@ pub fn build(b: *std.Build) void {
     const benchmark_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
     });
-    addSqlite(b, benchmark_mod, target, .ReleaseFast);
-    addMbedTls(b, benchmark_mod, target, .ReleaseFast);
+    addSqlite(b, benchmark_mod, target, .fast);
+    addMbedTls(b, benchmark_mod, target, .fast);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(benchmark_mod);
     const benchmark = b.addExecutable(.{
@@ -50,7 +67,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/store_bench.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -71,7 +88,7 @@ pub fn build(b: *std.Build) void {
                 "bench/accounting_pipeline_bench.zig",
             ),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -103,7 +120,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/peer_set_bench.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -122,7 +139,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/hot_swarm_bench.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -136,12 +153,24 @@ pub fn build(b: *std.Build) void {
     );
     hot_swarm_benchmark_step.dependOn(&run_hot_swarm_benchmark.step);
 
+    const sparse_family_benchmark = b.addExecutable(.{
+        .name = "zopentracker-sparse-family-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/sparse_family_bench.zig"),
+            .target = target,
+            .optimize = .fast,
+            .imports = &.{.{ .name = "zopentracker", .module = benchmark_mod }},
+        }),
+    });
+    const sparse_step = b.step("bench-sparse-family", "Measure sampling across IPv4 population densities");
+    sparse_step.dependOn(&b.addRunArtifact(sparse_family_benchmark).step);
+
     const session_memory_benchmark = b.addExecutable(.{
         .name = "zopentracker-session-memory-bench",
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/session_memory_bench.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -163,7 +192,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/reachability_bench.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -185,7 +214,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/loadgen.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{
                 .{ .name = "zopentracker", .module = benchmark_mod },
             },
@@ -253,12 +282,14 @@ pub fn build(b: *std.Build) void {
             b.path("build.zig.zon"),
             b.path("src"),
             b.path("bench"),
+            b.path("examples/embedded.zig"),
             b.path("tools"),
         },
         .check = true,
     });
     const check_step = b.step("check", "Check formatting, tests, and executable build");
     check_step.dependOn(&fmt.step);
+    check_step.dependOn(&embedded.step);
     check_step.dependOn(&run_mod_tests.step);
     check_step.dependOn(b.getInstallStep());
     check_step.dependOn(&benchmark.step);
@@ -266,6 +297,7 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&peer_benchmark.step);
     check_step.dependOn(&hot_swarm_benchmark.step);
     check_step.dependOn(&session_memory_benchmark.step);
+    check_step.dependOn(&sparse_family_benchmark.step);
     check_step.dependOn(&reachability_benchmark.step);
     check_step.dependOn(&loadgen.step);
     check_step.dependOn(&tls_probe.step);
@@ -531,22 +563,22 @@ fn addProfileBuildSteps(
     const profiles = [_]struct {
         step_name: []const u8,
         description: []const u8,
-        optimize: std.builtin.OptimizeMode,
+        optimize: std.lang.Optimize,
     }{
         .{
             .step_name = "debug",
             .description = "Build the debuggable ZOpenTracker profile",
-            .optimize = .Debug,
+            .optimize = .debug,
         },
         .{
             .step_name = "release-small",
             .description = "Build the size-optimized ZOpenTracker profile",
-            .optimize = .ReleaseSmall,
+            .optimize = .small,
         },
         .{
             .step_name = "release-fast",
             .description = "Build the throughput-optimized ZOpenTracker profile",
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
         },
     };
     const target_directory = b.fmt(
@@ -571,13 +603,13 @@ fn addProfileBuildSteps(
                 .root_source_file = b.path("src/main.zig"),
                 .target = target,
                 .optimize = profile.optimize,
-                .strip = profile.optimize != .Debug,
+                .strip = profile.optimize != .debug,
                 .imports = &.{
                     .{ .name = "zopentracker", .module = profile_mod },
                 },
             }),
         });
-        const destination = if (profile.optimize == .Debug)
+        const destination = if (profile.optimize == .debug)
             b.fmt("debug/{s}/bin", .{target_directory})
         else
             b.fmt(
@@ -586,7 +618,7 @@ fn addProfileBuildSteps(
             );
         const install = b.addInstallArtifact(profile_exe, .{
             .dest_dir = .{ .override = .{ .custom = destination } },
-            .pdb_dir = if (profile.optimize == .Debug and
+            .pdb_dir = if (profile.optimize == .debug and
                 target.result.os.tag == .windows)
                 .{ .override = .{ .custom = destination } }
             else
@@ -601,12 +633,13 @@ fn addSqlite(
     b: *std.Build,
     module: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) void {
-    const include = b.path("vendor/sqlite-amalgamation-3530400");
+    const sqlite_path = "vendor/sqlite-amalgamation-3550000";
+    const include = b.path(sqlite_path);
     const translate = b.addTranslateC(.{
         .root_source_file = b.path(
-            "vendor/sqlite-amalgamation-3530400/sqlite3.h",
+            sqlite_path ++ "/sqlite3.h",
         ),
         .target = target,
         .optimize = optimize,
@@ -634,8 +667,9 @@ fn addSqlite(
 
     module.link_libc = true;
     module.addIncludePath(include);
+    module.addCSourceFile(.{ .file = b.path("src/storage/bind_copy.c") });
     module.addCSourceFile(.{
-        .file = b.path("vendor/sqlite-amalgamation-3530400/sqlite3.c"),
+        .file = b.path(sqlite_path ++ "/sqlite3.c"),
         .flags = &.{
             "-std=c99",
             "-DSQLITE_THREADSAFE=1",
@@ -669,16 +703,17 @@ fn addMbedTls(
     b: *std.Build,
     module: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) void {
-    const vendor = b.path("vendor/mbedtls-4.1.1");
+    const tls_path = "vendor/mbedtls-4.3.0";
+    const vendor = b.path(tls_path);
     const shim_include = b.path("src/tls");
-    const include = b.path("vendor/mbedtls-4.1.1/include");
-    const library = b.path("vendor/mbedtls-4.1.1/library");
-    const psa = b.path("vendor/mbedtls-4.1.1/tf-psa-crypto");
-    const psa_include = b.path("vendor/mbedtls-4.1.1/tf-psa-crypto/include");
+    const include = b.path(tls_path ++ "/include");
+    const library = b.path(tls_path ++ "/library");
+    const psa = b.path(tls_path ++ "/tf-psa-crypto");
+    const psa_include = b.path(tls_path ++ "/tf-psa-crypto/include");
     const builtin_include = b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/builtin/include",
+        tls_path ++ "/tf-psa-crypto/drivers/builtin/include",
     );
 
     const translate = b.addTranslateC(.{
@@ -690,43 +725,45 @@ fn addMbedTls(
     module.addImport("mbedtls_shim", translate.createModule());
 
     module.link_libc = true;
+    module.linkSystemLibrary("pthread", .{});
     module.addIncludePath(shim_include);
     module.addIncludePath(include);
     module.addIncludePath(library);
     module.addIncludePath(psa_include);
     module.addIncludePath(builtin_include);
+    module.addIncludePath(b.path(tls_path ++ "/tf-psa-crypto/drivers/pqcp/include"));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/builtin/src",
+        tls_path ++ "/tf-psa-crypto/drivers/builtin/src",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/core",
+        tls_path ++ "/tf-psa-crypto/core",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/dispatch",
+        tls_path ++ "/tf-psa-crypto/dispatch",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/everest/include",
+        tls_path ++ "/tf-psa-crypto/drivers/everest/include",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest",
+        tls_path ++ "/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest/kremlib",
+        tls_path ++ "/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest/kremlib",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/p256-m",
+        tls_path ++ "/tf-psa-crypto/drivers/p256-m",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/drivers/p256-m/p256-m",
+        tls_path ++ "/tf-psa-crypto/drivers/p256-m/p256-m",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/extras",
+        tls_path ++ "/tf-psa-crypto/extras",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/platform",
+        tls_path ++ "/tf-psa-crypto/platform",
     ));
     module.addIncludePath(b.path(
-        "vendor/mbedtls-4.1.1/tf-psa-crypto/utilities",
+        tls_path ++ "/tf-psa-crypto/utilities",
     ));
     module.addIncludePath(psa);
 
@@ -787,7 +824,6 @@ fn addMbedTls(
             "tf-psa-crypto/drivers/builtin/src/cipher.c",
             "tf-psa-crypto/drivers/builtin/src/ctr_drbg.c",
             "tf-psa-crypto/drivers/builtin/src/ecdsa.c",
-            "tf-psa-crypto/drivers/builtin/src/ecp_curves_new.c",
             "tf-psa-crypto/drivers/builtin/src/ecp_curves.c",
             "tf-psa-crypto/drivers/builtin/src/ecp.c",
             "tf-psa-crypto/drivers/builtin/src/entropy_poll.c",

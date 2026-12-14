@@ -687,13 +687,13 @@ pub const Server = struct {
 
         var request_buffer: [8192]u8 = undefined;
         var request_len: usize = 0;
-        while (std.mem.indexOf(u8, request_buffer[0..request_len], "\r\n\r\n") == null) {
+        while (std.mem.find(u8, request_buffer[0..request_len], "\r\n\r\n") == null) {
             if (request_len == request_buffer.len) return error.HeaderTooLarge;
             const read = try stream.read(self.io, request_buffer[request_len..]);
             if (read == 0) return error.EndOfStream;
             request_len += read;
         }
-        const end = std.mem.indexOf(u8, request_buffer[0..request_len], "\r\n\r\n").? + 4;
+        const end = std.mem.find(u8, request_buffer[0..request_len], "\r\n\r\n").? + 4;
         if (request_len != end)
             return self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
         const source = address_boundary.fromSocket(stream.sourceAddress());
@@ -1107,6 +1107,12 @@ pub const Server = struct {
         worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
+        if (@import("builtin").os.tag == .linux and self.config.udp.receive_batch_size > 1)
+            return self.udpBatchLoop(socket, worker_index);
+        return self.udpSingleLoop(socket, worker_index);
+    }
+
+    fn udpSingleLoop(self: *Server, socket: listener.UdpSocket, worker_index: usize) std.Io.Cancelable!void {
         var packet_buffer: [2048]u8 = undefined;
         while (!self.stopping.load(.acquire)) {
             const incoming = (socket.receiveTimeout(
@@ -1121,19 +1127,34 @@ pub const Server = struct {
                     continue;
                 },
             }) orelse continue;
-            if (incoming.truncated) {
-                _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
-                continue;
-            }
-            self.handleUdp(
-                socket,
-                incoming.from,
-                incoming.data,
-                worker_index,
-            ) catch {
-                _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
-            };
+            self.processDatagram(socket, worker_index, incoming);
         }
+    }
+
+    fn udpBatchLoop(self: *Server, socket: listener.UdpSocket, worker_index: usize) void {
+        var batch: listener.LinuxBatch = undefined;
+        batch.init(self.config.udp.receive_batch_size);
+        while (!self.stopping.load(.acquire)) {
+            const n = batch.receive(socket) catch {
+                // Keep the worker usable if the host disallows recvmmsg.
+                _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
+                return self.udpSingleLoop(socket, worker_index) catch {};
+            };
+            for (0..n) |i| {
+                if (self.stopping.load(.acquire)) return;
+                self.processDatagram(socket, worker_index, batch.at(i));
+            }
+        }
+    }
+
+    fn processDatagram(self: *Server, socket: listener.UdpSocket, worker_index: usize, packet: ?listener.IncomingDatagram) void {
+        if (packet == null or packet.?.truncated) {
+            _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
+            return;
+        }
+        self.handleUdp(socket, packet.?.from, packet.?.data, worker_index) catch {
+            _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
+        };
     }
 
     fn handleUdp(
@@ -1915,6 +1936,14 @@ pub const Server = struct {
                 "400 Bad Request",
                 "malformed_request",
             );
+        if (request.method == .get and request.body.len == 0) {
+            if (std.mem.eql(u8, request.path, "/admin/") or std.mem.eql(u8, request.path, "/admin"))
+                return self.sendHttp(stream, "200 OK", "text/html; charset=utf-8", @embedFile("admin/index.html"));
+            if (std.mem.eql(u8, request.path, "/admin/app.js"))
+                return self.sendHttp(stream, "200 OK", "text/javascript; charset=utf-8", @embedFile("admin/app.bundle"));
+            if (std.mem.eql(u8, request.path, "/admin/app.css"))
+                return self.sendHttp(stream, "200 OK", "text/css; charset=utf-8", @embedFile("admin/app.css"));
+        }
         if (!std.mem.startsWith(u8, request.path, "/admin/v1/"))
             return self.sendManagementError(
                 stream,
@@ -2938,58 +2967,19 @@ pub const Server = struct {
                 "method_not_allowed",
             );
 
+        if (@import("management/page.zig").Resource.fromPath(request.path)) |resource| {
+            var body_buffer: [64 * 1024]u8 = undefined;
+            const body = service.listPage(resource, request.page, &body_buffer) catch
+                return self.sendManagementError(stream, "503 Service Unavailable", "query_failed");
+            return self.sendHttp(stream, "200 OK", "application/json", body);
+        }
         if (std.mem.eql(u8, request.path, "/admin/v1/whoami")) {
             var body_buffer: [512]u8 = undefined;
             const body = try std.fmt.bufPrint(
                 &body_buffer,
-                "{{\"ok\":true,\"admin\":{{\"id\":{d},\"name\":\"{s}\"}},\"token_id\":{d}}}",
-                .{ principal.admin_id, principal.name(), principal.token_id },
+                "{{\"ok\":true,\"admin\":{{\"id\":{d},\"name\":{f}}},\"token_id\":{d}}}",
+                .{ principal.admin_id, std.json.fmt(principal.name(), .{}), principal.token_id },
             );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/admins")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listAdmins(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/admin-tokens")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listAdminTokens(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/users")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listUsers(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
             return self.sendHttp(
                 stream,
                 "200 OK",
@@ -3041,16 +3031,6 @@ pub const Server = struct {
                 );
             return self.sendHttp(stream, "200 OK", "application/json", body);
         }
-        if (std.mem.eql(u8, request.path, "/admin/v1/anomalies")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listAnomalies(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(stream, "200 OK", "application/json", body);
-        }
         const anomaly_prefix = "/admin/v1/anomalies/";
         if (std.mem.startsWith(u8, request.path, anomaly_prefix)) {
             const id = std.fmt.parseInt(
@@ -3081,16 +3061,6 @@ pub const Server = struct {
                         "query_failed",
                     ),
                 };
-            return self.sendHttp(stream, "200 OK", "application/json", body);
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/held-credits")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listHeldCredits(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
             return self.sendHttp(stream, "200 OK", "application/json", body);
         }
         if (std.mem.eql(u8, request.path, "/admin/v1/bonus-policy")) {
@@ -3331,34 +3301,6 @@ pub const Server = struct {
         if (std.mem.eql(
             u8,
             request.path,
-            "/admin/v1/accounting/sessions",
-        )) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listAccountingSessions(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(stream, "200 OK", "application/json", body);
-        }
-        if (std.mem.eql(
-            u8,
-            request.path,
-            "/admin/v1/accounting/snatches",
-        )) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listAccountingSnatches(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(stream, "200 OK", "application/json", body);
-        }
-        if (std.mem.eql(
-            u8,
-            request.path,
             "/admin/v1/accounting/reconcile",
         )) {
             var body_buffer: [4096]u8 = undefined;
@@ -3402,66 +3344,6 @@ pub const Server = struct {
             );
             return self.sendHttp(stream, "200 OK", "application/json", body);
         }
-        if (std.mem.eql(u8, request.path, "/admin/v1/user-passkeys")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listPasskeys(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/groups")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listGroups(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/settings")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listSettings(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/audit")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listAudit(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
         if (std.mem.eql(u8, request.path, "/admin/v1/tls-status")) {
             var body_buffer: [512]u8 = undefined;
             const body = if (self.config.tracker_tcp.tls) |tls_config|
@@ -3478,21 +3360,6 @@ pub const Server = struct {
                 )
             else
                 "{\"ok\":true,\"tls\":{\"enabled\":false,\"generation\":0}}";
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/torrents")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listTorrents(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
             return self.sendHttp(
                 stream,
                 "200 OK",
@@ -3530,36 +3397,6 @@ pub const Server = struct {
                     "query_failed",
                 ),
             };
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/bans")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listBans(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-            return self.sendHttp(
-                stream,
-                "200 OK",
-                "application/json",
-                body,
-            );
-        }
-        if (std.mem.eql(u8, request.path, "/admin/v1/client-rules")) {
-            var body_buffer: [64 * 1024]u8 = undefined;
-            const body = service.listClientRules(&body_buffer) catch
-                return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
             return self.sendHttp(
                 stream,
                 "200 OK",
@@ -5897,10 +5734,12 @@ pub const Server = struct {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(
             .fromSeconds(self.config.network.write_timeout_seconds),
         );
-        var header_buffer: [512]u8 = undefined;
+        var header_buffer: [768]u8 = undefined;
         const header = try std.fmt.bufPrint(
             &header_buffer,
-            "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n" ++
+                "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n" ++
+                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\r\n",
             .{ status, content_type, body.len },
         );
         try stream.writeAll(self.io, header, deadline);

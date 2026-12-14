@@ -1,15 +1,16 @@
 # Benchmark method
 
-Run the in-process hot-path benchmark with an explicit workspace cache:
+Run these in-process benchmarks from the source root.
 
 ```text
-zig build --global-cache-dir ..\.zig-global-cache bench-store
-zig build --global-cache-dir ..\.zig-global-cache bench-store -- --operations 5000000
-zig build --global-cache-dir ..\.zig-global-cache bench-peer-set
-zig build --global-cache-dir ..\.zig-global-cache bench-hot-swarm
-zig build --global-cache-dir ..\.zig-global-cache bench-hot-swarm -- --peers 65536 --operations 5000000
-zig build --global-cache-dir ..\.zig-global-cache bench-accounting -- --operations 100000 --sessions 1024
-zig build --global-cache-dir ..\.zig-global-cache bench-reachability
+zig build bench-store
+zig build bench-store -- --operations 5000000
+zig build bench-peer-set
+zig build bench-hot-swarm
+zig build bench-hot-swarm -- --peers 65536 --operations 5000000
+zig build bench-accounting -- --operations 100000 --sessions 1024
+zig build bench-reachability
+zig build bench-sparse-family
 ```
 
 The benchmark executable is always compiled in `ReleaseFast`. It preloads
@@ -56,7 +57,7 @@ python bench/private_accounting_udp.py \
   --loadgen zig-out/bin/zopentracker-loadgen
 ```
 
-The harness creates an isolated schema-v5 database, private user/passkey/group
+The harness creates an isolated database, private user/passkey/group
 and torrent, performs a stable-peer warm-up, then reports accepted and
 durably-drained rates plus announce latency buckets. It fails if any tracker
 error, timeout, accounting loss incident, or incomplete durable drain occurs.
