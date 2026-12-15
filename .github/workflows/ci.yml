@@ -1,36 +1,61 @@
-name: ZOpenTracker CI
+# Pull-request and main-branch CI. Keep this fast (about 10-15 minutes wall
+# time); slower targets, emulation, benchmarks and the kernel VM live in
+# nightly.yml, and the full artifact matrix in release.yml.
+# docs/ci.md explains every job and how to reproduce it locally.
+name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - run: zig build check example-embedded
-      - run: zig build windows-integration
-      - run: zig build windows-storage-fault
-      - run: zig build windows-soak
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-  linux:
-    runs-on: ubuntu-latest
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  lint:
+    name: Lint (fmt, vendor, WebUI bundle, workflows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.17.1
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: lint
+      - name: actionlint (pinned release, SHA-256 checked)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$archive"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          # shellcheck is preinstalled on Ubuntu runners and checks run: blocks.
+          "$RUNNER_TEMP/actionlint" -color
+      - name: zig fmt
+        run: zig fmt --check build.zig build.zig.zon src bench examples tools tests
+      - name: Cache pinned upstream vendor archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .vendor-archives
+          key: vendor-archives-${{ hashFiles('.github/scripts/fetch-vendor-archives.sh') }}
+      - name: Fetch pinned upstream archives (SHA-256 checked)
+        run: .github/scripts/fetch-vendor-archives.sh .vendor-archives
+      - name: vendor/ matches the pinned upstream archives
+        run: zig build verify-vendor -- "$PWD/.vendor-archives"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26.15.0
@@ -38,24 +63,172 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
-      - name: Rebuild admin bundle
+      - name: Type-check, unit-test and rebuild the WebUI bundle
         working-directory: webui
         run: |
           bun install --frozen-lockfile --ignore-scripts
           bun run test
           bun run build
-      - run: git diff --exit-code -- src/admin/app.bundle
-      - run: python3 -m py_compile tests/*.py bench/*.py tools/verify_vendor.py
-      - run: zig build check example-embedded
-      - run: zig test src/embedded.zig
-      - name: Exercise management API and browser
+      - name: Committed bundle is reproducible
+        run: git diff --exit-code -- src/admin/app.bundle
+
+  linux-native:
+    # Standard variant: OpenSSL 4 (post-quantum TLS) + HTTP/3, run natively.
+    name: Linux ${{ matrix.arch }} standard (OpenSSL 4, HTTP/3) - test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    # Fedora 45 ships OpenSSL 4.0 and an HTTP/3-capable curl; the Ubuntu
+    # runner images do not (docs/ci.md, "Platform requirements"). Pin the
+    # image by digest (fedora:45@sha256:...) when updating it.
+    container:
+      image: registry.fedoraproject.org/fedora:45
+      # Docker's default seccomp profile blocks io_uring_setup/enter/register;
+      # the UDP path's io_uring backend needs them.
+      options: --security-opt seccomp=unconfined
+    steps:
+      - name: Install build and test dependencies
         run: |
-          export ZOT_BROWSER="$(command -v google-chrome)"
+          dnf -y install --setopt=install_weak_deps=False \
+            tar xz git pkgconf-pkg-config openssl openssl-devel curl
+          openssl version
+          curl --version | head -n 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # git describe for the -dev version
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: linux-native-${{ matrix.arch }}
+      - name: Kernel and platform report
+        run: .github/scripts/platform-report.sh
+      - name: check (fmt, unit tests, all artifacts, embedded asset scan)
+        run: zig build check -Dtls-backend=openssl -Dhttp3=true
+      - run: zig build example-embedded example-host -Dtls-backend=openssl -Dhttp3=true
+      - run: zig build integration -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
+      - run: zig build integration-tls -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
+      - run: zig build integration-http3 -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
+      - run: zig build storage-fault -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
+      - if: matrix.arch == 'x86_64'
+        run: zig build overload -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
+      - name: Build the standard release artifact
+        run: |
+          zig build -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true -Dwebui=true \
+            --prefix "out/${{ matrix.arch }}-linux-gnu/standard"
+          .github/scripts/size-report.sh out >> "$GITHUB_STEP_SUMMARY"
+
+  linux-static:
+    # The portable Mbed TLS build on the stock Ubuntu userland, plus the
+    # browser end-to-end test (Chrome is preinstalled on Ubuntu runners).
+    name: Linux x86_64 static (Mbed TLS) - test, WebUI e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: linux-static
+      - name: Kernel and platform report
+        run: .github/scripts/platform-report.sh
+      - run: zig build test -Dtarget=x86_64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false
+      - run: zig build test -Dtarget=x86_64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false -Dtls12=false
+      - run: zig build integration-tls -Doptimize=safe -Dtarget=x86_64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false
+      - name: WebUI end-to-end in Chrome
+        run: |
+          ZOT_BROWSER="$(command -v google-chrome)"
+          export ZOT_BROWSER
           test -x "$ZOT_BROWSER"
-          python3 -B tests/web_ui.py --executable zig-out/bin/zopentracker
-      - run: zig build posix-integration -Doptimize=safe
-      - run: zig build posix-tls -Doptimize=safe
-      - run: zig build posix-storage-fault -Doptimize=safe
-      - run: zig build posix-overload -Doptimize=safe
-      - run: zig build -Dtarget=x86_64-linux -Doptimize=safe --prefix zig-out-linux
-      - run: zig build -Dtarget=aarch64-linux -Doptimize=safe --prefix zig-out-arm64
+          zig build webui-e2e -Doptimize=safe -Dtls-backend=mbedtls -Dhttp3=false
+
+  windows:
+    name: Windows ${{ matrix.arch }} standard (Mbed TLS) - test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: windows-${{ matrix.arch }}
+      - run: zig build check
+      - run: zig build example-embedded example-host
+      - run: zig build integration -Doptimize=safe
+      - run: zig build integration-tls -Doptimize=safe
+      - run: zig build storage-fault -Doptimize=safe
+
+  cross:
+    # Build-only targets. Every variant is compiled, the embedded artifacts
+    # are scanned for WebUI bytes (test-embedded compiles and scans
+    # cross targets, it only runs the host examples natively), and sizes
+    # are reported and compared with .github/size-baseline.tsv.
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64/aarch64 "standard" is the native OpenSSL build above.
+          - target: x86_64-linux-musl
+            variants: minimal
+          - target: x86_64-linux-gnu
+            variants: embedded
+          - target: aarch64-linux-musl
+            variants: minimal
+          - target: aarch64-linux-gnu
+            variants: embedded
+          - target: riscv64-linux-musl
+            variants: standard minimal
+          - target: riscv64-linux-gnu
+            variants: embedded
+          - target: x86_64-windows-gnu
+            variants: minimal embedded
+          - target: aarch64-windows-gnu
+            variants: standard minimal embedded
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: cross-${{ matrix.target }}
+      - name: Build variants
+        env:
+          TARGET: ${{ matrix.target }}
+          VARIANTS: ${{ matrix.variants }}
+        run: |
+          for variant in $VARIANTS; do
+            echo "::group::$TARGET $variant"
+            .github/scripts/build-variant.sh "$TARGET" "$variant" "out/$TARGET/$variant"
+            echo "::endgroup::"
+          done
+      - name: Embedded asset scan (compile + scan, no run)
+        run: zig build test-embedded -Dtarget=${{ matrix.target }} -Dtls-backend=mbedtls -Dhttp3=false
+      - name: Binary sizes
+        env:
+          SIZE_REGRESSION_PCT: "5"
+        run: .github/scripts/size-report.sh out .github/size-baseline.tsv >> "$GITHUB_STEP_SUMMARY"

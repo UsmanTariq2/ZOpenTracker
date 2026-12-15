@@ -1,0 +1,24 @@
+# Artifact sizes in bytes (target/variant/file<TAB>bytes), measured with Zig 0.17.1
+# on 2026-12-15 by .github/scripts/build-variant.sh (docs/ci.md). After an
+# intended size change, rebuild and regenerate the rows with
+# .github/scripts/size-report.sh --tsv <out-dir>.
+aarch64-linux-gnu/embedded/lib/libzopentracker.a	4260256
+aarch64-linux-musl/minimal/bin/zopentracker	1295520
+aarch64-macos/embedded/lib/libzopentracker.a	3466576
+aarch64-macos/minimal/bin/zopentracker	1378640
+aarch64-macos/standard/bin/zopentracker	2162288
+aarch64-windows-gnu/embedded/lib/zopentracker.lib	4136544
+aarch64-windows-gnu/minimal/bin/zopentracker.exe	1658368
+aarch64-windows-gnu/standard/bin/zopentracker.exe	2462208
+riscv64-linux-gnu/embedded/lib/libzopentracker.a	5968334
+riscv64-linux-musl/minimal/bin/zopentracker	1398344
+riscv64-linux-musl/standard/bin/zopentracker	2452664
+x86_64-linux-gnu/embedded/lib/libzopentracker.a	4928094
+x86_64-linux-gnu/standard/bin/zopentracker	2547680
+x86_64-linux-musl/minimal/bin/zopentracker	1468440
+x86_64-macos/embedded/lib/libzopentracker.a	3600656
+x86_64-macos/minimal/bin/zopentracker	1454006
+x86_64-macos/standard/bin/zopentracker	2604026
+x86_64-windows-gnu/embedded/lib/zopentracker.lib	4646550
+x86_64-windows-gnu/minimal/bin/zopentracker.exe	1814528
+x86_64-windows-gnu/standard/bin/zopentracker.exe	2875904
