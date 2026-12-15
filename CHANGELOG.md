@@ -49,6 +49,8 @@ directory.
 - UDP settings: `udp.io_backend` (`auto`, `uring`, `mmsg`, `blocking`),
   `udp.socket_mode` (`auto`, `shared`, `reuseport`), a connect limit per
   source prefix and a global connect-reply ceiling.
+- Every CI run offers its builds as downloads on the run's Summary page for
+  14 days.
 
 ### Changed
 

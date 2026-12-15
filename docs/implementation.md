@@ -195,9 +195,13 @@ permissions and disable persisted credentials for build-only jobs.
 | Action | Resolved commit |
 | --- | --- |
 | [actions/checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1) | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
-| [mlugg/setup-zig v2.2.1](https://github.com/mlugg/setup-zig/releases/tag/v2.2.1) | `d1434d08867e3ee9daa34448df10607b98908d29` |
+| [actions/cache v6.1.0](https://github.com/actions/cache/releases/tag/v6.1.0) | `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` |
+| [actions/upload-artifact v7.0.2](https://github.com/actions/upload-artifact/releases/tag/v7.0.2) | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
 | [actions/setup-node v7.2.0](https://github.com/actions/setup-node/releases/tag/v7.2.0) | `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce` |
 | [oven-sh/setup-bun v2.2.0](https://github.com/oven-sh/setup-bun/releases/tag/v2.2.0) | `0c5077e51419868618aeaa5fe8019c62421857d6` |
+
+Zig is installed by the repository's own `.github/actions/setup-zig`, which
+pins the version and the SHA-256 of each archive ([Zig setup](ci.md#zig-setup)).
 
 Run live suites serially on an isolated host with IPv6 loopback and free
 test ports. Use temporary fixture data and certificates throughout. The

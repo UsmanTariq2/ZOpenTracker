@@ -39,7 +39,9 @@ Rules:
 - git is only consulted when the build root is the top of its own
   repository (`git rev-parse --show-prefix` is empty), so a host project
   that vendors ZOpenTracker never leaks its own commit into the version.
-- CI checks out with `fetch-depth: 0` so `git describe` sees the tags.
+- CI checks out with `fetch-depth: 0` so `git describe` sees the tags. Its
+  [downloadable builds](ci.md#downloading-the-builds-of-a-run) carry the
+  development version in their names.
 
 ### Where the version is reported
 
@@ -180,8 +182,8 @@ Releases are cut from `main`. Example: releasing 0.3.0.
    - verifies the tag equals build.zig.zon plus an optional pre-release,
      the header macros match, CHANGELOG.md has the section, and the
      commit is on main;
-   - builds every target and variant with `-Dversion=<tag>` from a clean
-     cache, runs the unit tests and the embedded asset scan, and packages
+   - builds every target and variant with `-Dversion=<tag>` without any
+     cache ([Zig setup](ci.md#zig-setup)), runs the unit tests and the embedded asset scan, and packages
      reproducible `zopentracker-<version>-<target>-<variant>.tar.gz`
      (`.zip` for Windows);
    - writes `SHA256SUMS`, creates a signed SLSA build provenance

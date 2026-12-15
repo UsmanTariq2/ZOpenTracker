@@ -1,0 +1,6 @@
+# actionlint 1.7.12 predates these GitHub-hosted runner labels. Remove each
+# one once a new actionlint release knows it (docs/ci.md).
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

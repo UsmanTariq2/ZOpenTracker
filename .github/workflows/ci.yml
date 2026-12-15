@@ -1,6 +1,7 @@
 # Pull-request and main-branch CI. Keep this fast (about 10-15 minutes wall
 # time); slower targets, emulation, benchmarks and the kernel VM live in
 # nightly.yml, and the full artifact matrix in release.yml.
+# Every run uploads its builds: see Artifacts on the run's Summary page.
 # docs/ci.md explains every job and how to reproduce it locally.
 name: CI
 
@@ -17,21 +18,17 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  ZIG_VERSION: 0.17.1
-
 jobs:
   lint:
     name: Lint (fmt, vendor, WebUI bundle, workflows)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: lint
       - name: actionlint (pinned release, SHA-256 checked)
         env:
@@ -80,9 +77,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     # Fedora 45 ships OpenSSL 4.0 and an HTTP/3-capable curl; the Ubuntu
@@ -97,7 +94,7 @@ jobs:
       - name: Install build and test dependencies
         run: |
           dnf -y install --setopt=install_weak_deps=False \
-            tar xz git pkgconf-pkg-config openssl openssl-devel curl
+            tar gzip xz git pkgconf-pkg-config openssl openssl-devel curl
           openssl version
           curl --version | head -n 2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,12 +102,29 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # git describe for the -dev version
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: linux-native-${{ matrix.arch }}
       - name: Kernel and platform report
         run: .github/scripts/platform-report.sh
+      # Built and uploaded before the tests, so a failing test does not lose it.
+      - name: Build and package the standard variant
+        env:
+          TARGET: ${{ matrix.arch }}-linux-gnu
+        run: |
+          .github/scripts/build-variant.sh native standard "out/$TARGET/standard"
+          version=$(.github/scripts/built-version.sh "out/$TARGET/standard")
+          .github/scripts/package.sh "$version" "$TARGET" standard "out/$TARGET/standard" dist
+          .github/scripts/archive-summary.sh dist >> "$GITHUB_STEP_SUMMARY"
+          .github/scripts/size-report.sh out >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the standard build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/zopentracker-*-standard.*
+          archive: false # one file, named as it is; no zip around the archive
+          overwrite: true # a re-run of this job replaces its earlier upload
+          if-no-files-found: error
+          retention-days: 14
       - name: check (fmt, unit tests, all artifacts, embedded asset scan)
         run: zig build check -Dtls-backend=openssl -Dhttp3=true
       - run: zig build example-embedded example-host -Dtls-backend=openssl -Dhttp3=true
@@ -120,26 +134,20 @@ jobs:
       - run: zig build storage-fault -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
       - if: matrix.arch == 'x86_64'
         run: zig build overload -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
-      - name: Build the standard release artifact
-        run: |
-          zig build -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true -Dwebui=true \
-            --prefix "out/${{ matrix.arch }}-linux-gnu/standard"
-          .github/scripts/size-report.sh out >> "$GITHUB_STEP_SUMMARY"
 
   linux-static:
     # The portable Mbed TLS build on the stock Ubuntu userland, plus the
     # browser end-to-end test (Chrome is preinstalled on Ubuntu runners).
     name: Linux x86_64 static (Mbed TLS) - test, WebUI e2e
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: linux-static
       - name: Kernel and platform report
         run: .github/scripts/platform-report.sh
@@ -178,9 +186,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: windows-${{ matrix.arch }}
       - run: zig build check
       - run: zig build test
@@ -190,12 +197,12 @@ jobs:
       - run: zig build storage-fault -Doptimize=safe
 
   cross:
-    # Build-only targets. Every variant is compiled, the embedded artifacts
-    # are scanned for WebUI bytes (test-embedded compiles and scans
-    # cross targets, it only runs the host examples natively), and sizes
-    # are reported and compared with .github/size-baseline.tsv.
+    # Build-only targets. Every variant is compiled and uploaded, the
+    # embedded artifacts are scanned for WebUI bytes (test-embedded compiles
+    # and scans cross targets, it only runs the host examples natively), and
+    # sizes are reported and compared with .github/size-baseline.tsv.
     name: Build ${{ matrix.target }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -215,7 +222,7 @@ jobs:
           - target: riscv64-linux-gnu
             variants: embedded
           - target: x86_64-windows-gnu
-            variants: minimal embedded
+            variants: standard minimal embedded
           - target: aarch64-windows-gnu
             variants: standard minimal embedded
     steps:
@@ -223,11 +230,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: cross-${{ matrix.target }}
-      - name: Build variants
+      - name: Build and package variants
         env:
           TARGET: ${{ matrix.target }}
           VARIANTS: ${{ matrix.variants }}
@@ -235,8 +241,41 @@ jobs:
           for variant in $VARIANTS; do
             echo "::group::$TARGET $variant"
             .github/scripts/build-variant.sh "$TARGET" "$variant" "out/$TARGET/$variant"
+            version=$(.github/scripts/built-version.sh "out/$TARGET/$variant")
+            .github/scripts/package.sh "$version" "$TARGET" "$variant" "out/$TARGET/$variant" dist
             echo "::endgroup::"
           done
+          .github/scripts/archive-summary.sh dist >> "$GITHUB_STEP_SUMMARY"
+      # upload-artifact takes one unzipped file per step, so one step per
+      # variant. They come before the scan and the size check, so a failure
+      # there does not lose the builds.
+      - name: Upload the standard build
+        if: contains(matrix.variants, 'standard')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/zopentracker-*-standard.*
+          archive: false # one file, named as it is; no zip around the archive
+          overwrite: true # a re-run of this job replaces its earlier upload
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the minimal build
+        if: contains(matrix.variants, 'minimal')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/zopentracker-*-minimal.*
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the embedded build
+        if: contains(matrix.variants, 'embedded')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/zopentracker-*-embedded.*
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Embedded asset scan (compile + scan, no run)
         run: zig build test-embedded -Dtarget=${{ matrix.target }} -Dtls-backend=mbedtls -Dhttp3=false
       - name: Binary sizes

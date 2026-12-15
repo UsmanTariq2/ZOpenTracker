@@ -15,13 +15,10 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  ZIG_VERSION: 0.17.1
-
 jobs:
   verify:
     name: Verify tag, build.zig.zon, header and changelog
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -48,9 +45,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     container:
@@ -60,14 +57,15 @@ jobs:
       - name: Install build dependencies
         run: |
           dnf -y install --setopt=install_weak_deps=False \
-            tar xz git zip pkgconf-pkg-config openssl openssl-devel curl
+            tar gzip xz git pkgconf-pkg-config openssl openssl-devel curl
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      # package.sh reads the commit time from git.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
-          use-cache: false # release builds start from a clean cache
+          cache: false # no cache of any kind: a poisoned one must not reach a release
       - name: Test before packaging
         run: zig build test -Dtls-backend=openssl -Dhttp3=true -Dversion=${{ needs.verify.outputs.version }}
       - name: Build and package
@@ -86,7 +84,7 @@ jobs:
   cross:
     name: Build ${{ matrix.target }}
     needs: verify
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       matrix:
@@ -111,10 +109,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
-          use-cache: false
+          cache: false
       - name: Embedded asset scan
         run: zig build test-embedded -Dtarget=${{ matrix.target }} -Dtls-backend=mbedtls -Dhttp3=false -Dversion=${{ needs.verify.outputs.version }}
       - name: Build and package
@@ -136,7 +133,7 @@ jobs:
   publish:
     name: Checksums, provenance and GitHub release
     needs: [verify, linux-native, cross]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write # create the release

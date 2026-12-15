@@ -16,9 +16,6 @@ concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  ZIG_VERSION: 0.17.1
-
 jobs:
   windows-arm64:
     name: Windows aarch64 standard (Mbed TLS) - test
@@ -29,9 +26,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: nightly-windows-arm64
       - run: zig build check
       - run: zig build example-embedded example-host
@@ -43,7 +39,7 @@ jobs:
     # (zig build -fqemu). Syscalls QEMU does not emulate (io_uring among
     # them) make the affected tests skip or fail; see docs/ci.md.
     name: QEMU ${{ matrix.target }} - unit tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -57,9 +53,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: nightly-qemu-${{ matrix.target }}
       - run: zig build test -fqemu -Dtarget=${{ matrix.target }} -Dtls-backend=mbedtls -Dhttp3=false
       - run: zig build example-embedded -fqemu -Dtarget=${{ matrix.target }}
@@ -67,7 +62,7 @@ jobs:
   macos-cross:
     # Compile-only portability canary; macOS is not a supported runtime.
     name: Build ${{ matrix.target }} (compile only)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -77,9 +72,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: nightly-${{ matrix.target }}
       - name: Build variants
         env:
@@ -92,22 +86,21 @@ jobs:
   kernel-vm:
     # Tests on the target kernel (Linux 7.3+, full io_uring UDP backend) in a
     # KVM guest booting a pinned kernel with the runner's userland
-    # (virtme-ng). Hosted runners run 6.x kernels, where io_uring-specific
+    # (virtme-ng). Hosted runners run older kernels, where io_uring-specific
     # tests may skip. Configure the repository variables
     # KERNEL_IMAGE_URL (a bzImage/vmlinuz of Linux >= 7.3) and
     # KERNEL_IMAGE_SHA256 to enable it; the job is skipped otherwise.
     name: Kernel ${{ vars.KERNEL_IMAGE_URL != '' && '7.3+ VM' || 'VM (not configured)' }} - integration
     if: vars.KERNEL_IMAGE_URL != '' && vars.KERNEL_IMAGE_SHA256 != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: nightly-kernel-vm
       - name: Enable KVM and install virtme-ng
         run: |
@@ -133,7 +126,7 @@ jobs:
 
   interop:
     name: Transmission interop (Fedora, OpenSSL 4)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     container:
       image: registry.fedoraproject.org/fedora:45
@@ -148,9 +141,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: nightly-interop
       - run: zig build interop-transmission -Doptimize=safe -Dtls-backend=openssl -Dhttp3=true
 
@@ -158,15 +150,14 @@ jobs:
     # Informational: hosted runners are noisy, so results are published to
     # the job summary and never gate anything.
     name: Benchmarks (informational)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ./.github/actions/setup-zig
         with:
-          version: ${{ env.ZIG_VERSION }}
           cache-key: nightly-bench
       - name: Run in-process benchmarks
         run: |

@@ -13,6 +13,35 @@ first ones. This page describes what the workflows do.
 
 [Releasing](releasing.md) covers versioning and the release procedure.
 
+## Downloading the builds of a run
+
+Every `ci.yml` run, pull requests included, uploads its builds. Open the run
+on the Actions page, choose **Summary** and scroll to **Artifacts**. GitHub
+requires you to be signed in to download them, and deletes them after 14 days.
+
+Each entry is one archive with the layout of a release archive, named
+`zopentracker-<version>-<target>-<variant>.tar.gz` (`.zip` for Windows), for
+example `zopentracker-0.3.0-dev.38+g5669e3c50d25-x86_64-linux-gnu-standard.tar.gz`.
+The version is the one the program reports, so the part after `g` is the
+commit. In a pull request that is GitHub's temporary merge commit, not the
+branch's own. [Variants](#variants) lists what the variants contain.
+
+| Target | Variants |
+| --- | --- |
+| `x86_64-linux-gnu` | `standard` (OpenSSL 4, HTTP/3), `embedded` |
+| `aarch64-linux-gnu` | `standard` (OpenSSL 4, HTTP/3), `embedded` |
+| `x86_64-linux-musl` | `minimal` |
+| `aarch64-linux-musl` | `minimal` |
+| `riscv64-linux-musl` | `standard`, `minimal` |
+| `riscv64-linux-gnu` | `embedded` |
+| `x86_64-windows-gnu` | `standard`, `minimal`, `embedded` |
+| `aarch64-windows-gnu` | `standard`, `minimal`, `embedded` |
+
+The archives are uploaded before the job's tests, so a build can be there
+although the run failed. They are development builds: not attested, and for a
+pull request they contain its unreviewed code. Use a
+[release](releasing.md) for anything else.
+
 ## Platform requirements
 
 The project supports current platforms only. These are the minimums
@@ -21,7 +50,7 @@ the user-facing summary.
 
 | Component | Requirement | Notes |
 | --- | --- | --- |
-| Zig | 0.17.1, exactly | Pinned in every workflow (`ZIG_VERSION`) and in build.zig.zon `minimum_zig_version` |
+| Zig | 0.17.1, exactly | Pinned with its checksums in [`setup-zig/install.sh`](../.github/actions/setup-zig/install.sh) and in build.zig.zon `minimum_zig_version` |
 | Linux kernel | 7.3+ recommended (the target), not a hard minimum | UDP defaults to `recvmmsg`/`sendmmsg`. The opt-in io_uring backend probes features, not the kernel version, and refuses to start when io_uring is missing or blocked (seccomp in Docker/Kubernetes, `kernel.io_uring_disabled`). 6.x kernels are expected to work, but are untested and not the support target. Releases target x86_64, aarch64, riscv64 |
 | OpenSSL (native Linux `standard`) | 4.0 | Server-side QUIC for HTTP/3 and the X25519MLKEM768 hybrid group. `hasQuicTls` in build.zig requires `pkg-config --atleast-version=4.0.0 openssl` |
 | glibc (native Linux `standard`) | 2.38 | Highest symbol version the binary imports; in practice any distribution with OpenSSL 4. On Fedora arm64 Zig does not find the system glibc and links as for 2.31, so build.zig lets system OpenSSL's newer glibc symbols resolve at run time |
@@ -36,10 +65,13 @@ the user-facing summary.
 
 | Runner | OS image | Kernel | OpenSSL | Consequence |
 | --- | --- | --- | --- | --- |
-| `ubuntu-24.04` (`ubuntu-latest`) | Ubuntu 24.04 | Azure 6.x | 3.0 | Below the kernel target and OpenSSL 4 |
-| `ubuntu-24.04-arm` | Ubuntu 24.04 (arm64) | Azure 6.x | 3.0 | Below the kernel target and OpenSSL 4 |
-| `ubuntu-26.04` (if offered) | Ubuntu 26.04 | 7.0 series | 3.5 | Still below the kernel target and OpenSSL 4 |
+| `ubuntu-26.04` | Ubuntu 26.04 | 7.0 | 3.5 | Below the kernel target and OpenSSL 4 |
+| `ubuntu-26.04-arm` | Ubuntu 26.04 (arm64) | 7.0 | 3.5 | Below the kernel target and OpenSSL 4 |
 | `windows-2025`, `windows-11-arm` | Windows Server 2025, Windows 11 | | | Meets the Windows minimum |
+
+Ubuntu 26.04 has been [generally available](https://github.com/actions/runner-images/issues/14747)
+on GitHub since 2026-09-17, for x64 and Arm64. `.github/actionlint.yaml`
+declares its two labels because actionlint 1.7.12 does not know them yet.
 
 The kernel and OpenSSL columns are from the published runner images and
 Ubuntu release contents, not measured by this project; every Linux job runs
@@ -57,7 +89,7 @@ How CI deals with the gaps:
   `io_uring_register`. Pin the image by digest when updating it.
 - **Kernel 7.3 target**: a container shares the runner's kernel, so it
   does not help here. The suites use the default `recvmmsg` backend, so they
-  should run on the hosted runners' 6.x kernels; only tests that
+  should run on the hosted runners' 7.0 kernels; only tests that
   specifically exercise io_uring features probe for them at run time and
   skip with a notice when they are absent (`platform-report.sh` reports the
   kernel and io_uring state in the summary). The nightly `kernel-vm` job covers the target kernel: it runs
@@ -87,6 +119,10 @@ all call it.
 
 Choices:
 
+- **Baseline CPU.** Native builds pass `-Dcpu=baseline`. Without it Zig uses
+  every feature of the build machine, and a build from an AVX-512 runner
+  would crash on an older CPU. Cross builds use the baseline anyway. If you
+  build for your own machine only, plain `zig build` keeps the native CPU.
 - **ReleaseSafe for `standard` and `embedded`.** The tracker parses
   untrusted network input; keeping bounds and overflow checks in the
   shipped service is worth its cost. `minimal` is for small devices and
@@ -111,9 +147,9 @@ report only.
 | Target | `standard` | `minimal` | `embedded` | Where | Reason |
 | --- | --- | --- | --- | --- | --- |
 | x86_64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault, overload (Fedora 45, OpenSSL 4) | Build (musl), plus Mbed TLS unit tests, TLS and WebUI e2e on Ubuntu | Build (gnu) | PR | Primary platform |
-| aarch64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault (Fedora 45 on `ubuntu-24.04-arm`) | Build (musl); QEMU unit tests nightly | Build (gnu) | PR | Primary platform, native runner available |
+| aarch64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault (Fedora 45 on `ubuntu-26.04-arm`) | Build (musl); QEMU unit tests nightly | Build (gnu) | PR | Primary platform, native runner available |
 | riscv64 Linux | Build (musl, Mbed TLS) | Build (musl) | Build (gnu) | PR; QEMU unit tests nightly | No hosted runner; libmdbx supports riscv64 (`vendor/libmdbx-0.14.4/mdbx.h` detects it) |
-| x86_64 Windows | Run: check, unit tests, integration, TLS, storage-fault (`windows-2025`) | Build | Build | PR | Supported platform |
+| x86_64 Windows | Run: check, unit tests, integration, TLS, storage-fault (`windows-2025`); build | Build | Build | PR | Supported platform |
 | aarch64 Windows | Build in PR; run nightly (`windows-11-arm`) | Build | Build | PR + nightly | Supported; arm runner kept out of PR CI for queue time |
 | aarch64 / x86_64 macOS | Build | Build | Build | Nightly | Not supported; cheap canary for POSIX portability |
 | Any 32-bit target (x86, x32, armv7, x86 Windows) | n/a | n/a | n/a | | Not supported, see below |
@@ -173,18 +209,18 @@ That shows the code compiles; no run of the aarch64 binary is recorded here.
   `git diff --exit-code -- src/admin/app.bundle` so the committed bundle
   must be what `bun run build` produces.
 - **linux-native** (x86_64, aarch64): Fedora 45 container, `standard`
-  variant: `check` (format, unit tests, every artifact, embedded asset
+  variant: builds, packages and uploads it first, with its size, then runs
+  `check` (format, unit tests, every artifact, embedded asset
   scan, C ABI and header version checks), `example-embedded`,
   `example-host`, `integration`, `integration-tls`, `integration-http3`,
-  `storage-fault`, `overload` (x86_64), then the release-flag build and
-  its size.
+  `storage-fault` and `overload` (x86_64).
 - **linux-static**: Ubuntu, Mbed TLS: unit tests with and without TLS 1.2,
   `integration-tls`, and `webui-e2e` in the preinstalled Chrome
   (`ZOT_BROWSER`).
 - **windows** (x86_64): `check`, `test` (with the harness unit tests), host examples, `integration`,
   `integration-tls`, `storage-fault`.
 - **cross**: every remaining target and variant of the release matrix
-  through `build-variant.sh`, `test-embedded` (compiles the library and
+  through `build-variant.sh`, packaged and uploaded, then `test-embedded` (compiles the library and
   host examples for the target and scans them for WebUI bytes; the hosts
   only run natively), and the binary size table with a 5% regression
   threshold against [`.github/size-baseline.tsv`](../.github/size-baseline.tsv).
@@ -227,20 +263,48 @@ builds, the `kernel-vm` job and `interop-transmission`.
   `attestations: write`. Checkouts use `persist-credentials: false`.
 - **Pinned actions.** Every action is pinned to a full commit SHA with the
   version in a comment (checked with `git ls-remote` on 2026-12-15):
-  `actions/checkout` v7.0.1, `mlugg/setup-zig` v2.2.1,
+  `actions/checkout` v7.0.1,
   `actions/setup-node` v7.2.0, `oven-sh/setup-bun` v2.2.0,
   `actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2,
   `actions/download-artifact` v8.0.2,
   `actions/attest-build-provenance` v4.2.2. The release is created with
-  the preinstalled `gh` CLI instead of a third-party action.
-- **Caching.** `mlugg/setup-zig` caches the Zig toolchain and the Zig
-  cache per job (`cache-key`); vendored C (libmdbx, Mbed TLS) dominates a
-  cold build and is reused across runs. Release builds disable the cache.
+  the preinstalled `gh` CLI instead of a third-party action. All of them
+  run on Node 24 or are composite actions.
+- **Caching.** Each job caches its Zig build cache; vendored C (libmdbx,
+  Mbed TLS) dominates a cold build and is reused across runs. Release builds
+  use no cache at all. See [Zig setup](#zig-setup).
+- **Uploads.** Uploading an artifact needs no extra permission, so pull
+  request runs keep the read-only token and get no secrets. `release.yml`
+  only takes artifacts from its own run, never from a CI run.
 - **Concurrency.** A new push cancels the running CI for the same pull
   request; runs on `main` and tags are never cancelled.
 - **Timeouts.** Every job has `timeout-minutes`.
 - **Versions in CI.** Checkouts use `fetch-depth: 0` so development builds
   report `X.Y.Z-dev.N+gHASH`; releases pass `-Dversion=<tag>`.
+
+## Zig setup
+
+[`.github/actions/setup-zig`](../.github/actions/setup-zig/action.yml) is a
+composite action: a shell script plus `actions/cache`. It replaced
+`mlugg/setup-zig`, whose latest release still runs on the deprecated Node 20.
+
+- **Pinned.** `install.sh` holds the Zig version and one SHA-256 per host
+  (Linux and Windows, x64 and Arm64), from
+  [ziglang.org's index](https://ziglang.org/download/index.json). Update the
+  version and all four together, with build.zig.zon.
+- **Download.** As ziglang.org [asks of automated users](https://ziglang.org/download/community-mirrors/),
+  it tries the community mirrors in random order and ziglang.org last. The
+  checksum is tested for every source, and again when the archive comes from
+  the cache, so no mirror has to be trusted.
+- **Build cache.** `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` both point
+  to `.zig-cache` in the workspace. Its key contains the job, the platform,
+  the Zig version, the `cache-key` input and the run; a run restores the
+  newest entry of the same job. Only a successful job saves its cache.
+- **Size limit.** A restored cache above 2048 MiB (`cache-size-limit`) is
+  cleared, and the job starts cold.
+- **Releases** pass `cache: false`: neither the Zig archive nor the build
+  cache is restored or saved. Other workflow runs can write to the cache, and
+  a manipulated entry must not reach a release.
 
 ## Running the same builds locally
 
@@ -267,12 +331,16 @@ zig build test-embedded -Dtarget=aarch64-windows-gnu -Dtls-backend=mbedtls -Dhtt
 for tv in x86_64-linux-musl:minimal x86_64-linux-gnu:embedded \
           aarch64-linux-musl:minimal aarch64-linux-gnu:embedded \
           riscv64-linux-musl:standard riscv64-linux-musl:minimal riscv64-linux-gnu:embedded \
-          x86_64-windows-gnu:minimal x86_64-windows-gnu:embedded \
+          x86_64-windows-gnu:standard x86_64-windows-gnu:minimal x86_64-windows-gnu:embedded \
           aarch64-windows-gnu:standard aarch64-windows-gnu:minimal aarch64-windows-gnu:embedded; do
   .github/scripts/build-variant.sh "${tv%%:*}" "${tv##*:}" "out/${tv%%:*}/${tv##*:}"
 done
 SIZE_REGRESSION_PCT=5 .github/scripts/size-report.sh out .github/size-baseline.tsv
 .github/scripts/size-report.sh --tsv out     # new baseline rows after an intended change
+
+# An archive named after the version the build reports, as CI uploads it
+version=$(.github/scripts/built-version.sh out/riscv64-linux-musl/minimal)
+.github/scripts/package.sh "$version" riscv64-linux-musl minimal out/riscv64-linux-musl/minimal dist
 
 # Unit tests under QEMU user mode (needs qemu-user)
 zig build test -fqemu -Dtarget=riscv64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false

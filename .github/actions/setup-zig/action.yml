@@ -1,0 +1,46 @@
+# Installs the pinned Zig release and restores the Zig build cache. A shell
+# script plus actions/cache, so there is no Node runtime of our own to keep
+# current. install.sh holds the Zig version and its checksums; docs/ci.md
+# ("Zig setup") explains the choices. Check the repository out first.
+name: Set up Zig
+description: Install the pinned, checksum-verified Zig release and cache its build cache
+inputs:
+  cache:
+    description: "'false' restores and saves no cache of any kind (release builds)."
+    default: "true"
+  cache-key:
+    description: Extra cache key component. A matrix job must include its matrix values.
+    default: ""
+  cache-size-limit:
+    description: Largest restored Zig build cache to keep, in MiB. A larger one is cleared and rebuilt.
+    default: "2048"
+runs:
+  using: composite
+  steps:
+    # Paths are literal and relative to the workspace: in container jobs the
+    # github.workspace and runner.temp contexts name host paths instead.
+    - name: Cache the Zig archive
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .zig-toolchain
+        key: zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/setup-zig/install.sh') }}
+    - name: Install Zig
+      id: zig
+      shell: bash
+      run: bash .github/actions/setup-zig/install.sh
+    - name: Cache the Zig build cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .zig-cache
+        # A cache entry cannot be changed, so each run saves a new one and
+        # restores the newest entry of the same job, platform, Zig and key.
+        key: zig-build-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}-${{ inputs.cache-key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: zig-build-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}-${{ inputs.cache-key }}-
+    - name: Limit the Zig build cache size
+      if: inputs.cache == 'true'
+      shell: bash
+      env:
+        LIMIT_MIB: ${{ inputs.cache-size-limit }}
+      run: bash .github/actions/setup-zig/limit-cache.sh .zig-cache "$LIMIT_MIB"
