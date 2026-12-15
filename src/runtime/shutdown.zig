@@ -19,6 +19,11 @@ pub fn install() !void {
     }
 }
 
+/// Clears a previous request without touching process signal handlers.
+pub fn reset() void {
+    requested.store(false, .release);
+}
+
 pub fn isRequested() bool {
     return requested.load(.acquire);
 }

@@ -63,6 +63,9 @@ const Http3Listener = struct {
     private_key_file: [:0]u8,
 };
 
+/// Compile-time feature selection from the build (`-Dwebui`, `-Dprofile`).
+const features = @import("features");
+
 const ManagementOrigin = enum {
     local,
     remote,
@@ -2116,6 +2119,17 @@ pub const Server = struct {
         return self.handleManagement(&stream, .local);
     }
 
+    /// Serves one management request in-process, without any listener.
+    /// The request is a complete HTTP/1.1 message; the HTTP/1.1 response
+    /// is appended to `exchange.response`. Used by the embedding host API.
+    pub fn handleManagementExchange(
+        self: *Server,
+        exchange: *transport.Exchange,
+    ) !void {
+        var stream = transport.Stream.initExchange(self.io, exchange);
+        return self.handleManagement(&stream, .local);
+    }
+
     fn handleManagement(
         self: *Server,
         stream: *transport.Stream,
@@ -2171,7 +2185,7 @@ pub const Server = struct {
                 "400 Bad Request",
                 "malformed_request",
             );
-        if (request.method == .get and request.body.len == 0) {
+        if (features.webui and request.method == .get and request.body.len == 0) {
             if (std.mem.eql(u8, request.path, "/admin/") or std.mem.eql(u8, request.path, "/admin"))
                 return self.sendHttp(stream, "200 OK", "text/html; charset=utf-8", @embedFile("admin/index.html"));
             if (std.mem.eql(u8, request.path, "/admin/app.js"))

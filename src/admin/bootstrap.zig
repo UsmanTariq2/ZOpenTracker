@@ -7,6 +7,11 @@ pub const Options = struct {
     admin_name: []const u8 = "admin",
     plaintext: bool = false,
     local_only: bool = false,
+    /// Loopback plaintext tracker on ephemeral ports with no management
+    /// listener, for applications that manage the service in-process.
+    embedded: bool = false,
+    /// Tracker TCP and UDP port written for `embedded`.
+    tracker_port: u16 = 6969,
 };
 
 pub const Result = struct {
@@ -36,7 +41,7 @@ pub fn initialize(
         var iterator = data_dir.iterate();
         if (try iterator.next(io) != null) return error.DataDirectoryNotEmpty;
     }
-    if (!options.plaintext) {
+    if (!options.plaintext and !options.embedded) {
         _ = try data_dir.createDirPathStatus(io, "tls", .default_dir);
     }
 
@@ -69,9 +74,18 @@ pub fn initialize(
     );
     try store.integrityCheck(allocator);
 
+    var embedded_buffer: [embedded_config.len + 16]u8 = undefined;
+    const embedded_text = if (options.embedded) blk: {
+        if (options.tracker_port == 0) return error.InvalidTrackerPort;
+        break :blk try std.fmt.bufPrint(
+            &embedded_buffer,
+            embedded_config,
+            .{ options.tracker_port, options.tracker_port },
+        );
+    } else "";
     try cwd.writeFile(io, .{
         .sub_path = output_config,
-        .data = if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
+        .data = if (options.embedded) embedded_text else if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
         .flags = .{ .exclusive = true },
     });
     return .{
@@ -453,6 +467,23 @@ fn writeGeneratedPair(
         return err;
     };
 }
+
+// A format string: braces are doubled.
+const embedded_config =
+    \\{{
+    \\  "version": 2,
+    \\  "data": {{"database_file": "zopentracker.db"}},
+    \\  "network": {{"mode": "ipv6_only", "bind": "::1",
+    \\    "tracker_tcp_port": {d}, "tracker_udp_port": {d}, "tcp_workers": 2}},
+    \\  "udp": {{"workers": 1}},
+    \\  "tracker_tcp": {{"transport": "plaintext"}},
+    \\  "private": {{"enabled": false}},
+    \\  "admin": {{"enabled": false}},
+    \\  "management": {{"remote_enabled": false}},
+    \\  "accounting": {{"enabled": true, "history_key_file": "accounting-history.key"}}
+    \\}}
+    \\
+;
 
 const staging = ".tracker-data.initializing";
 pub const config_path = "tracker-data/zopentracker.json";

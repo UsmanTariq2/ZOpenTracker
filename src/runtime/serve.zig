@@ -4,8 +4,25 @@ const zt = @import("../root.zig");
 const log = zt.logging;
 
 pub fn serve(init: std.process.Init, path: []const u8, check_only: bool) !void {
-    const io = init.io;
-    const arena = init.arena.allocator();
+    return serveWith(init.io, init.arena.allocator(), path, check_only, null);
+}
+
+/// Lets an embedding host reach the running server in-process. `attach` is
+/// called with the server before it starts and with null after it stopped;
+/// the host must not use the pointer after the null call returns. A hosted
+/// server installs no signal handlers.
+pub const Hooks = struct {
+    context: *anyopaque,
+    attach: *const fn (context: *anyopaque, server: ?*zt.server.Server) void,
+};
+
+pub fn serveWith(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    check_only: bool,
+    hooks: ?Hooks,
+) !void {
     const allocator = std.heap.smp_allocator;
     var config = try zt.config.load(io, arena, path);
     log.info("Starting ZOpenTracker {s}", .{zt.version.string});
@@ -217,7 +234,11 @@ pub fn serve(init: std.process.Init, path: []const u8, check_only: bool) !void {
             null,
         .connection_tokens = tokens,
     };
-    try zt.runtime_shutdown.install();
+    if (hooks) |h| {
+        zt.runtime_shutdown.reset();
+        h.attach(h.context, &server);
+    } else try zt.runtime_shutdown.install();
+    defer if (hooks) |h| h.attach(h.context, null);
     try server.run();
 }
 

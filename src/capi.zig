@@ -1,0 +1,133 @@
+//! C ABI for the embedded profile (`include/zopentracker.h`). Every call is
+//! thread-safe except `zt_host_destroy`, which must follow the return of
+//! `zt_host_run`. Errors are negative `zt_status` values.
+const std = @import("std");
+const zt = @import("zopentracker");
+
+const allocator = std.heap.smp_allocator;
+
+const Handle = struct {
+    threaded: std.Io.Threaded,
+    host: zt.host.Host,
+};
+
+const ok: c_int = 0;
+const error_invalid_argument: c_int = -1;
+const error_out_of_memory: c_int = -2;
+const error_not_running: c_int = -3;
+const error_buffer_too_small: c_int = -4;
+const error_timeout: c_int = -5;
+const error_service: c_int = -6;
+
+/// Creates `data_dir` with an embedded configuration and writes the
+/// one-time administrator token (64 hex characters plus NUL) to `token_out`.
+export fn zt_initialize(
+    data_dir: ?[*:0]const u8,
+    admin_name: ?[*:0]const u8,
+    tracker_port: u16,
+    token_out: ?*[65]u8,
+) c_int {
+    const directory = data_dir orelse return error_invalid_argument;
+    const out = token_out orelse return error_invalid_argument;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var token = zt.host.initialize(
+        threaded.io(),
+        allocator,
+        std.mem.span(directory),
+        if (admin_name) |name| std.mem.span(name) else "admin",
+        tracker_port,
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error_out_of_memory,
+        else => error_service,
+    };
+    defer std.crypto.secureZero(u8, &token);
+    out[0..64].* = token;
+    out[64] = 0;
+    return ok;
+}
+
+export fn zt_host_create() ?*Handle {
+    const handle = allocator.create(Handle) catch return null;
+    handle.threaded = std.Io.Threaded.init(allocator, .{});
+    handle.host = zt.host.Host.init(handle.threaded.io());
+    return handle;
+}
+
+export fn zt_host_destroy(handle: ?*Handle) void {
+    const h = handle orelse return;
+    h.threaded.deinit();
+    allocator.destroy(h);
+}
+
+export fn zt_host_run(handle: ?*Handle, config_path: ?[*:0]const u8) c_int {
+    const h = handle orelse return error_invalid_argument;
+    const path = config_path orelse return error_invalid_argument;
+    h.host.run(allocator, std.mem.span(path)) catch |err| {
+        zt.logging.err("embedded service stopped: {s}", .{@errorName(err)});
+        return error_service;
+    };
+    return ok;
+}
+
+export fn zt_host_wait_ready(handle: ?*Handle, timeout_ms: u32) c_int {
+    const h = handle orelse return error_invalid_argument;
+    h.host.waitReady(.fromMilliseconds(timeout_ms)) catch |err| return switch (err) {
+        error.Timeout => error_timeout,
+        error.ServiceExited => error_not_running,
+        else => error_service,
+    };
+    return ok;
+}
+
+export fn zt_host_stop(handle: ?*Handle) void {
+    if (handle) |h| h.host.stop();
+}
+
+export fn zt_host_manage(
+    handle: ?*Handle,
+    method: ?[*:0]const u8,
+    path: ?[*:0]const u8,
+    token: ?[*:0]const u8,
+    idempotency_key: ?[*:0]const u8,
+    body: ?[*]const u8,
+    body_len: usize,
+    out: ?[*]u8,
+    out_capacity: usize,
+    out_len: ?*usize,
+    http_status: ?*c_int,
+) c_int {
+    const h = handle orelse return error_invalid_argument;
+    const method_text = std.mem.span(method orelse return error_invalid_argument);
+    const parsed_method: zt.host.Method = if (std.mem.eql(u8, method_text, "GET"))
+        .GET
+    else if (std.mem.eql(u8, method_text, "POST"))
+        .POST
+    else
+        return error_invalid_argument;
+    var response = h.host.manage(allocator, .{
+        .method = parsed_method,
+        .path = std.mem.span(path orelse return error_invalid_argument),
+        .token = std.mem.span(token orelse return error_invalid_argument),
+        .idempotency_key = if (idempotency_key) |key| std.mem.span(key) else null,
+        .body = if (body) |bytes| bytes[0..body_len] else "",
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error_out_of_memory,
+        error.ServiceNotRunning => error_not_running,
+        error.InvalidPath,
+        error.InvalidHeaderValue,
+        error.IdempotencyKeyRequired,
+        error.BodyNotAllowed,
+        => error_invalid_argument,
+        else => error_service,
+    };
+    defer response.deinit(allocator);
+    if (http_status) |status| status.* = response.status;
+    if (out_len) |len| len.* = response.body.len;
+    if (response.body.len > out_capacity) return error_buffer_too_small;
+    if (response.body.len != 0) {
+        const destination = out orelse return error_invalid_argument;
+        @memcpy(destination[0..response.body.len], response.body);
+    }
+    return ok;
+}

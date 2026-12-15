@@ -20,6 +20,16 @@ pub fn build(b: *std.Build) void {
         "tls12",
         "Compile TLS 1.2 server support into the Mbed TLS backend (default true; false makes Mbed TLS builds TLS 1.3 only)",
     ) orelse true;
+    const profile = b.option(
+        Profile,
+        "profile",
+        "standalone: zero-argument service executable with WebUI (default); embedded: static library + C header and Zig host API, no WebUI assets, no management listener unless configured",
+    ) orelse .standalone;
+    const webui = b.option(
+        bool,
+        "webui",
+        "Embed the browser console assets in the standalone service (default true; the embedded profile never includes them)",
+    ) orelse (profile == .standalone);
 
     const core = b.addModule("zopentracker-core", .{
         .root_source_file = b.path("src/embedded.zig"),
@@ -46,6 +56,7 @@ pub fn build(b: *std.Build) void {
     addStorage(b, mod, target, optimize);
     addTls(b, mod, target, optimize, tls_backend);
     addHttp3(b, mod, http3, tls_backend);
+    addFeatures(b, mod, webui);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(mod);
 
@@ -61,8 +72,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    b.installArtifact(exe);
-    addProfileBuildSteps(b, target, http3, tls_backend);
+    if (profile == .standalone) b.installArtifact(exe);
+    addProfileBuildSteps(b, target, http3, tls_backend, webui);
+    const embedded_test = addEmbeddedSteps(b, target, optimize, http3, tls_backend, profile, exe, webui);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -78,6 +90,7 @@ pub fn build(b: *std.Build) void {
     addStorage(b, benchmark_mod, target, .fast);
     addMbedTls(b, benchmark_mod, target, .fast);
     addHttp3(b, benchmark_mod, false, .mbedtls);
+    addFeatures(b, benchmark_mod, false);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(benchmark_mod);
     const benchmark = b.addExecutable(.{
@@ -301,6 +314,8 @@ pub fn build(b: *std.Build) void {
             b.path("src"),
             b.path("bench"),
             b.path("examples/embedded.zig"),
+            b.path("examples/host.zig"),
+            b.path("examples/host_c_abi.zig"),
             b.path("tools"),
         },
         .check = true,
@@ -308,6 +323,7 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Check formatting, tests, and executable build");
     check_step.dependOn(&fmt.step);
     check_step.dependOn(&embedded.step);
+    check_step.dependOn(embedded_test);
     check_step.dependOn(&run_mod_tests.step);
     check_step.dependOn(b.getInstallStep());
     check_step.dependOn(&benchmark.step);
@@ -622,6 +638,7 @@ fn addProfileBuildSteps(
     target: std.Build.ResolvedTarget,
     http3: bool,
     tls_backend: TlsBackend,
+    webui: bool,
 ) void {
     const profiles = [_]struct {
         step_name: []const u8,
@@ -658,6 +675,7 @@ fn addProfileBuildSteps(
         addStorage(b, profile_mod, target, profile.optimize);
         addTls(b, profile_mod, target, profile.optimize, tls_backend);
         addHttp3(b, profile_mod, http3, tls_backend);
+        addFeatures(b, profile_mod, webui);
         if (target.result.os.tag == .windows)
             addWindowsSystemLibraries(profile_mod);
 
@@ -1078,4 +1096,136 @@ fn addHttp3(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_backend
         },
         .flags = &.{ "-std=c11", "-DNGHTTP3_STATICLIB", "-DHAVE_ARPA_INET_H", "-DNDEBUG" },
     });
+}
+
+const Profile = enum { standalone, embedded };
+
+/// Compile-time features visible to the service as `@import("features")`.
+fn addFeatures(b: *std.Build, module: *std.Build.Module, webui: bool) void {
+    const options = b.addOptions();
+    options.addOption(bool, "webui", webui);
+    module.addOptions("features", options);
+}
+
+/// The embedded profile: the full service (store, accounting, TLS tracker)
+/// as a library whose management is reached in-process through
+/// `zopentracker.host` (Zig) or `zopentracker.h` (C). It never contains the
+/// WebUI assets and opens a management listener only if its configuration
+/// enables one.
+fn addEmbeddedSteps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    http3: bool,
+    tls_backend: TlsBackend,
+    profile: Profile,
+    standalone: *std.Build.Step.Compile,
+    webui: bool,
+) *std.Build.Step {
+    const host_mod = b.addModule("zopentracker-embedded", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    addStorage(b, host_mod, target, optimize);
+    addTls(b, host_mod, target, optimize, tls_backend);
+    addHttp3(b, host_mod, http3, tls_backend);
+    addFeatures(b, host_mod, false);
+    if (target.result.os.tag == .windows)
+        addWindowsSystemLibraries(host_mod);
+
+    const library = b.addLibrary(.{
+        .name = "zopentracker",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/capi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != .debug,
+            .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
+        }),
+    });
+    library.installHeader(b.path("include/zopentracker.h"), "zopentracker.h");
+    const install_library = b.addInstallArtifact(library, .{});
+    const library_step = b.step(
+        "embedded",
+        "Install the embedded static library and C header (no WebUI)",
+    );
+    library_step.dependOn(&install_library.step);
+    if (profile == .embedded) b.getInstallStep().dependOn(&install_library.step);
+
+    const host_example = b.addExecutable(.{
+        .name = "embedded-host-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/host.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = optimize != .debug,
+            .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
+        }),
+    });
+    const run_host = b.addRunArtifact(host_example);
+    const host_step = b.step(
+        "example-host",
+        "Run the full service in-process and manage it through the host API",
+    );
+    host_step.dependOn(&run_host.step);
+
+    // A C host's view: the translated header resolved against the library.
+    const header = b.addTranslateC(.{
+        .root_source_file = b.path("include/zopentracker.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_example = b.addExecutable(.{
+        .name = "embedded-c-abi-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/host_c_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zopentracker_h", .module = header.createModule() }},
+        }),
+    });
+    c_example.root_module.linkLibrary(library);
+
+    // Prove the embedded artifacts carry no WebUI bytes while the standalone
+    // executable (built with -Dwebui, the default) still does.
+    const scan = b.addExecutable(.{
+        .name = "zopentracker-asset-scan",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset_scan.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    const test_step = b.step(
+        "test-embedded",
+        "Check the embedded profile excludes WebUI assets and host management works",
+    );
+    for ([_]*std.Build.Step.Compile{ library, host_example, c_example }) |artifact| {
+        const absent = b.addRunArtifact(scan);
+        absent.addArg("absent");
+        absent.addArtifactArg(artifact);
+        addAssetArgs(b, absent);
+        test_step.dependOn(&absent.step);
+    }
+    if (webui) {
+        const present = b.addRunArtifact(scan);
+        present.addArg("present");
+        present.addArtifactArg(standalone);
+        addAssetArgs(b, present);
+        test_step.dependOn(&present.step);
+    }
+    // Foreign targets are compiled and scanned; the hosts run natively only.
+    if (target.query.isNative()) {
+        test_step.dependOn(&run_host.step);
+        test_step.dependOn(&b.addRunArtifact(c_example).step);
+    }
+    return test_step;
+}
+
+fn addAssetArgs(b: *std.Build, run: *std.Build.Step.Run) void {
+    run.addFileArg(b.path("src/admin/index.html"));
+    run.addFileArg(b.path("src/admin/app.css"));
+    run.addFileArg(b.path("src/admin/app.bundle"));
 }

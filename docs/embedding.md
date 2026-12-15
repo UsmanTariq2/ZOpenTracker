@@ -1,13 +1,109 @@
 # Embedding ZOpenTracker in a Zig application
 
+There are two ways to embed ZOpenTracker:
+
+| | Core module (`zopentracker-core`) | Embedded profile (`zopentracker-embedded`, `libzopentracker.a`) |
+| --- | --- | --- |
+| What runs | One in-memory tracker per `Tracker`; the host owns sockets and threads | The full service: listeners, durable store, accounting, TLS, enforcement |
+| Management | Typed calls (`register`, `replaceRegistrations`, `counts`) | The complete management API, called in-process (Zig or C) |
+| Dependencies | None (no libc, storage engine or TLS) | libc, the vendored store and TLS backend |
+| WebUI assets | Never | Never (checked by `zig build test-embedded`) |
+| Management listener | Never | Only if the host's configuration enables `admin` or remote `management` |
+
+The rest of this guide first describes the embedded profile, then the core
+module.
+
+## Embedded profile: full service with in-process management
+
+Build it with
+
+```sh
+zig build -Dprofile=embedded        # installs lib/libzopentracker.a and include/zopentracker.h
+zig build example-host              # Zig host: start, manage, shut down
+zig build test-embedded             # asset scan + Zig and C host examples
+```
+
+`-Dprofile=embedded` installs only the static library and header; the
+standalone executable is not built. The library, the Zig host module and the
+examples are compiled with the `webui` feature off, so the browser console
+(`src/admin/index.html`, `app.css`, `app.bundle`) is not linked and `/admin/`
+answers 404. `test-embedded` searches every embedded artifact for 64-byte
+windows of each asset and fails if one is found, and checks that the
+standalone executable still contains all of them. `-Dwebui=false` builds a
+headless standalone executable (API only) the same way.
+
+### Zig hosts
+
+Import the `zopentracker-embedded` module and use `zopentracker.host`:
+
+```zig
+const zt = @import("zopentracker");
+
+// Once: create a data directory and keep the administrator token secret.
+var token = try zt.host.initialize(io, gpa, "tracker-data", "operator", 6969);
+
+var host = zt.host.Host.init(io);
+var service = try io.concurrent(zt.host.Host.run, .{ &host, gpa, "tracker-data/zopentracker.json" });
+try host.waitReady(.fromSeconds(10));
+
+var reply = try host.manage(gpa, .{
+    .method = .POST,
+    .path = "users", // or "/admin/v1/users"
+    .token = &token,
+    .idempotency_key = "create-alice",
+    .body = "{\"name\":\"alice\",\"issue_http_passkey\":true}",
+});
+defer reply.deinit(gpa); // reply.status == 201, reply.body is the JSON
+
+host.stop(); // or POST shutdown through manage()
+try service.await(io);
+```
+
+`initialize` writes a loopback plaintext tracker on the chosen TCP/UDP port
+with `admin.enabled = false` and remote management off. Edit
+`zopentracker.json` (see the [administrator guide](administrator-guide.md))
+to change binding, enable TLS or private operation before `run`.
+
+Contract:
+
+- `Host.run` loads and validates the configuration, opens the store and
+  serves until `stop` or an authenticated `POST shutdown`. It installs no
+  signal handlers. Run it on a host-owned thread or `io.concurrent` task.
+- `Host.manage` runs one request through the same authenticated dispatcher
+  as the network listeners: bearer token, idempotency, validation, audit and
+  publication are identical, only the socket is missing. Any thread may call
+  it while `run` is active; it returns `error.ServiceNotRunning` otherwise.
+  Requests and routes are those of the [management API](web-api.md).
+  Responses are owned by the supplied allocator and are zeroed on `deinit`.
+- Shutdown is process-wide: run at most one service per process.
+
+### C hosts
+
+`include/zopentracker.h` exposes the same contract: `zt_initialize`,
+`zt_host_create`, `zt_host_run` (blocking), `zt_host_wait_ready`,
+`zt_host_manage`, `zt_host_stop` and `zt_host_destroy`. Link
+`libzopentracker.a` with libc and pthread (on Windows also `ws2_32`,
+`bcrypt` and `advapi32`). The C ABI is implemented in Zig
+([src/capi.zig](../src/capi.zig), `export fn`) and the header is
+hand-written. [examples/host_c_abi.zig](../examples/host_c_abi.zig) calls
+only the declarations the build translates from `zopentracker.h`, linked
+against `libzopentracker.a`, so a header/export mismatch fails
+`test-embedded`: it runs the service on a thread, creates and lists a group
+in-process, checks the buffer bound and stops it.
+`zt_host_manage` copies the response body into a caller buffer and returns
+`ZT_ERROR_BUFFER_TOO_SMALL` with the required length in `*out_len` when it
+does not fit.
+
+## Core module (socket-free tracker)
+
 The `zopentracker-core` module provides one in-memory tracker per `Tracker`
 instance. It opens no listeners or files, installs no signal handlers, and
 starts no worker threads. The host provides an allocator, `std.Io`, scheduling,
 source addresses and any private identity checks. This module can be linked
-without libc, SQLite or mbedTLS. The full `zopentracker` module exports the
+without libc, libmdbx or mbedTLS. The full `zopentracker` module exports the
 same API under `embedded`. Import one of these two modules in a program.
 
-The original design used “embedded” for SQLite storage. This API adds an
+The original design used “embedded” for its (then SQLite) storage. This API adds an
 in-process data plane while retaining the original separation between
 network parsing, sharded peer state and durable policy. The standalone
 server owns the management UI, TLS, SQL accounting, enforcement, audit,
