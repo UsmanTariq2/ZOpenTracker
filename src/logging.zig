@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const Presentation = enum(u8) {
+pub const Presentation = enum(u8) {
     structured,
     human_plain,
     human_color,
@@ -11,13 +11,29 @@ var presentation: std.atomic.Value(u8) = .init(
 );
 
 pub fn configure(human: bool, color: bool) void {
-    const selected: Presentation = if (!human)
+    setPresentation(if (!human)
         .structured
     else if (color)
         .human_color
     else
-        .human_plain;
+        .human_plain);
+}
+
+pub fn setPresentation(selected: Presentation) void {
     presentation.store(@backingInt(selected), .release);
+}
+
+/// JSON unless standard error is a terminal. Color also needs NO_COLOR to be
+/// unset or empty and TERM to be anything but "dumb".
+pub fn choosePresentation(
+    is_terminal: bool,
+    no_color: ?[]const u8,
+    term: ?[]const u8,
+) Presentation {
+    if (!is_terminal) return .structured;
+    if (no_color) |value| if (value.len != 0) return .human_plain;
+    if (term) |value| if (std.mem.eql(u8, value, "dumb")) return .human_plain;
+    return .human_color;
 }
 
 pub fn err(comptime format: []const u8, args: anytype) void {
@@ -84,18 +100,56 @@ fn writeWithLevels(
     locked.file_writer.interface.writeAll(line) catch {};
 }
 
+/// Log text for a terminal. Configuration, certificates and peers can supply
+/// parts of a message, so control characters, bidirectional overrides and
+/// invalid UTF-8 are printed as escapes instead of reaching the terminal.
+const TerminalText = struct {
+    bytes: []const u8,
+
+    pub fn format(self: TerminalText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < self.bytes.len) {
+            const rest = self.bytes[i..];
+            const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
+            const codepoint: ?u21 = if (len == 0 or len > rest.len)
+                null
+            else
+                std.unicode.utf8Decode(rest[0..len]) catch null;
+            const value = codepoint orelse {
+                try writer.print("\\x{x:0>2}", .{rest[0]});
+                i += 1;
+                continue;
+            };
+            switch (value) {
+                0...0x1f, 0x7f => try writer.print("\\x{x:0>2}", .{value}),
+                // C1 controls (0x9b is a one-character CSI), line separators
+                // and bidirectional formatting.
+                0x80...0x9f,
+                0x061c,
+                0x200e...0x200f,
+                0x2028...0x202e,
+                0x2066...0x2069,
+                => try writer.print("\\u{{{x}}}", .{value}),
+                else => try writer.writeAll(rest[0..len]),
+            }
+            i += len;
+        }
+    }
+};
+
 fn renderHuman(
     out: []u8,
     level: []const u8,
-    message: []const u8,
+    text: []const u8,
     color: bool,
 ) ![]const u8 {
+    const message: TerminalText = .{ .bytes = text };
     const reset = if (color) "\x1b[0m" else "";
     if (std.mem.eql(u8, level, "success")) {
         const style = if (color) "\x1b[1;38;2;72;201;120m" else "";
         return std.fmt.bufPrint(
             out,
-            "\n{s}✓  SUCCESS{s}\n{s}   {s}{s}\n\n",
+            "\n{s}✓  SUCCESS{s}\n{s}   {f}{s}\n\n",
             .{ style, reset, style, message, reset },
         );
     }
@@ -103,7 +157,7 @@ fn renderHuman(
         const style = if (color) "\x1b[1;38;2;255;99;99m" else "";
         return std.fmt.bufPrint(
             out,
-            "{s}✕  Error{s}  {s}\n",
+            "{s}✕  Error{s}  {f}\n",
             .{ style, reset, message },
         );
     }
@@ -111,7 +165,7 @@ fn renderHuman(
         const style = if (color) "\x1b[1;38;2;255;193;7m" else "";
         return std.fmt.bufPrint(
             out,
-            "{s}⚠  Warning{s}  {s}\n",
+            "{s}⚠  Warning{s}  {f}\n",
             .{ style, reset, message },
         );
     }
@@ -119,14 +173,14 @@ fn renderHuman(
         const style = if (color) "\x1b[2;38;2;148;163;184m" else "";
         return std.fmt.bufPrint(
             out,
-            "{s}·  Debug{s}  {s}\n",
+            "{s}·  Debug{s}  {f}\n",
             .{ style, reset, message },
         );
     }
     const style = if (color) "\x1b[1;38;2;56;189;248m" else "";
     return std.fmt.bufPrint(
         out,
-        "{s}•{s}  {s}\n",
+        "{s}•{s}  {f}\n",
         .{ style, reset, message },
     );
 }
@@ -193,4 +247,39 @@ test "colored human logger output uses true-color terminal sequences" {
         line,
         "Private UDP is enabled.\n",
     ));
+}
+
+test "presentation follows the terminal, NO_COLOR and TERM" {
+    const cases = [_]struct { bool, ?[]const u8, ?[]const u8, Presentation }{
+        .{ false, null, "xterm-256color", .structured },
+        .{ false, "1", "dumb", .structured },
+        .{ true, null, "xterm-256color", .human_color },
+        .{ true, null, null, .human_color },
+        .{ true, "", "xterm-256color", .human_color },
+        .{ true, "1", "xterm-256color", .human_plain },
+        .{ true, "0", null, .human_plain },
+        .{ true, null, "dumb", .human_plain },
+        .{ true, "", "dumb", .human_plain },
+    };
+    for (cases) |case|
+        try std.testing.expectEqual(case[3], choosePresentation(case[0], case[1], case[2]));
+}
+
+test "human logger output escapes terminal control data in messages" {
+    const hostile = "a\x1b[2J\x07\r\nb\x7f\u{9b}31m\u{202e}\xff é✓";
+    for ([_][]const u8{ "info", "warning", "error", "success", "debug" }) |level| {
+        var output: [512]u8 = undefined;
+        const line = try renderHuman(&output, level, hostile, false);
+        try std.testing.expect(std.mem.find(
+            u8,
+            line,
+            "a\\x1b[2J\\x07\\x0d\\x0ab\\x7f\\u{9b}31m\\u{202e}\\xff é✓\n",
+        ) != null);
+        try std.testing.expect(std.mem.findScalar(u8, line, 0x1b) == null);
+    }
+    // A full-size message still fits the line buffer when every byte is escaped.
+    const controls: [1024]u8 = @splat(0x1b);
+    var output: [8192]u8 = undefined;
+    const line = try renderHuman(&output, "success", &controls, true);
+    try std.testing.expect(std.mem.endsWith(u8, line, "\\x1b\x1b[0m\n\n"));
 }

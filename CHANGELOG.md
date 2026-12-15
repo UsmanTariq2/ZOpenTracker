@@ -76,6 +76,9 @@ directory.
 - TLS and QUIC glue rewritten from C shims to Zig over `translate-c`;
   vendored C is compiled with per-function sections.
 - Stripped non-Windows builds drop unwind tables.
+- Readable log lines in a terminal honor `NO_COLOR` and `TERM=dumb` and escape
+  control characters. Errors that stop startup use the same form as other log
+  lines, so redirected output is JSON there too.
 - Faster peer sampling and queue ownership.
 - Mbed TLS updated to 4.3.0 with threaded crypto.
 

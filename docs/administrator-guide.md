@@ -323,10 +323,22 @@ caps, source-prefix limits, and administrator-principal limits.
 
 ### Startup output
 
-The tracker logs one bounded JSON object per line to standard error, in a
-terminal as well as under a service manager. The message "ZOpenTracker started
-successfully and is ready to accept peers." is logged only after the configured
-tracker and management listeners and their worker groups have started.
+The tracker logs to standard error:
+
+- **In a terminal:** readable lines with symbols, in color unless `NO_COLOR` is
+  set to a non-empty value or `TERM` is `dumb`. Control characters inside a
+  message are shown as escapes such as `\x1b`.
+- **Redirected**, for example to a file or a service manager: one bounded JSON
+  object per line, with `level` and `message`.
+
+```text
+{"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers."}
+{"level":"error","message":"AddressInUse"}
+```
+
+The first message is logged only after the configured tracker and management
+listeners and their worker groups have started. An error that stops startup is
+logged in the same form, and the process exits with status 1.
 
 ## 6. Administrator and token lifecycle
 

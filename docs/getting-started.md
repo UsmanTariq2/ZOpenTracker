@@ -127,21 +127,34 @@ listener opens. Edit the file only while the tracker is stopped.
 
 ## 5. Start the tracker
 
-Start the binary from the directory that contains `tracker-data/`. It logs one
-JSON object per line to standard error, in a terminal as well as under a
-service manager. The last line below appears only after all configured
-listeners and worker groups are ready. This is the second start of a new
-installation, with a native Linux build on a machine with at least 8 CPUs:
+Start the binary from the directory that contains `tracker-data/`. In a
+terminal it prints readable status lines. The success message appears only
+after all configured listeners and worker groups are ready. This is the second
+start of a new installation, with a native Linux build on a machine with at
+least 8 CPUs:
 
 ```text
-{"level":"info","message":"Starting ZOpenTracker 0.3.0"}
-{"level":"info","message":"Configuration loaded from tracker-data/zopentracker.json"}
-{"level":"warning","message":"using an ephemeral UDP connection secret; tokens reset on restart"}
-{"level":"info","message":"HTTP/3 tracker ready on UDP [::1]:6970 (QUIC, TLS 1.3, groups X25519MLKEM768,X25519,secp256r1,secp384r1, nghttp3 1.19.0)"}
+•  Starting ZOpenTracker 0.3.0
+•  Configuration loaded from tracker-data/zopentracker.json
+⚠  Warning  using an ephemeral UDP connection secret; tokens reset on restart
+•  HTTP/3 tracker ready on UDP [::1]:6970 (QUIC, TLS 1.3, groups X25519MLKEM768,X25519,secp256r1,secp384r1, nghttp3 1.19.0)
+•  TCP tracker ready on [::1]:6969 using HTTPS
+•  UDP tracker ready on [::1]:6969 using BEP 15 (shared socket, mmsg I/O, batch 16)
+•  Network mode: IPv6-only; workers: 8 TCP and 8 UDP
+•  Local management ready at http://[::1]:9090
+
+✓  SUCCESS
+   ZOpenTracker started successfully and is ready to accept peers.
+```
+
+Symbols are colored unless `NO_COLOR` is set to a non-empty value or `TERM` is
+`dumb`.
+
+When standard error goes to a file or a service manager, the same messages are
+JSON, one object per line:
+
+```text
 {"level":"info","message":"TCP tracker ready on [::1]:6969 using HTTPS"}
-{"level":"info","message":"UDP tracker ready on [::1]:6969 using BEP 15 (shared socket, mmsg I/O, batch 16)"}
-{"level":"info","message":"Network mode: IPv6-only; workers: 8 TCP and 8 UDP"}
-{"level":"info","message":"Local management ready at http://[::1]:9090"}
 {"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers."}
 ```
 
