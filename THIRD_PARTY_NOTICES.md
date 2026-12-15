@@ -9,6 +9,24 @@ SQLite is in the [public domain](https://sqlite.org/copyright.html).
 
 Archive SHA3-256 `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214`.
 
+## libmdbx 0.14.4
+
+[`vendor/libmdbx-0.14.4`](vendor/libmdbx-0.14.4) contains the amalgamated
+libmdbx source (`mdbx.c`, `mdbx.h`, `mdbx-internals.h`) and its `LICENSE`,
+`NOTICE`, `COPYRIGHT` and `VERSION.json`, unmodified, from the `v0.14.4`
+release (<https://sourcecraft.dev/dqdkfa/libmdbx>, mirrored at
+<https://github.com/Mithril-mine/libmdbx>).
+
+Copyright 2015-2026 Leonid Yuriev. Licensed under the
+[Apache License 2.0](vendor/libmdbx-0.14.4/LICENSE); see
+[`NOTICE`](vendor/libmdbx-0.14.4/NOTICE) and
+[`COPYRIGHT`](vendor/libmdbx-0.14.4/COPYRIGHT), which also records its
+derivation from LMDB by Howard Chu. Include the license, NOTICE and COPYRIGHT
+texts when distributing a binary.
+
+Archive SHA-256 for `libmdbx-v0.14.4.tar.gz` is
+`fb53f23ae6d9ed219b09792b1687b2f48598b95cfd12afb437d9d5e953052c21`.
+
 ## Mbed TLS 4.3.0 and TF-PSA-Crypto 1.3.0
 
 The native TLS backend uses a source subset from the
