@@ -4,6 +4,16 @@ const builtin = @import("builtin");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const tls_backend = b.option(
+        TlsBackend,
+        "tls-backend",
+        "TLS library: openssl (system, PQ hybrid X25519MLKEM768) or mbedtls (vendored, static, classical)",
+    ) orelse .mbedtls;
+    mbedtls_tls12 = b.option(
+        bool,
+        "tls12",
+        "Compile TLS 1.2 server support into the Mbed TLS backend (default true; false makes Mbed TLS builds TLS 1.3 only)",
+    ) orelse true;
 
     const core = b.addModule("zopentracker-core", .{
         .root_source_file = b.path("src/embedded.zig"),
@@ -28,7 +38,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     addStorage(b, mod, target, optimize);
-    addMbedTls(b, mod, target, optimize);
+    addTls(b, mod, target, optimize, tls_backend);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(mod);
 
@@ -45,7 +55,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
-    addProfileBuildSteps(b, target);
+    addProfileBuildSteps(b, target, tls_backend);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -59,7 +69,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .fast,
     });
     addStorage(b, benchmark_mod, target, .fast);
-    addMbedTls(b, benchmark_mod, target, .fast);
+    addTls(b, benchmark_mod, target, .fast, .mbedtls);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(benchmark_mod);
     const benchmark = b.addExecutable(.{
@@ -586,6 +596,7 @@ pub fn build(b: *std.Build) void {
 fn addProfileBuildSteps(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
+    tls_backend: TlsBackend,
 ) void {
     const profiles = [_]struct {
         step_name: []const u8,
@@ -620,7 +631,7 @@ fn addProfileBuildSteps(
             .optimize = profile.optimize,
         });
         addStorage(b, profile_mod, target, profile.optimize);
-        addMbedTls(b, profile_mod, target, profile.optimize);
+        addTls(b, profile_mod, target, profile.optimize, tls_backend);
         if (target.result.os.tag == .windows)
             addWindowsSystemLibraries(profile_mod);
 
@@ -711,6 +722,78 @@ fn addWindowsSystemLibraries(module: *std.Build.Module) void {
     module.linkSystemLibrary("advapi32", .{});
 }
 
+const TlsBackend = enum { mbedtls, openssl };
+
+/// `-Dtls12`, read once in build() and applied by every addMbedTls call.
+var mbedtls_tls12: bool = true;
+
+fn addTls(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    backend: TlsBackend,
+) void {
+    const options = b.addOptions();
+    options.addOption(bool, "tls_openssl", backend == .openssl);
+    module.addOptions("transport_options", options);
+    switch (backend) {
+        .mbedtls => addMbedTls(b, module, target, optimize),
+        .openssl => addOpenSslTls(b, module, target, optimize),
+    }
+}
+
+/// System OpenSSL (3.5+, dynamically linked) behind the same zot_tls_* shim
+/// API as Mbed TLS. Gives TCP TLS the X25519MLKEM768 hybrid group.
+fn addOpenSslTls(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) void {
+    // Pure Zig backend (src/tls/openssl_shim.zig) over translate-c'd
+    // OpenSSL headers; the include list is generated, no C file is kept.
+    const headers = b.addWriteFiles().add("openssl_imports.h",
+        \\#include <openssl/bio.h>
+        \\#include <openssl/encoder.h>
+        \\#include <openssl/err.h>
+        \\#include <openssl/evp.h>
+        \\#include <openssl/opensslv.h>
+        \\#include <openssl/pem.h>
+        \\#include <openssl/quic.h>
+        \\#include <openssl/rand.h>
+        \\#include <openssl/ssl.h>
+        \\#include <openssl/x509.h>
+        \\#include <openssl/x509v3.h>
+        \\#include <sys/socket.h>
+        \\
+    );
+    const translate = b.addTranslateC(.{
+        .root_source_file = headers,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    translate.defineCMacro("OPENSSL_NO_DEPRECATED_3_0", null);
+    const openssl_c = translate.createModule();
+    openssl_c.linkSystemLibrary("ssl", .{});
+    openssl_c.linkSystemLibrary("crypto", .{});
+    const backend = b.createModule(.{
+        .root_source_file = b.path("src/tls/openssl_shim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "openssl_c", .module = openssl_c }},
+    });
+    backend.linkSystemLibrary("ssl", .{});
+    backend.linkSystemLibrary("crypto", .{});
+    module.addImport("tls_backend", backend);
+    module.link_libc = true;
+    module.linkSystemLibrary("pthread", .{});
+    module.linkSystemLibrary("ssl", .{});
+    module.linkSystemLibrary("crypto", .{});
+}
+
 fn addMbedTls(
     b: *std.Build,
     module: *std.Build.Module,
@@ -728,13 +811,44 @@ fn addMbedTls(
         tls_path ++ "/tf-psa-crypto/drivers/builtin/include",
     );
 
+    // The backend glue is Zig (src/tls/mbedtls_shim.zig); only the vendored
+    // library is C. translate-c sees the same user config defines as the
+    // library build so struct layouts agree.
+    const headers = b.addWriteFiles().add("mbedtls_imports.h",
+        \\#include "mbedtls/error.h"
+        \\#include "mbedtls/net_sockets.h"
+        \\#include "mbedtls/oid.h"
+        \\#include "mbedtls/pk.h"
+        \\#include "mbedtls/ssl.h"
+        \\#include "mbedtls/ssl_ciphersuites.h"
+        \\#include "mbedtls/version.h"
+        \\#include "mbedtls/x509_crt.h"
+        \\#include "psa/crypto.h"
+        \\#include "tf-psa-crypto/build_info.h"
+        \\
+    );
     const translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/tls/mbedtls_shim.h"),
+        .root_source_file = headers,
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     translate.addIncludePath(shim_include);
-    module.addImport("mbedtls_shim", translate.createModule());
+    translate.addIncludePath(include);
+    translate.addIncludePath(psa_include);
+    translate.addIncludePath(builtin_include);
+    translate.addIncludePath(b.path(tls_path ++ "/tf-psa-crypto/drivers/pqcp/include"));
+    translate.addIncludePath(b.path(tls_path ++ "/tf-psa-crypto/drivers/everest/include"));
+    translate.defineCMacro("MBEDTLS_USER_CONFIG_FILE", "\"zopentracker_mbedtls_user_config.h\"");
+    translate.defineCMacro("TF_PSA_CRYPTO_USER_CONFIG_FILE", "\"zopentracker_psa_crypto_user_config.h\"");
+    if (!mbedtls_tls12) translate.defineCMacro("ZOT_TLS_NO_TLS12", null);
+    module.addImport("tls_backend", b.createModule(.{
+        .root_source_file = b.path("src/tls/mbedtls_shim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "mbedtls_c", .module = translate.createModule() }},
+    }));
 
     module.link_libc = true;
     module.linkSystemLibrary("pthread", .{});
@@ -779,17 +893,17 @@ fn addMbedTls(
     ));
     module.addIncludePath(psa);
 
-    const flags = &.{
+    const base_flags = [_][]const u8{
         "-std=c99",
         "-DMBEDTLS_USER_CONFIG_FILE=\"zopentracker_mbedtls_user_config.h\"",
         "-DTF_PSA_CRYPTO_USER_CONFIG_FILE=\"zopentracker_psa_crypto_user_config.h\"",
         "-Wno-unused-function",
         "-Wno-unused-parameter",
     };
-    module.addCSourceFile(.{
-        .file = b.path("src/tls/mbedtls_shim.c"),
-        .flags = flags,
-    });
+    const flags: []const []const u8 = if (mbedtls_tls12)
+        &base_flags
+    else
+        &(base_flags ++ [_][]const u8{"-DZOT_TLS_NO_TLS12"});
     module.addCSourceFiles(.{
         .root = vendor,
         .files = &.{
@@ -810,7 +924,6 @@ fn addMbedTls(
             "library/x509_oid.c",
             "library/x509.c",
             "library/x509write_crt.c",
-            "library/x509write_csr.c",
             "library/x509write.c",
             "tf-psa-crypto/core/psa_crypto_client.c",
             "tf-psa-crypto/core/psa_crypto_driver_wrappers_no_static.c",

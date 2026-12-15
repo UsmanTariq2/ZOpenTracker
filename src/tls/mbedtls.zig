@@ -1,5 +1,18 @@
+//! Backend-neutral TLS facade over the zot_tls_* surface of the `tls_backend`
+//! module: either mbedtls_shim.zig (vendored Mbed TLS, static, classical
+//! ECDHE) or openssl_shim.zig (system OpenSSL 3.5+, X25519MLKEM768 hybrid
+//! first), both Zig over translate-c'd headers; see
+//! `-Dtls-backend` in build.zig and docs/transport.md.
 const std = @import("std");
-const c = @import("mbedtls_shim");
+const c = @import("tls_backend");
+
+/// True when the linked backend is OpenSSL (post-quantum hybrid capable).
+pub const is_openssl = @import("transport_options").tls_openssl;
+
+/// False for Mbed TLS builds made with `-Dtls12=false` (TLS 1.3 only).
+pub const tls12_available = c.tls12_available;
+
+var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);
 
 pub const MinimumVersion = enum(c_int) {
     tls1_2 = c.ZOT_TLS_MIN_1_2,
@@ -25,10 +38,17 @@ pub const Server = struct {
         minimum_version: MinimumVersion,
         error_buffer: *[error_buffer_length]u8,
     ) Error!Server {
+        // A TLS 1.3-only build serves TLS 1.3 when tls1_2 is configured, so
+        // the default configuration keeps working. It says so once.
+        const effective: MinimumVersion = if (minimum_version == .tls1_2 and !tls12_available) effective: {
+            if (!tls12_fallback_logged.swap(true, .monotonic))
+                std.log.warn("minimum_version tls1_2 requested, but this build has no TLS 1.2 (-Dtls12=false); serving TLS 1.3 only", .{});
+            break :effective .tls1_3;
+        } else minimum_version;
         const handle = c.zot_tls_server_create(
             certificate_chain_file,
             private_key_file,
-            @backingInt(minimum_version),
+            @backingInt(effective),
             error_buffer,
             error_buffer.len,
         ) orelse return error.ConfigurationFailed;
@@ -192,7 +212,17 @@ pub const Session = struct {
     pub fn closeNotify(self: *Session) void {
         _ = c.zot_tls_close_notify(self.handle);
     }
+
+    /// Negotiated key exchange group (e.g. "X25519MLKEM768"), "" if unknown.
+    pub fn group(self: *Session) []const u8 {
+        return std.mem.span(c.zot_tls_session_group(self.handle));
+    }
 };
+
+/// Configured key exchange groups in server preference order.
+pub fn keyExchangeGroups() []const u8 {
+    return std.mem.span(c.zot_tls_key_exchange_groups());
+}
 
 pub fn version() []const u8 {
     return std.mem.span(c.zot_tls_version());
@@ -226,56 +256,6 @@ pub fn validateFiles(
     server.deinit();
 }
 
-pub fn inspectCertificate(
-    allocator: std.mem.Allocator,
-    certificate_file: []const u8,
-    output: []u8,
-    error_buffer: *[error_buffer_length]u8,
-) (std.mem.Allocator.Error || Error)![]const u8 {
-    const certificate = try allocator.dupeSentinel(
-        u8,
-        certificate_file,
-        0,
-    );
-    defer allocator.free(certificate);
-    const length = c.zot_tls_certificate_inspect(
-        certificate,
-        output.ptr,
-        output.len,
-        error_buffer,
-        error_buffer.len,
-    );
-    if (length < 0) return error.ConfigurationFailed;
-    return output[0..@intCast(length)];
-}
-
-pub fn generateCsr(
-    allocator: std.mem.Allocator,
-    hostname: []const u8,
-    csr_output: []u8,
-    key_output: []u8,
-    error_buffer: *[error_buffer_length]u8,
-) (std.mem.Allocator.Error || Error)!struct {
-    csr: []const u8,
-    private_key: []const u8,
-} {
-    const hostname_z = try allocator.dupeSentinel(u8, hostname, 0);
-    defer allocator.free(hostname_z);
-    if (c.zot_tls_generate_csr(
-        hostname_z,
-        csr_output.ptr,
-        csr_output.len,
-        key_output.ptr,
-        key_output.len,
-        error_buffer,
-        error_buffer.len,
-    ) != 0) return error.ConfigurationFailed;
-    return .{
-        .csr = std.mem.sliceTo(csr_output, 0),
-        .private_key = std.mem.sliceTo(key_output, 0),
-    };
-}
-
 pub fn generateSelfSigned(
     allocator: std.mem.Allocator,
     hostname: []const u8,
@@ -307,8 +287,13 @@ pub fn generateSelfSigned(
     };
 }
 
-test "linked Mbed TLS version is the pinned release" {
-    try std.testing.expectEqualStrings("Mbed TLS 4.3.0", version());
+test "linked TLS backend version is the expected release" {
+    if (is_openssl) {
+        try std.testing.expect(std.mem.startsWith(u8, version(), "OpenSSL "));
+        try std.testing.expect(std.mem.startsWith(u8, keyExchangeGroups(), "X25519MLKEM768,"));
+    } else {
+        try std.testing.expectEqualStrings("Mbed TLS 4.3.0", version());
+    }
 }
 
 test "certificate lifecycle generates ECDSA PEM material with bounded inputs" {
@@ -340,45 +325,17 @@ test "certificate lifecycle generates ECDSA PEM material with bounded inputs" {
         generated.private_key,
         "-----BEGIN EC PRIVATE KEY-----",
     ));
-
-    var csr: [8192]u8 = undefined;
-    const request = try generateCsr(
-        std.testing.allocator,
-        "tracker.example.test",
-        &csr,
-        &private_key,
-        &error_buffer,
-    );
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        request.csr,
-        "-----BEGIN CERTIFICATE REQUEST-----",
-    ));
-    try std.testing.expectError(
-        error.ConfigurationFailed,
-        generateCsr(
-            std.testing.allocator,
-            "bad/name",
-            &csr,
-            &private_key,
-            &error_buffer,
-        ),
-    );
 }
 
 test "certificate lifecycle encodes IPv4 and IPv6 identities as IP SANs" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
     var error_buffer: [error_buffer_length]u8 = @splat(0);
     var certificate: [8192]u8 = undefined;
     var private_key: [4096]u8 = undefined;
-    var csr: [8192]u8 = undefined;
-    var inspection_buffer: [8192]u8 = undefined;
 
     for ([_][]const u8{
         "192.0.2.15",
         "2400:adc5:176:5501::1",
-    }, 0..) |address, index| {
+    }) |address| {
         const generated = try generateSelfSigned(
             std.testing.allocator,
             address,
@@ -394,39 +351,31 @@ test "certificate lifecycle encodes IPv4 and IPv6 identities as IP SANs" {
             &private_key,
             &error_buffer,
         );
-        const certificate_path = try std.fmt.allocPrint(
-            std.testing.allocator,
-            ".zig-cache/tmp/{s}/address-{d}.pem",
-            .{ &temporary.sub_path, index },
-        );
-        defer std.testing.allocator.free(certificate_path);
-        try std.Io.Dir.cwd().writeFile(std.testing.io, .{
-            .sub_path = certificate_path,
-            .data = generated.certificate,
-        });
-        const inspection = try inspectCertificate(
-            std.testing.allocator,
-            certificate_path,
-            &inspection_buffer,
-            &error_buffer,
-        );
-        try std.testing.expect(std.mem.find(
-            u8,
-            inspection,
-            "iPAddress",
-        ) != null);
-
-        const request = try generateCsr(
-            std.testing.allocator,
-            address,
-            &csr,
-            &private_key,
-            &error_buffer,
-        );
-        try std.testing.expect(std.mem.startsWith(
-            u8,
-            request.csr,
-            "-----BEGIN CERTIFICATE REQUEST-----",
-        ));
+        // The DER must carry a [7] iPAddress SAN with the raw address bytes.
+        const der = try pemBody(std.testing.allocator, generated.certificate);
+        defer std.testing.allocator.free(der);
+        const ip = try std.Io.net.IpAddress.parse(address, 0);
+        var expected: [18]u8 = undefined;
+        const raw: []const u8 = switch (ip) {
+            .ip4 => |value| &value.bytes,
+            .ip6 => |value| &value.bytes,
+        };
+        expected[0] = 0x87;
+        expected[1] = @intCast(raw.len);
+        @memcpy(expected[2..][0..raw.len], raw);
+        try std.testing.expect(std.mem.find(u8, der, expected[0 .. raw.len + 2]) != null);
     }
+}
+
+fn pemBody(allocator: std.mem.Allocator, pem: []const u8) ![]u8 {
+    const begin = (std.mem.find(u8, pem, "-----\n") orelse return error.InvalidPem) + 6;
+    const end = std.mem.find(u8, pem, "-----END") orelse return error.InvalidPem;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    for (pem[begin..end]) |byte| if (byte != '\n' and byte != '\r') try text.append(allocator, byte);
+    const decoder = std.base64.standard.Decoder;
+    const der = try allocator.alloc(u8, try decoder.calcSizeForSlice(text.items));
+    errdefer allocator.free(der);
+    try decoder.decode(der, text.items);
+    return der;
 }
