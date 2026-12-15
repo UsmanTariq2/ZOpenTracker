@@ -65,8 +65,14 @@ pub const OpenOptions = struct {
     read_only: bool = false,
     create: bool = false,
     durability: Durability = .durable,
-    /// Hard upper bound of the data file.
-    size_upper: isize = 64 * 1024 * 1024 * 1024,
+    /// Hard upper bound of the data file. 32-bit targets map the whole file
+    /// into a 2-4 GiB address space: libmdbx caps them at MAX_MAPSIZE32
+    /// (0x7f000000, or 0x38000000 = 896 MiB on 32-bit Windows), so they
+    /// get 768 MiB, which fits both limits with room for the process.
+    size_upper: isize = if (@bitSizeOf(usize) >= 64)
+        64 * 1024 * 1024 * 1024
+    else
+        768 * 1024 * 1024,
     growth_step: isize = 16 * 1024 * 1024,
     shrink_threshold: isize = 64 * 1024 * 1024,
     max_readers: u64 = 256,

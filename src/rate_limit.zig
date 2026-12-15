@@ -146,7 +146,7 @@ pub const RateLimiter = struct {
 
     fn shardFor(self: *RateLimiter, key: Key) *Shard {
         const hash = std.hash.Wyhash.hash(self.shard_seed, &key);
-        return &self.shards[@as(usize, @intCast(hash)) & (shard_count - 1)];
+        return &self.shards[@as(usize, @truncate(hash)) & (shard_count - 1)];
     }
 
     fn reserveBucket(self: *RateLimiter) bool {

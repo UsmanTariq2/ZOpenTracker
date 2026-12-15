@@ -394,12 +394,12 @@ pub const Manager = struct {
     }
 
     pub fn needsRateReset(self: *const Manager, user_id: u64) bool {
-        return self.shards[user_id % manager_shard_count].initialized_rates.load(.acquire) != 0;
+        return self.shards[@intCast(user_id % manager_shard_count)].initialized_rates.load(.acquire) != 0;
     }
 
     pub fn lock(self: *Manager, user_id: u64) !Guard {
         if (user_id == 0) return error.InvalidPrincipal;
-        const shard = &self.shards[user_id % manager_shard_count];
+        const shard = &self.shards[@intCast(user_id % manager_shard_count)];
         shard.mutex.lockUncancelable(self.io);
         errdefer shard.mutex.unlock(self.io);
         if (shard.states.getPtr(user_id)) |state| {
@@ -426,7 +426,7 @@ pub const Manager = struct {
 
     pub fn lockExisting(self: *Manager, user_id: u64) ?Guard {
         if (user_id == 0) return null;
-        const shard = &self.shards[user_id % manager_shard_count];
+        const shard = &self.shards[@intCast(user_id % manager_shard_count)];
         shard.mutex.lockUncancelable(self.io);
         const state = shard.states.getPtr(user_id) orelse {
             shard.mutex.unlock(self.io);
@@ -441,7 +441,7 @@ pub const Manager = struct {
     }
 
     pub fn counts(self: *Manager, user_id: u64) ?Counts {
-        const shard = &self.shards[user_id % manager_shard_count];
+        const shard = &self.shards[@intCast(user_id % manager_shard_count)];
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
         return if (shard.states.get(user_id)) |state| state.counts else null;

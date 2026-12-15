@@ -762,10 +762,21 @@ fn addStorage(
     };
     // Per-function sections let the release linker drop unused entry
     // points; Zig's self-hosted Debug linker drops the symbols instead.
-    const flags: []const []const u8 = if (optimize == .debug)
+    const section_flags: []const []const u8 = if (optimize == .debug)
         &base_flags
     else
         &(base_flags ++ [_][]const u8{ "-ffunction-sections", "-fdata-sections" });
+    // libmdbx's fallback SEH for non-MSVC Windows compilers patches the x86
+    // `Eip`/`Rip` context register and fails to compile for aarch64. Clang
+    // implements `__try`/`__except` there, so use native SEH on that target.
+    const flags: []const []const u8 = if (target.result.os.tag == .windows and
+        target.result.cpu.arch == .aarch64)
+        std.mem.concat(b.allocator, []const u8, &.{
+            section_flags,
+            &.{ "-DMDBX_NATIVE_SEH=1", "-fms-extensions" },
+        }) catch @panic("OOM")
+    else
+        section_flags;
     module.addCSourceFile(.{
         .file = b.path(mdbx_path ++ "/mdbx.c"),
         .flags = flags,

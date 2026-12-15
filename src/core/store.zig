@@ -600,7 +600,7 @@ pub const Store = struct {
 
     fn shardIndex(self: *const Store, hash: types.InfoHash) usize {
         const hashed = std.hash.Wyhash.hash(self.shard_seed, &hash);
-        return @as(usize, @intCast(hashed)) & (self.shards.len - 1);
+        return @as(usize, @truncate(hashed)) & (self.shards.len - 1);
     }
 
     fn createSwarmLocked(

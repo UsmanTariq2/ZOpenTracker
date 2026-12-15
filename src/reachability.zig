@@ -154,7 +154,7 @@ pub const PrefixGate = struct {
         const key = prefixKey(source);
         const hash = std.hash.Wyhash.hash(self.seed, &key);
         const shard = &self.shards[
-            @as(usize, @intCast(hash)) & (prefix_shards - 1)
+            @as(usize, @truncate(hash)) & (prefix_shards - 1)
         ];
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
