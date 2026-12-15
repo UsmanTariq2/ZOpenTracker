@@ -334,7 +334,9 @@ What this says:
   That has not been measured.
 
 Limits: loopback only, and the clients run on the SMT siblings of the server
-cores. Repeat on a real NIC before changing a default. To reproduce one
+cores. The load generator requests no peers, and the tracker never hands out
+loopback addresses, so every reply is the 20-byte minimum. Replies with a peer
+list cost more. Repeat on a real NIC before changing a default. To reproduce one
 cell:
 
 ```text

@@ -59,6 +59,11 @@ zig build integration -Dudp-socket-mode=reuseport  # auto, shared, reuseport
 rebuild. The WebUI test starts the tracker without arguments, so the choice
 does not reach it.
 
+### Fixtures
+
+The files in `examples/import-v1/` are fixtures for the unit tests of the old
+v1 policy validator. They are not runtime policy or credential files.
+
 ### Failures
 
 A failing test prints the output of each process it started.

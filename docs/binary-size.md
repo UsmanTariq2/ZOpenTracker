@@ -157,6 +157,17 @@ builds omit those flags because Zig's self-hosted Debug linker then drops
 its symbols. [Storage](storage.md) gives the decision, throughput and
 layout.
 
+## Current x86_64 Linux sizes
+
+Built on 15 December 2026 at commit 1b2daf5, stripped. They replace the
+x86_64-linux figures above, which predate later changes.
+
+| Build | Size |
+| --- | ---: |
+| `zig build release-small` (OpenSSL linked dynamically, HTTP/3) | 1,461,736 |
+| `zig build release-fast` (OpenSSL linked dynamically, HTTP/3) | 2,435,896 |
+| Static Mbed TLS, `small` (first command below) | 1,509,064 |
+
 ## Reproducing
 
 ```sh

@@ -1,257 +1,320 @@
 # ZOpenTracker
 
-ZOpenTracker is a BitTorrent tracker for public and authenticated private
-swarms. Run it as a standalone service managed from a browser console and
-authenticated HTTP API, embed the full service (managed in-process from Zig
-or C, no WebUI) in another application, or embed only its in-memory tracker.
+ZOpenTracker is a BitTorrent tracker written in Zig, for public and private
+swarms. It is one small executable that serves HTTPS and UDP announces, plus
+HTTP/3 on Linux. It keeps live peers in memory and comes with a browser
+console and a management API. You can also embed the full service in a Zig or
+C program, or use only its in-memory core from Zig.
 
-Start with the [documentation index](docs/README.md),
-[architecture](docs/architecture.md) and
-[implementation and release guide](docs/implementation.md).
-
-| Goal | Entry point |
+| | |
 | --- | --- |
-| Run a standalone service | [Getting started](docs/getting-started.md) and [administrator guide](docs/administrator-guide.md) |
-| Manage it from a browser or HTTP client | [Web console and management API](docs/web-api.md) |
-| Embed the full service (`-Dprofile=embedded`) | [Embedding guide](docs/embedding.md), [Zig host](examples/host.zig) and [C ABI](include/zopentracker.h) |
-| Import a socket-free tracker | [Embedding guide](docs/embedding.md#core-module-socket-free-tracker) and [runnable example](examples/embedded.zig) |
-| Understand binary size | [Binary size](docs/binary-size.md) |
-| Evaluate performance | [Store measurements](docs/core-review.md) and [sampling implementation](docs/core-implementation.md) |
+| **Estimated capacity** | 20 million peers on one server, in about 6.5 GB of RAM. That is 1 million users with 20 torrents each. Large public trackers need [one setting raised](#how-many-users-can-it-handle) |
+| **UDP speed** | 1.89 million announces per second with 8 workers on an 8-core desktop, over loopback, without peer lists in the replies |
+| **Memory** | 327 bytes per peer, measured with 1 million peers in 100,000 swarms |
+| **Private accounting** | About 174,000 durable updates per second |
+| **Size** | About 1.5 MB, with the browser console included |
+
+[How the numbers were obtained](#performance) ·
+[Quick start](#quick-start) ·
+[Embedding](#embedding) ·
+[Documentation](docs/README.md)
+
+## Performance
+
+All figures are from one desktop machine: AMD Ryzen 7 9700X (8 cores, 16
+threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1.
+
+**UDP announces, end to end over loopback**, default I/O settings, median of
+six runs:
+
+| UDP workers | 1 | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Announces per second | 529,000 | 889,000 | 1,476,000 | 1,892,000 |
+
+**Individual parts:**
+
+| What | Result |
+| --- | ---: |
+| UDP, 8 workers, with 1 million peers already in memory | 1.57 million announces/s |
+| Peer store alone, no network, 4,096 swarms, 16 workers | 21.8 million announces/s |
+| Peer store alone, no network, every request on one 65,536-peer swarm | 1.2 million announces/s |
+| Durable accounting alone, no network, one writer | 173,000–175,500 updates/s |
+
+Why it is fast:
+
+- **No database on the announce path.** Peers and access rules are in memory.
+  Private accounting is queued and written in batches by a separate thread.
+- **Swarms are sharded.** Announces for different torrents rarely wait for
+  each other.
+- **UDP is batched.** On Linux, one system call can receive or send up to 16
+  packets.
+- **Cheap connection checks.** Validating a UDP connection ID takes about
+  17 ns.
+
+**Read these limits with the numbers.** They are loopback results, not
+production throughput:
+
+- No real network card was used. Packet rate or bandwidth on a real link may
+  run out first.
+- The load generator ran on the same CPU as the tracker, with rate limits off.
+- The UDP replies carried swarm counts but no peer addresses. The worker table
+  comes from clients that asked for none, and the tracker never hands out
+  loopback addresses. Real replies are larger and cost more. The store figures
+  do include picking up to 50 peers.
+- Each test client reused its connection ID. A real client usually needs an
+  extra connect round trip for each announce.
+- The two store figures predate some later changes to the store.
+- TLS and private accounting add work. HTTPS and HTTP/3 announce rates have
+  not been measured on this machine.
+
+Sources: [UDP](docs/udp-architecture.md#measurements),
+[store](docs/core-implementation.md#small-swarms-and-memory),
+[single swarm](docs/core-review.md#evidence-before-the-sparse-family-change),
+[accounting](docs/storage.md#measurements),
+[memory and loaded UDP](bench/results/2026-12-15-memory-per-peer.md).
+[bench/README.md](bench/README.md) explains how to run them yourself.
+
+## How many users can it handle?
+
+**About 20 million peers per server, by estimate.** The largest population
+actually held in a test was 1 million peers. The rest is arithmetic.
+
+A *peer* is one client on one torrent, so a user seeding 20 torrents counts
+as 20 peers. For 20 million peers:
+
+| Torrents per user | Users |
+| ---: | ---: |
+| 1 | 20 million |
+| 5 | 4 million |
+| 20 | 1 million |
+| 100 | 200,000 |
+
+A client that announces over both IPv4 and IPv6 can count twice towards the
+limit.
+
+Two limits matter, and the lower one wins:
+
+| Limit | Calculation | Result |
+| --- | --- | ---: |
+| **Peers in memory** | Default `max_peers`; 20 million × 327 bytes ≈ 6.5 GB | **20 million** |
+| Announce rate, default UDP connect ceiling | 100,000 connects/s × 1,800 s between announces | 180 million |
+
+So the peer limit applies long before the announce rate does. At the default
+30-minute interval, 20 million peers send only about 11,000 announces per
+second, under 1% of the loopback rate. With 50 IPv4 peers in each reply, that
+is an estimated 35 Mbit/s of outgoing traffic.
+
+Before you plan for that scale:
+
+- **RAM:** 6.5 GB is the tracker alone. Leave room for growth, connections and
+  the operating system; 16 GB is a sensible starting point. Memory per peer
+  rises when most swarms have only one or two peers.
+- **Many networks:** the rate limiter is on by default. It remembers at most
+  100,000 source networks (IPv4 /24 or IPv6 /64) and refuses new ones when it
+  is full. A large public tracker must raise `rate_limits.max_prefixes` to
+  reach these numbers.
+- **Above 20 million:** raise `max_peers` and `max_sessions`, and `max_swarms`
+  (default 2 million) if needed. Test first: clean-up checks at most 10,000
+  entries per second, so clients that vanish without saying goodbye stay
+  counted for longer as the population grows.
+- **One server only:** there is no clustering. Two instances do not share
+  peers.
+
+The [administrator guide](docs/administrator-guide.md#14-performance-and-capacity)
+has the details.
+
+## Features
+
+**Tracker**
+
+- HTTP and HTTPS announce and multi-torrent scrape, with compact peer lists.
+- UDP announce and scrape (BEP 15), with authenticated private announces for
+  clients that support BEP 41.
+- HTTP/3 in Linux builds that use the system's OpenSSL 4. Clients can
+  always fall back to HTTPS.
+- IPv4 and IPv6 on one socket, or IPv6 only.
+- v1, v2 and hybrid torrents.
+- Rate limits for each source network, and caps on swarms, peers and
+  connections.
+
+**Encryption**
+
+- TLS 1.2 and 1.3, with certificate reload without a restart.
+- Post-quantum key exchange (X25519MLKEM768) in Linux builds that use the
+  system's OpenSSL. Portable builds use Mbed TLS, with classical key exchange
+  only.
+- UDP tracker traffic is never encrypted. That is how the protocol works.
+
+**Private tracking**
+
+- A separate passkey for each user, with rotation, expiry and revocation.
+- Upload, download and seed-time accounting, written durably to disk.
+- Groups, ratio rules, hit-and-run rules, bonus points, bans, client rules
+  and limits for each user.
+
+**Operation**
+
+- Browser console and JSON management API with an audit log.
+- Prometheus-compatible metrics, health and readiness checks.
+- Storage in [libmdbx](docs/storage.md), compiled in. No database server is
+  needed.
+
+## Quick start
+
+You need [Zig](https://ziglang.org/download/) 0.17.1. These commands are for
+Linux x86_64:
+
+```sh
+git clone https://github.com/UsmanTariq2/ZOpenTracker.git
+cd ZOpenTracker
+zig build release-fast
+
+mkdir run && cd run
+../zig-out/release/release-fast/linux-x86_64/bin/zopentracker
+```
+
+The program takes no arguments. Its first start creates `tracker-data/` in
+the current directory:
+
+| File | Purpose |
+| --- | --- |
+| `initial-admin.token` | The first administrator token. Save it somewhere safe, then delete the file |
+| `zopentracker.json` | Configuration |
+| `zopentracker.db` | Users, torrents and accounting |
+| `tls/` | A self-signed certificate for `localhost` |
+
+**Open the console** at `http://[::1]:9090/admin/` on the same machine and
+paste the token. The same token works with the API:
+
+```sh
+TOKEN=$(cat tracker-data/initial-admin.token)
+curl -g -H "Authorization: Bearer $TOKEN" 'http://[::1]:9090/admin/v1/status'
+```
+
+**Go public.** A new installation listens on `::1` only and accepts only
+torrents you register. To run an open tracker, stop it with Ctrl+C and change
+these values in `tracker-data/zopentracker.json`:
+
+```json
+"network": {"mode": "dual_stack", "bind": "::"},
+"tracker": {"auto_register_public": true},
+```
+
+Replace the files in `tracker-data/tls/` with a certificate for your host
+name, open TCP and UDP port 6969 (and UDP 6970 for HTTP/3), and start it
+again. Keep port 9090 private.
+
+**Announce URLs:**
+
+```text
+https://tracker.example.com:6969/announce
+udp://tracker.example.com:6969/announce
+https://tracker.example.com:6969/<passkey>/announce      private torrents
+```
+
+[Getting started](docs/getting-started.md) continues with private torrents,
+certificates and remote administration.
+
+## Builds
+
+| Command | Result |
+| --- | --- |
+| `zig build release-fast` | Built for speed |
+| `zig build release-small` | Built for size, same features |
+| `zig build debug` | With debug information |
+| `zig build -Doptimize=small -Dwebui=false` | No browser console; the API stays |
+| `zig build -Dprofile=embedded` | Static library and C header |
+
+A native Linux build uses the system's OpenSSL if `pkg-config` finds version
+4.0 or newer. That turns on HTTP/3 and post-quantum TLS, and the program then
+needs OpenSSL 4 at run time. Otherwise the build uses the bundled Mbed TLS.
+To choose it yourself, add `-Dtls-backend=mbedtls -Dhttp3=false`.
+
+On x86_64 Linux, `release-small` gives 1.46 MB with system OpenSSL (not
+counted). A fully static Mbed TLS build is 1.51 MB.
+[Binary size](docs/binary-size.md) breaks this down.
 
 ## Platform requirements
 
-ZOpenTracker targets current platforms only; older versions are not
-supported. So far the current code has run on Linux x86_64 only.
-[CI](docs/ci.md#platform-requirements) describes how the other platforms are
-to be tested, and [Testing](docs/testing.md#what-has-and-has-not-been-run)
-lists what has not been run.
-
-| Platform | Requirement | Release artifacts |
+| Platform | TLS and HTTP/3 | Status |
 | --- | --- | --- |
-| Linux x86_64, aarch64 | Kernel 7.3+ recommended (the target); 6.x is expected to work but is untested, see below. Standard build: glibc 2.38 and OpenSSL 4.0 (`libssl.so.4`), for example Fedora 45 | `standard` (OpenSSL 4, post-quantum TLS, HTTP/3), `minimal` (static), `embedded` |
-| Linux riscv64 | Kernel 7.3+ recommended; 6.x untested, see below | `standard` and `minimal` (static, Mbed TLS), `embedded` |
-| Windows x86_64, aarch64 | Windows 11 24H2 or Windows Server 2025 | `standard`, `minimal`, `embedded` (Mbed TLS) |
-| macOS, FreeBSD, all 32-bit targets (x86, x32, armv7, x86 Windows) | Not supported; only 64-bit x86_64, aarch64 and riscv64 are | None |
-| Toolchain | Zig 0.17.1 exactly; Bun 1.4.5 only to rebuild the WebUI bundle | |
+| Linux x86_64 | OpenSSL 4 with HTTP/3, or Mbed TLS | Developed, tested and measured here |
+| Linux aarch64 | OpenSSL 4 with HTTP/3, or Mbed TLS | Build target |
+| Linux riscv64 | Mbed TLS, no HTTP/3 | Build target |
+| Windows x86_64, aarch64 | Mbed TLS, no HTTP/3 | Build target: Windows 11 24H2 or Server 2025 |
+| macOS, FreeBSD, 32-bit systems | – | Not supported |
 
-Linux 7.3 is the target and recommended kernel, not a hard minimum; nothing
-checks the kernel version. UDP uses `recvmmsg`/`sendmmsg` by default, which
-needs no io_uring. The opt-in io_uring backend (`udp.io_backend = "uring"`)
-probes the features it needs at start-up and refuses to start, with the
-reason, when io_uring is missing or blocked (container seccomp profiles in
-Docker or Kubernetes, `kernel.io_uring_disabled`). 6.x kernels are expected
-to work but are not the support target and have not been tested.
+"Build target" means the project builds for that platform. Test it yourself
+before relying on it.
 
-## Build
+Linux 7.3 is the kernel used for development. Version 6.x is expected to work
+but has not been tested. The default settings do not use io_uring.
 
-Use Zig `0.17.1`. The standalone build includes the browser assets and
-[vendored sources](THIRD_PARTY_NOTICES.md) for libmdbx 0.14.4, Mbed TLS 4.3.0
-and TF-PSA-Crypto 1.3.0. The core-only `zopentracker-core` module uses Zig
-without these C dependencies. Run `zig build example-embedded` to exercise
-a typed announce and an HTTP scrape without starting a server.
+## Embedding
 
-```text
-zig build check
-zig build debug
-zig build release-small
-zig build release-fast
+There are two ways to embed ZOpenTracker:
+
+- **Full service** (`zopentracker-embedded` or `libzopentracker.a`): the
+  listeners, storage and accounting, managed by function calls from Zig or C.
+- **Core only** (`zopentracker-core`): an in-memory tracker with no sockets,
+  threads, files or C dependencies. Your program supplies those.
+
+This is the full service in Zig, shortened from
+[examples/host.zig](examples/host.zig):
+
+```zig
+const zt = @import("zopentracker");
+
+// Once: create the data directory and keep the administrator token.
+var token = try zt.host.initialize(io, allocator, "tracker-data", "operator", 6969);
+
+var host = zt.host.Host.init(io);
+var service = try io.concurrent(zt.host.Host.run, .{ &host, allocator, "tracker-data/zopentracker.json" });
+try host.waitReady(.fromSeconds(10));
+
+var created = try host.manage(allocator, .{
+    .method = .POST,
+    .path = "users",
+    .token = &token,
+    .idempotency_key = "example-user",
+    .body = "{\"name\":\"alice\"}",
+});
+defer created.deinit(allocator);
+
+host.stop();
+try service.await(io);
 ```
 
-All three named profiles retain every tracker, storage, TLS, accounting, and
-management feature. `release-small` minimizes the distributable size;
-`release-fast` gives throughput equal priority; `debug` retains debug
-information and, on Windows, installs its PDB. Outputs are organized as:
+Run the complete examples with `zig build example-host` and
+`zig build example-embedded`. C programs use
+[include/zopentracker.h](include/zopentracker.h). The
+[embedding guide](docs/embedding.md) covers setup, threads and lifetimes.
 
-```text
-zig-out/debug/<os>-<arch>/bin/
-zig-out/release/release-small/<os>-<arch>/bin/
-zig-out/release/release-fast/<os>-<arch>/bin/
-```
+## Documentation
 
-Pass a target normally to build another platform, for example:
+| To | Read |
+| --- | --- |
+| Install and configure it | [Getting started](docs/getting-started.md) |
+| Run it in production | [Administrator guide](docs/administrator-guide.md) |
+| Automate it | [Management API](docs/web-api.md) and [administrator features](docs/administrator-features.md) |
+| See what client users get | [User features](docs/user-features.md) |
+| Understand the design | [Architecture](docs/architecture.md), [UDP](docs/udp-architecture.md), [TLS and HTTP/3](docs/transport.md), [storage](docs/storage.md) |
+| Work on the code | [Implementation guide](docs/implementation.md) and [testing](docs/testing.md) |
 
-```text
-zig build -Dtarget=x86_64-linux-gnu debug release-small release-fast
-```
+## Status and limits
 
-If the default compiler cache is unavailable, point `ZIG_GLOBAL_CACHE_DIR`
-at a writable directory before running Zig.
+- The current version is 0.3.0. It has no tagged release yet, so build from
+  source. Until 1.0, minor versions may contain breaking changes. See the
+  [changelog](CHANGELOG.md).
+- Databases from older SQLite builds are refused and cannot be imported. Start
+  with a new data directory.
+- Live peers are not saved. After a restart, clients reappear as they
+  announce again.
+- It runs on one server, with no replication.
+- HTTP/3 allows 64 connections at a time by default
+  (`http3.max_connections`, up to 256).
+- It has not been tested with real network cards, in Docker or Kubernetes, or
+  against Transmission.
 
-Run the live suites on a native Linux or Windows host:
-
-```text
-zig build integration -Doptimize=safe
-zig build integration-tls -Doptimize=safe
-zig build integration-http3 -Doptimize=safe
-zig build storage-fault -Doptimize=safe
-zig build overload -Doptimize=safe
-```
-
-[Testing](docs/testing.md) lists what each suite covers, the external tools
-some of them need, and how to select one test or UDP backend.
-
-The suites cover dual-stack and IPv6-only TCP/UDP, TLS, authenticated
-remote management, connection bounds, public full scrape, private HTTP and
-BEP 41 UDP, reload rollback/rotation, trust-domain peer eviction, and graceful
-shutdown.
-
-They also exercise partial-startup unwind, immediate same-port
-restart, SIGTERM, fixed TCP-worker slow headers, UDP saturation, live reload,
-RSS bounds, recovery, and saturated graceful shutdown.
-
-With the Transmission tools installed, the optional maintained-client test
-is:
-
-```text
-zig build interop-transmission
-```
-
-It creates real torrents and checks native-IPv6 HTTP and BEP 15 UDP announces.
-It has not been run against the current code.
-
-`udp.workers: 0` selects `min(usable CPUs, 8)`; explicit values from 1
-through 64 remain available. On Linux, workers share one socket and use
-`recvmmsg`/`sendmmsg` in batches of 16 (4 on hosts with 1 or 2 CPUs) by
-default; `udp.receive_batch_size` sets 1 to 16 explicitly.
-[UDP architecture](docs/udp-architecture.md) has the measurements.
-The worker cap comes from the matched WSL2 scaling
-report in `bench/results/2026-07-26-wsl-udp-comparison.md`.
-
-`network.tcp_workers: 0` selects
-`min(logical CPUs, 8, network.max_connections)`; explicit values from 1
-through 64 remain available. Workers are long-lived and share the one TCP
-listener—ZOpenTracker never creates a task or thread per accepted connection.
-The design correction and five-run comparison are recorded in
-`bench/results/2026-07-26-wsl-http-comparison.md`.
-
-The intended production surfaces are compact HTTP announce/scrape and BEP 15
-UDP over a single AF_INET6 listener per protocol. Runtime mode selects
-dual-stack (`IPV6_V6ONLY=0`) or IPv6-only (`IPV6_V6ONLY=1`). Public and
-authenticated private swarms share the sharded in-memory store but are
-isolated by immutable policy.
-
-When public auto-registration is enabled, a caller who already knows an exact
-hash can distinguish successful absent-hash registration from a
-policy-reserved failure. Disable auto-registration when policy-membership
-hiding is required. Neither mode exposes private peers or counts publicly.
-
-## Implemented surfaces
-
-- Compact HTTP/1.0 and HTTP/1.1 GET announce and multi-scrape.
-- BEP 15 UDP connect, announce, and scrape.
-- BEP 41 URLData parsing for canonical public `/announce` and authenticated
-  private UDP announce.
-- One AF_INET6 TCP socket and one AF_INET6 UDP socket:
-  `IPV6_V6ONLY=0` in `dual_stack`, `=1` in `ipv6_only`.
-- Immediate IPv4-mapped normalization with family-correct compact responses.
-- Keyed power-of-two swarm shards.
-- Separate process-wide and per-swarm peer insertion caps.
-- Logical sessions with bounded IPv4 and IPv6 endpoints, a tag index for
-  large swarms and compact peer sampling.
-- Public/private/denied swarm policy and SHA-256-indexed opaque passkeys.
-- Source-bound short-lived HMAC UDP connection IDs.
-- Per-source IPv4 `/24` and IPv6 `/64` token-bucket limits.
-- Monotonic peer expiry, authenticated health, and Prometheus-format metrics.
-- Fixed-buffer JSON service logs with no success event per announce.
-
-## Private operation
-
-ZOpenTracker 0.2 uses native TLS for the TCP tracker listener by default. The
-executable takes no arguments: the first start in a working directory creates
-`tracker-data/` (configuration, durable store, a self-signed `localhost`
-certificate and a one-time `initial-admin.token`) and later starts reuse it.
-
-Replace the generated certificate and key with ones for your hostname before
-serving remote clients. Plaintext private HTTP requires both
-`tracker_tcp.transport = "plaintext"` and the corresponding
-insecure-transport acknowledgement. UDP tracker traffic is
-never encrypted by BEP 15; authenticated private UDP is disabled by default
-and should be exposed only where its plaintext passkey is acceptable (for
-example, inside a trusted VPN).
-
-Issue HTTP and UDP tracker passkeys through the authenticated management API
-or WebUI. Only digests are retained in the store; the one-time raw passkey is
-used in the client announce URL:
-
-```text
-https://tracker.example/<64-character-passkey>/announce
-https://tracker.example/<64-character-passkey>/scrape
-udp://tracker.example:6969/<64-character-passkey>/announce
-```
-
-UDP private announce requires a client that sends BEP 41 URLData. Private UDP
-scrape is intentionally unsupported because the standard scrape packet has no
-credential channel.
-
-The files in `examples/import-v1/` are fixtures for the legacy v1 policy
-validator unit tests. They are not runtime policy or credential files.
-
-## Operations
-
-Open `http://[::1]:9090/admin/` with the default loopback management
-configuration and enter the administrator token printed at initialization.
-For remote operation, use the configured TLS management listener. The
-public tracker port serves BitTorrent traffic. The [API guide](docs/web-api.md)
-explains authentication, paging, writes, retries and the browser build.
-
-Health, readiness, status, metrics, reload, and shutdown are authenticated
-management resources under `/admin/v1/*`, available in the WebUI and to any
-HTTP client that sends the administrator bearer token.
-
-When the tracker starts in an interactive terminal, startup output uses
-descriptive UTF-8 text and a final success block emitted only after
-listeners, workers, management, and readiness have initialized. When
-standard error is redirected, startup and runtime logs remain bounded JSON for
-service managers and log collectors.
-
-The local management transport is restricted to the loopback admin listener.
-The optional remote management transport is a separate TLS-only AF_INET6
-listener in dual-stack or IPv6-only mode. Local and remote administration use
-the same authenticated dispatcher and resources; enabling remote management
-therefore makes health and metrics remotely available to authorized
-administrators as part of that management API. Legacy unauthenticated
-`/healthz` and `/metrics` routes are not published.
-
-The metrics output is Prometheus text exposition arranged as core tracker
-metrics first, followed by a visibly separated overall-statistics section.
-Every numeric series has a plain-English heading describing the value below
-it. Repetitive `# TYPE` metadata is intentionally omitted for a clearer direct
-display; Prometheus still accepts and stores the numeric series.
-The statistics section reports:
-
-- version, uptime, and worker counts;
-- HTTP action detail plus the last completed HTTP/UDP announce rate;
-- seed, leecher, and active full-scrape gauges;
-- configured swarm, peer, per-swarm, connection, and full-scrape maxima.
-
-Enhanced names use direct forms such as `zopentracker_uptime_seconds`,
-`zopentracker_max_peers`, and `zopentracker_http_announces_per_second`.
-The canonical uptime remains numeric seconds for Prometheus calculations, with
-an adjacent display comment such as `# Uptime: 426d 3h 12m 9s` for people
-reading the endpoint directly.
-For longer rate windows, derive rates from the counters, for example
-`rate(zopentracker_http_announces_total[5m])`. Labels are limited to fixed
-version metadata; torrent hashes, passkeys, peer IDs, and addresses are never
-published. There is intentionally no `/stats` route or tracker HTML page.
-`/metrics` and `/healthz` return 404 on the public tracker listener.
-
-Durable control and accounting state is stored in libmdbx (see
-[Storage](docs/storage.md)) while live peers remain in memory. Databases
-from earlier SQLite builds must be re-initialised. Version 1 runtime
-configuration and snapshot persistence are not supported.
-
-## Benchmarking
-
-The checksum-protected store benchmark is always built in ReleaseFast:
-
-```text
-zig build bench-store -- --operations 5000000
-zig build bench-peer-set
-zig build bench-hot-swarm
-zig build bench-sparse-family
-zig build overload
-```
-
-Method and recorded results live in `bench/`. Store numbers do not substitute
-for live data-plane measurements; matched C-vs-Zig UDP and HTTP throughput,
-HTTP p99, memory, and overload results are recorded under `bench/results/`.
+Bundled third-party code and its licenses are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

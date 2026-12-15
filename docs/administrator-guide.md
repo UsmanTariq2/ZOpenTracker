@@ -485,6 +485,14 @@ human-readable uptime comment alongside numeric uptime seconds. They include:
 No metric label contains passkeys, peer IDs, IP addresses, or torrent hashes.
 There is no public `/stats` or HTML status page.
 
+Core tracker metrics come first, followed by an overall-statistics section
+with version, uptime, worker counts, the last announce rates and the
+configured maxima. `# TYPE` lines are left out on purpose; Prometheus still
+accepts the series. Names are direct, such as `zopentracker_uptime_seconds`,
+`zopentracker_max_peers` and `zopentracker_http_announces_per_second`. For
+longer rate windows use the counters, for example
+`rate(zopentracker_http_announces_total[5m])`.
+
 Alert at minimum on:
 
 - readiness becoming false;
@@ -542,6 +550,30 @@ Capacity values are reservations and admission ceilings, not performance
 targets. Large limits increase the possible memory footprint. Monitor actual
 peer/session counts and leave headroom for hash-table growth, connection
 buffers, TLS state, control generations, accounting queues, and the OS.
+
+Planning figures (the first is measured, the others are calculated):
+
+- **Memory:** 327 bytes of resident memory per peer, with 1 million peers in
+  100,000 swarms ([result](../bench/results/2026-12-15-memory-per-peer.md)).
+  The default `max_peers` of 20,000,000 therefore needs an estimated 6.5 GB.
+- **Announce rate:** peers divided by `announce_interval_seconds`. 20 million
+  peers at 1,800 seconds send about 11,000 announces per second.
+- **UDP connects:** real clients usually connect again before each announce.
+  `udp.connect_replies_per_second` (100,000 by default) therefore allows about
+  180 million UDP announces per 1,800-second interval.
+- **Source networks:** with rate limits on, a request from a new /24 or /64 is
+  refused while `rate_limits.max_prefixes` (100,000) networks are tracked.
+  Idle ones are dropped after 10 minutes, at most 128 per second. Set the limit
+  above the number of networks you expect, and watch
+  `zopentracker_rate_limited_total`.
+- **Expiry:** clean-up visits at most 10,000 swarms and peers per second. With
+  2 million swarms and 20 million peers, one pass takes about 37 minutes, so a
+  client that vanishes without a `stopped` event can stay counted that much
+  longer than `peer_timeout_seconds`.
+
+Automatic worker counts stop at 8. That cap comes from the scaling runs in
+[UDP](../bench/results/2026-07-26-wsl-udp-comparison.md) and
+[HTTP](../bench/results/2026-07-26-wsl-http-comparison.md).
 
 Scaling properties:
 
