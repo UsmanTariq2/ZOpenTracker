@@ -946,6 +946,10 @@ fn gitState(b: *std.Build) ?GitState {
     // the prefix of the build root inside the work tree must be empty.
     const prefix = gitOutput(b, &.{ "git", "-C", root, "rev-parse", "--show-prefix" }) orelse return null;
     if (prefix.len != 0) return null;
+    // Zig caches the configure phase and cannot track git state (HEAD, tags,
+    // uncommitted changes), so without this a build after a commit would keep
+    // reporting the previous version.
+    b.graph.poisonCache();
     const commit = gitOutput(b, &.{ "git", "-C", root, "rev-parse", "--short=12", "HEAD" }) orelse return null;
     const dirty = if (gitOutput(b, &.{ "git", "-C", root, "status", "--porcelain", "--untracked-files=no" })) |out|
         out.len != 0
