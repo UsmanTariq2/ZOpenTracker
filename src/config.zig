@@ -93,13 +93,46 @@ pub const Private = struct {
     allow_insecure_plaintext: bool = false,
 };
 
+/// How UDP workers share the tracker port (docs/udp-architecture.md).
+pub const UdpSocketMode = enum {
+    /// The measured best: `shared` today (docs/udp-architecture.md,
+    /// `UdpHost.prefer_reuseport`).
+    auto,
+    /// One socket and receive queue for all workers (every platform).
+    shared,
+    /// One SO_REUSEPORT socket and receive queue per worker (Linux).
+    reuseport,
+};
+
+/// How a UDP worker moves datagrams.
+pub const UdpIoBackend = enum {
+    /// The measured best available backend; see docs/udp-architecture.md.
+    auto,
+    /// io_uring: multishot recvmsg into a provided buffer ring (Linux).
+    uring,
+    /// recvmmsg + sendmmsg batches (Linux).
+    mmsg,
+    /// One recvfrom/sendto per datagram (every platform).
+    blocking,
+};
+
 pub const Udp = struct {
     connection_secret_file: ?[]const u8 = null,
     connection_slice_seconds: u64 = 60,
     workers: u16 = 0,
-    receive_batch_size: u8 = 1,
+    socket_mode: UdpSocketMode = .auto,
+    io_backend: UdpIoBackend = .auto,
+    /// Datagrams per recvmmsg/sendmmsg; 0 chooses automatically.
+    receive_batch_size: u8 = 0,
     receive_buffer_bytes: u32 = 4 * 1024 * 1024,
     send_buffer_bytes: u32 = 4 * 1024 * 1024,
+    /// Connect requests per second per source prefix (IPv4 /24, IPv6 /64)
+    /// while `rate_limits` is enabled; 0 uses `rate_limits.burst`.
+    connect_limit_per_prefix: u32 = 0,
+    /// Ceiling on connect replies per second from all sources together
+    /// while `rate_limits` is enabled; caps reflection. 0 chooses 100,000
+    /// (5,000 in the embedded library).
+    connect_replies_per_second: u32 = 0,
 };
 
 pub const Admin = struct {
@@ -290,9 +323,13 @@ pub const Config = struct {
             return error.InvalidConnectionSlice;
         if (self.udp.workers > 64)
             return error.InvalidUdpWorkers;
-        if (self.udp.receive_batch_size == 0 or self.udp.receive_batch_size > 16 or
-            (self.udp.receive_batch_size != 1 and @import("builtin").os.tag != .linux))
+        const linux = @import("builtin").os.tag == .linux;
+        if (self.udp.receive_batch_size > 16 or
+            (self.udp.receive_batch_size > 1 and !linux))
             return error.InvalidUdpBatchSize;
+        if (!linux and (self.udp.socket_mode == .reuseport or
+            self.udp.io_backend == .uring or self.udp.io_backend == .mmsg))
+            return error.UdpModeRequiresLinux;
         if (self.udp.receive_buffer_bytes < 64 * 1024 or
             self.udp.receive_buffer_bytes > 64 * 1024 * 1024 or
             self.udp.send_buffer_bytes < 64 * 1024 or
@@ -409,6 +446,87 @@ pub const Config = struct {
             return error.ReachabilityRequiresPrivateAccounting;
     }
 };
+
+/// The UDP data path chosen at startup from the configuration, the platform
+/// and the host (docs/udp-architecture.md).
+pub const UdpPlan = struct {
+    socket_mode: UdpSocketMode,
+    io_backend: UdpIoBackend,
+    batch_size: u8,
+};
+
+pub const UdpHost = struct {
+    linux: bool,
+    usable_cpus: usize,
+    /// Embedded library profile or a board with under 128 MiB of RAM.
+    constrained: bool,
+    /// Null when io_uring works; otherwise why not.
+    uring_unavailable: ?[]const u8,
+    /// Whether `auto` prefers io_uring over recvmmsg/sendmmsg (from the A/B
+    /// in docs/udp-architecture.md).
+    prefer_uring: bool,
+    /// Whether `auto` prefers per-worker SO_REUSEPORT sockets over one
+    /// shared socket (from the same A/B).
+    prefer_reuseport: bool = true,
+};
+
+/// Resolves every `auto`. `reuseport` is still subject to a successful bind
+/// of the second socket at startup.
+pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
+    const workers: usize = @max(udp.workers, 1);
+    const socket_mode: UdpSocketMode = switch (udp.socket_mode) {
+        .auto => if (host.prefer_reuseport and host.linux and workers >= 2 and
+            workers <= host.usable_cpus)
+            .reuseport
+        else
+            .shared,
+        else => |mode| mode,
+    };
+    const io_backend: UdpIoBackend = switch (udp.io_backend) {
+        .auto => if (!host.linux or host.constrained)
+            .blocking
+        else if (host.prefer_uring and host.uring_unavailable == null)
+            .uring
+        else
+            .mmsg,
+        else => |backend| backend,
+    };
+    const batch_size: u8 = if (udp.receive_batch_size != 0)
+        udp.receive_batch_size
+    else if (io_backend == .blocking)
+        1
+    else if (host.usable_cpus <= 2)
+        4
+    else
+        16;
+    return .{ .socket_mode = socket_mode, .io_backend = io_backend, .batch_size = batch_size };
+}
+
+test "UDP plan: automatic choices per platform" {
+    const server: UdpHost = .{ .linux = true, .usable_cpus = 16, .constrained = false, .uring_unavailable = null, .prefer_uring = true };
+    var udp: Udp = .{ .workers = 8 };
+    try std.testing.expectEqual(UdpPlan{ .socket_mode = .reuseport, .io_backend = .uring, .batch_size = 16 }, planUdp(udp, server));
+    var blocked = server;
+    blocked.uring_unavailable = "seccomp";
+    try std.testing.expectEqual(UdpIoBackend.mmsg, planUdp(udp, blocked).io_backend);
+    // More workers than usable CPUs: a descheduled worker's queue would drop.
+    var small = server;
+    small.usable_cpus = 2;
+    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .uring, .batch_size = 4 }, planUdp(udp, small));
+    udp.workers = 1;
+    try std.testing.expectEqual(UdpSocketMode.shared, planUdp(udp, server).socket_mode);
+    const embedded: UdpHost = .{ .linux = true, .usable_cpus = 4, .constrained = true, .uring_unavailable = null, .prefer_uring = true };
+    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, embedded));
+    var measured = server;
+    measured.prefer_reuseport = false;
+    try std.testing.expectEqual(UdpSocketMode.shared, planUdp(udp, measured).socket_mode);
+    const windows: UdpHost = .{ .linux = false, .usable_cpus = 8, .constrained = false, .uring_unavailable = "Linux-only", .prefer_uring = true };
+    udp.workers = 8;
+    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, windows));
+    udp.io_backend = .mmsg;
+    udp.receive_batch_size = 8;
+    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .mmsg, .batch_size = 8 }, planUdp(udp, windows));
+}
 
 pub fn resolveUdpWorkers(configured: u16, cpu_count: usize) u16 {
     if (configured != 0) return configured;
@@ -746,10 +864,10 @@ test "remote management is disabled by default and strictly TLS only" {
 
 test "UDP receive batching is bounded and Linux-only" {
     var config = plaintextTestConfig();
-    for ([_]u8{ 0, 17 }) |invalid| {
-        config.udp.receive_batch_size = invalid;
-        try std.testing.expectError(error.InvalidUdpBatchSize, config.validate());
-    }
+    config.udp.receive_batch_size = 17;
+    try std.testing.expectError(error.InvalidUdpBatchSize, config.validate());
+    config.udp.receive_batch_size = 0; // automatic
+    try config.validate();
     config.udp.receive_batch_size = 16;
     if (@import("builtin").os.tag == .linux)
         try config.validate()

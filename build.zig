@@ -1122,8 +1122,15 @@ const Profile = enum { standalone, embedded };
 
 /// Compile-time features visible to the service as `@import("features")`.
 fn addFeatures(b: *std.Build, module: *std.Build.Module, webui: bool) void {
+    addFeatureOptions(b, module, webui, false);
+}
+
+/// `embedded`: the library profile, which keeps the UDP path minimal
+/// (one blocking worker loop, no io_uring, no batching) unless configured.
+fn addFeatureOptions(b: *std.Build, module: *std.Build.Module, webui: bool, embedded: bool) void {
     const options = b.addOptions();
     options.addOption(bool, "webui", webui);
+    options.addOption(bool, "embedded", embedded);
     module.addOptions("features", options);
 }
 
@@ -1151,7 +1158,7 @@ fn addEmbeddedSteps(
     addStorage(b, host_mod, target, optimize);
     addTls(b, host_mod, target, optimize, tls_backend);
     addHttp3(b, host_mod, http3, tls_backend);
-    addFeatures(b, host_mod, false);
+    addFeatureOptions(b, host_mod, false, true);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(host_mod);
 

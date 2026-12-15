@@ -103,6 +103,41 @@ const WinSock = struct {
         destination_length: c_int,
     ) callconv(.winapi) c_int;
     extern "ws2_32" fn closesocket(socket: Socket) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAIoctl(
+        socket: Socket,
+        control_code: u32,
+        in_buffer: ?*const anyopaque,
+        in_size: u32,
+        out_buffer: ?*anyopaque,
+        out_size: u32,
+        returned: *u32,
+        overlapped: ?*anyopaque,
+        completion: ?*anyopaque,
+    ) callconv(.winapi) c_int;
+    /// _WSAIOW(IOC_VENDOR, 12) and _WSAIOW(IOC_VENDOR, 15)
+    const sio_udp_connreset: u32 = 0x9800000C;
+    const sio_udp_netreset: u32 = 0x9800000F;
+
+    /// Without this, an ICMP port- or network-unreachable (which a spoofed
+    /// request can provoke) makes the next recvfrom on the shared socket
+    /// fail with WSAECONNRESET or WSAENETRESET.
+    fn disableUdpConnectionReset(socket: Socket) !void {
+        for ([_]u32{ sio_udp_connreset, sio_udp_netreset }) |code| {
+            const enabled: u32 = 0;
+            var returned: u32 = 0;
+            if (WSAIoctl(
+                socket,
+                code,
+                &enabled,
+                @sizeOf(u32),
+                null,
+                0,
+                &returned,
+                null,
+                null,
+            ) == socket_error) return error.WinSockIoctlFailed;
+        }
+    }
     extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
     extern "ws2_32" fn WSAPoll(
         descriptors: [*]PollFd,
@@ -209,6 +244,7 @@ fn bindLinux(
     ipv6_only: bool,
     socket_type: u32,
     protocol: u32,
+    reuse_port: bool,
 ) !std.Io.net.Socket {
     if (comptime builtin.os.tag != .linux) unreachable;
     const ip6 = switch (address) {
@@ -230,13 +266,27 @@ fn bindLinux(
     };
     errdefer _ = std.posix.system.close(fd);
 
-    var reuse: c_int = 1;
-    try std.posix.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.REUSEADDR,
-        std.mem.asBytes(&reuse),
-    );
+    // TCP only. On UDP, SO_REUSEADDR lets unrelated sockets bind the same
+    // port: another process could bind the tracker's port and receive part
+    // of its traffic, and ephemeral binds can collide.
+    if (socket_type == std.posix.SOCK.STREAM) {
+        var reuse: c_int = 1;
+        try std.posix.setsockopt(
+            fd,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.REUSEADDR,
+            std.mem.asBytes(&reuse),
+        );
+    }
+    if (reuse_port) {
+        var reuse: c_int = 1;
+        try std.posix.setsockopt(
+            fd,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.REUSEPORT,
+            std.mem.asBytes(&reuse),
+        );
+    }
     var only: c_int = @intFromBool(ipv6_only);
     try std.posix.setsockopt(
         fd,
@@ -644,9 +694,149 @@ pub const LinuxBatch = struct {
     }
 };
 
+/// Queued replies for one UDP worker, sent with one sendmmsg per batch.
+/// The iovecs point into this object, so initialize in place and never move
+/// it while replies are queued.
+/// How long a UDP bind waits for a killed process's io_uring to let go of
+/// the port. The kernel frees a dead ring asynchronously and the ring holds
+/// the socket: measured up to 55 ms after SIGKILL, so this is about 4x that
+/// (docs/udp-architecture.md).
+pub const udp_bind_retry_milliseconds = 250;
+const udp_bind_retry_step_milliseconds = 5;
+
+pub const UdpBind = struct { socket: UdpSocket, waited_milliseconds: u64 };
+
+/// Binds a UDP socket, retrying AddressInUse for at most
+/// `budget_milliseconds`. A port another process really holds still fails
+/// with AddressInUse; no address reuse is involved.
+pub fn bindUdpRetry(
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    ipv6_only: bool,
+    reuse_port: bool,
+    budget_milliseconds: u64,
+) !UdpBind {
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    while (true) {
+        const result = if (reuse_port)
+            bindUdpReusePort(io, address, ipv6_only)
+        else
+            bindUdp(io, address, ipv6_only);
+        const waited: u64 = @intCast(@divTrunc(
+            std.Io.Clock.awake.now(io).nanoseconds - started,
+            std.time.ns_per_ms,
+        ));
+        if (result) |socket| {
+            return .{ .socket = socket, .waited_milliseconds = waited };
+        } else |err| {
+            if (err != error.AddressInUse or waited >= budget_milliseconds) return err;
+        }
+        try io.sleep(.fromMilliseconds(udp_bind_retry_step_milliseconds), .awake);
+    }
+}
+
+pub const LinuxSendBatch = struct {
+    const linux = std.os.linux;
+    pub const capacity = 16;
+    pub const max_datagram = 1472;
+    buffers: [capacity][max_datagram]u8 = undefined,
+    destinations: [capacity]linux.sockaddr.in6 = undefined,
+    vectors: [capacity]std.posix.iovec = undefined,
+    messages: [capacity]linux.mmsghdr = undefined,
+    len: usize = 0,
+    /// Drops from flushes inside `queue`, until the worker counts them.
+    unreported_drops: usize = 0,
+
+    pub fn init(self: *LinuxSendBatch) void {
+        self.len = 0;
+        self.unreported_drops = 0;
+        for (0..capacity) |i| {
+            self.vectors[i] = .{ .base = &self.buffers[i], .len = 0 };
+            self.messages[i] = .{ .len = 0, .hdr = .{
+                .name = @ptrCast(&self.destinations[i]),
+                .namelen = @sizeOf(linux.sockaddr.in6),
+                .iov = self.vectors[i..].ptr,
+                .iovlen = 1,
+                .control = null,
+                .controllen = 0,
+                .flags = 0,
+            } };
+        }
+    }
+
+    /// Copies one reply, flushing first when full. Returns how many
+    /// datagrams that flush dropped.
+    pub fn queue(
+        self: *LinuxSendBatch,
+        socket: UdpSocket,
+        destination: std.Io.net.IpAddress,
+        bytes: []const u8,
+    ) !usize {
+        const ip6 = switch (destination) {
+            .ip6 => |value| value,
+            .ip4 => return error.Ipv6AddressRequired,
+        };
+        if (bytes.len > max_datagram) return error.MessageOversize;
+        const dropped = if (self.len == capacity) self.flush(socket) else 0;
+        const i = self.len;
+        @memcpy(self.buffers[i][0..bytes.len], bytes);
+        self.vectors[i].len = bytes.len;
+        self.destinations[i] = .{
+            .port = std.mem.nativeToBig(u16, ip6.port),
+            .flowinfo = ip6.flow,
+            .addr = ip6.bytes,
+            .scope_id = ip6.interface.index,
+        };
+        self.len += 1;
+        return dropped;
+    }
+
+    /// Sends everything queued without blocking, retrying after partial
+    /// sends. Returns how many datagrams were dropped (full send buffer or a
+    /// per-destination error), like the single-send path, which also drops
+    /// on EAGAIN.
+    pub fn flush(self: *LinuxSendBatch, socket: UdpSocket) usize {
+        if (comptime builtin.os.tag != .linux) unreachable;
+        var dropped: usize = 0;
+        var start: usize = 0;
+        while (start < self.len) {
+            const rc = linux.sendmmsg(
+                socket.handle.standard.handle,
+                self.messages[start..].ptr,
+                @intCast(self.len - start),
+                linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL,
+            );
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) {
+                        dropped += self.len - start;
+                        break;
+                    }
+                    start += rc;
+                },
+                .INTR => continue,
+                // Send buffer full: drop the rest rather than spin.
+                .AGAIN => {
+                    dropped += self.len - start;
+                    break;
+                },
+                // The first unsent datagram failed (for example an
+                // unreachable destination): skip it, send the rest.
+                else => {
+                    dropped += 1;
+                    start += 1;
+                },
+            }
+        }
+        self.len = 0;
+        return dropped;
+    }
+};
+
 fn receiveLinuxTimed(
     socket: std.Io.net.Socket,
     buffer: []u8,
+    flags: u32,
 ) !?IncomingDatagram {
     if (comptime builtin.os.tag != .linux) unreachable;
 
@@ -657,7 +847,7 @@ fn receiveLinuxTimed(
             socket.handle,
             buffer.ptr,
             buffer.len,
-            std.posix.MSG.TRUNC,
+            std.posix.MSG.TRUNC | flags,
             @ptrCast(&source),
             &source_len,
         );
@@ -741,6 +931,10 @@ pub const UdpSocket = struct {
         standard: std.Io.net.Socket,
         windows: WinSock.Socket,
     },
+    /// The SO_RCVTIMEO applied through `setReceiveTimeoutMilliseconds`
+    /// (0: none). On Linux, `receiveTimeout` with the same value costs one
+    /// blocking call; any other value is honoured with poll.
+    receive_timeout_milliseconds: u32 = 0,
 
     pub fn receive(
         self: UdpSocket,
@@ -750,7 +944,7 @@ pub const UdpSocket = struct {
         return switch (self.handle) {
             .standard => |socket| blk: {
                 if (comptime builtin.os.tag == .linux)
-                    break :blk (try receiveLinuxTimed(socket, buffer)) orelse
+                    break :blk (try receiveLinuxTimed(socket, buffer, 0)) orelse
                         error.ReceiveTimeout;
                 const incoming = try socket.receive(io, buffer);
                 break :blk .{
@@ -788,9 +982,10 @@ pub const UdpSocket = struct {
     }
 
     pub fn setReceiveTimeoutMilliseconds(
-        self: UdpSocket,
+        self: *UdpSocket,
         milliseconds: u32,
     ) !void {
+        defer self.receive_timeout_milliseconds = milliseconds;
         switch (self.handle) {
             .standard => |socket| if (comptime !native_windows) {
                 const timeout: std.posix.timeval = .{
@@ -862,6 +1057,45 @@ pub const UdpSocket = struct {
         }
     }
 
+    pub const BufferSizes = struct { receive: u32, send: u32 };
+
+    /// The socket buffer sizes in effect, comparable with what was
+    /// requested: Linux reports double the usable value (bookkeeping
+    /// overhead) and silently clamps to net.core.rmem_max/wmem_max.
+    pub fn bufferSizes(self: UdpSocket) !BufferSizes {
+        switch (self.handle) {
+            .standard => |socket| if (comptime !native_windows) {
+                var sizes: [2]c_int = .{ 0, 0 };
+                for ([_]u32{ std.posix.SO.RCVBUF, std.posix.SO.SNDBUF }, &sizes) |option, *size| {
+                    var len: std.posix.socklen_t = @sizeOf(c_int);
+                    if (std.posix.errno(std.posix.system.getsockopt(
+                        socket.handle,
+                        std.posix.SOL.SOCKET,
+                        option,
+                        @ptrCast(size),
+                        &len,
+                    )) != .SUCCESS) return error.GetSocketOptionFailed;
+                }
+                const divisor: c_int = if (comptime builtin.os.tag == .linux) 2 else 1;
+                return .{
+                    .receive = @intCast(@divTrunc(@max(sizes[0], 0), divisor)),
+                    .send = @intCast(@divTrunc(@max(sizes[1], 0), divisor)),
+                };
+            } else unreachable,
+            .windows => |socket| if (comptime native_windows) {
+                var sizes: [2]c_int = .{ 0, 0 };
+                for ([_]c_int{ WinSock.so_rcvbuf, WinSock.so_sndbuf }, &sizes) |option, *size| {
+                    var bytes: [@sizeOf(c_int)]u8 = @splat(0);
+                    var len: c_int = bytes.len;
+                    if (WinSock.getsockopt(socket, WinSock.sol_socket, option, &bytes, &len) == WinSock.socket_error)
+                        return error.WinSockGetOptionFailed;
+                    size.* = std.mem.readInt(c_int, &bytes, .little);
+                }
+                return .{ .receive = @intCast(@max(sizes[0], 0)), .send = @intCast(@max(sizes[1], 0)) };
+            } else unreachable,
+        }
+    }
+
     pub fn receiveTimeout(
         self: UdpSocket,
         io: std.Io,
@@ -870,8 +1104,17 @@ pub const UdpSocket = struct {
     ) !?IncomingDatagram {
         return switch (self.handle) {
             .standard => |socket| blk: {
-                if (comptime builtin.os.tag == .linux)
-                    break :blk try receiveLinuxTimed(socket, buffer);
+                if (comptime builtin.os.tag == .linux) {
+                    if (timeout_milliseconds != 0 and
+                        self.receive_timeout_milliseconds == timeout_milliseconds)
+                        break :blk try receiveLinuxTimed(socket, buffer, 0);
+                    const nonblocking = std.posix.MSG.DONTWAIT;
+                    if (try receiveLinuxTimed(socket, buffer, nonblocking)) |incoming|
+                        break :blk incoming;
+                    if (!try waitReadable(.{ .standard = socket }, timeout_milliseconds))
+                        break :blk null;
+                    break :blk try receiveLinuxTimed(socket, buffer, nonblocking);
+                }
                 const ready = try waitReadable(
                     .{ .standard = socket },
                     timeout_milliseconds,
@@ -933,20 +1176,66 @@ pub fn bindUdp(
     address: std.Io.net.IpAddress,
     ipv6_only: bool,
 ) !UdpSocket {
+    return bindUdpOptions(io, address, ipv6_only, false);
+}
+
+/// Whether this target can build `bindUdpReusePort`. Whether the running
+/// system accepts it (seccomp, sandboxes) is found by binding the real
+/// sockets: the server falls back to one shared socket if the second fails.
+pub const udp_reuse_port_supported = builtin.os.tag == .linux;
+
+/// Linux only: binds with SO_REUSEPORT so several sockets of this process
+/// share the port, each with its own receive queue. The kernel only lets
+/// sockets of the same effective user join and spreads datagrams across
+/// them by a hash of source address and port.
+pub fn bindUdpReusePort(
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    ipv6_only: bool,
+) !UdpSocket {
+    if (comptime !udp_reuse_port_supported) return error.ReusePortUnsupported;
+    return bindUdpOptions(io, address, ipv6_only, true);
+}
+
+/// The local port the kernel assigned (Linux).
+pub fn boundPort(socket: UdpSocket) !u16 {
+    if (comptime builtin.os.tag != .linux) return error.Unsupported;
+    var address: std.posix.sockaddr.in6 = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
+    if (std.posix.errno(std.posix.system.getsockname(
+        socket.handle.standard.handle,
+        @ptrCast(&address),
+        &len,
+    )) != .SUCCESS) return error.GetSockNameFailed;
+    return std.mem.bigToNative(u16, address.port);
+}
+
+fn bindUdpOptions(
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    ipv6_only: bool,
+    reuse_port: bool,
+) !UdpSocket {
     if (address != .ip6) return error.Ipv6AddressRequired;
     if (comptime native_windows) {
-        return .{ .handle = .{ .windows = try WinSock.create(
+        // WinSock.create also sets SO_EXCLUSIVEADDRUSE: no other socket can
+        // bind this port.
+        const socket = try WinSock.create(
             address,
             ipv6_only,
             WinSock.sock_dgram,
             WinSock.ipproto_udp,
-        ) } };
+        );
+        errdefer _ = WinSock.closesocket(socket);
+        try WinSock.disableUdpConnectionReset(socket);
+        return .{ .handle = .{ .windows = socket } };
     } else if (comptime builtin.os.tag == .linux) {
         return .{ .handle = .{ .standard = try bindLinux(
             address,
             ipv6_only,
             std.posix.SOCK.DGRAM,
             std.posix.IPPROTO.UDP,
+            reuse_port,
         ) } };
     } else {
         return .{ .handle = .{ .standard = try address.bind(io, .{
@@ -982,6 +1271,7 @@ pub fn listenTcp(
                 ipv6_only,
                 std.posix.SOCK.STREAM,
                 std.posix.IPPROTO.TCP,
+                false,
             )
         else
             try address.bind(io, .{
@@ -998,4 +1288,159 @@ pub fn listenTcp(
         };
         return .{ .handle = .{ .standard = .{ .socket = socket, .options = undefined } } };
     }
+}
+
+test "UDP port cannot be shared: no SO_REUSEADDR on datagram sockets" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback = std.Io.net.IpAddress{ .ip6 = .loopback(0) };
+    const tracker = try bindUdp(io, loopback, true);
+    defer tracker.close(io);
+    var taken = loopback;
+    taken.setPort(try boundPort(tracker));
+    // A second bind of the tracker's port, as another process would try.
+    try std.testing.expectError(error.AddressInUse, bindUdp(io, taken, true));
+    var reuse: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.getsockopt(
+        tracker.handle.standard.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.REUSEADDR,
+        @ptrCast(&reuse),
+        &len,
+    )));
+    try std.testing.expectEqual(@as(c_int, 0), reuse);
+
+    // Ephemeral binds never hand out a port twice.
+    var sockets: [256]UdpSocket = undefined;
+    var bound: usize = 0;
+    defer for (sockets[0..bound]) |socket| socket.close(io);
+    var ports: std.AutoHashMapUnmanaged(u16, void) = .empty;
+    defer ports.deinit(std.testing.allocator);
+    while (bound < sockets.len) : (bound += 1) {
+        sockets[bound] = try bindUdp(io, loopback, true);
+        const entry = try ports.getOrPut(std.testing.allocator, try boundPort(sockets[bound]));
+        try std.testing.expect(!entry.found_existing);
+    }
+}
+
+test "Linux UdpSocket.receiveTimeout honours its argument" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var socket = try bindUdp(io, .{ .ip6 = .loopback(0) }, true);
+    defer socket.close(io);
+    var buffer: [64]u8 = undefined;
+    // Without SO_RCVTIMEO the call used to block forever.
+    var started = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expect((try socket.receiveTimeout(io, &buffer, 30)) == null);
+    var waited = std.Io.Clock.awake.now(io).nanoseconds - started;
+    try std.testing.expect(waited >= 25 * std.time.ns_per_ms and waited < 2 * std.time.ns_per_s);
+    // A configured SO_RCVTIMEO that differs from the argument is not used.
+    try socket.setReceiveTimeoutMilliseconds(5000);
+    started = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expect((try socket.receiveTimeout(io, &buffer, 20)) == null);
+    waited = std.Io.Clock.awake.now(io).nanoseconds - started;
+    try std.testing.expect(waited < 2 * std.time.ns_per_s);
+    // Matching values use the single blocking call and still time out.
+    try socket.setReceiveTimeoutMilliseconds(20);
+    try std.testing.expect((try socket.receiveTimeout(io, &buffer, 20)) == null);
+
+    // Data that is already queued is returned at once.
+    var sender = try bindUdp(io, .{ .ip6 = .loopback(0) }, true);
+    defer sender.close(io);
+    var destination: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+    destination.setPort(try boundPort(socket));
+    try sender.send(io, &destination, "ping");
+    const incoming = (try socket.receiveTimeout(io, &buffer, 1000)) orelse return error.MissingDatagram;
+    try std.testing.expectEqualStrings("ping", incoming.data);
+}
+
+test "Linux UDP: reuse-port sockets share a port and sendmmsg batches deliver in order" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback = std.Io.net.IpAddress{ .ip6 = .loopback(0) };
+    const first = try bindUdpReusePort(io, loopback, true);
+    defer first.close(io);
+    const port = try boundPort(first);
+    var shared = loopback;
+    shared.setPort(port);
+    const second = try bindUdpReusePort(io, shared, true);
+    defer second.close(io);
+    // A socket without SO_REUSEPORT still cannot join the group.
+    try std.testing.expectError(error.AddressInUse, bindUdp(io, shared, true));
+
+    var receiver = try bindUdp(io, loopback, true);
+    defer receiver.close(io);
+    var destination = loopback;
+    destination.setPort(try boundPort(receiver));
+    const batch = try std.testing.allocator.create(LinuxSendBatch);
+    defer std.testing.allocator.destroy(batch);
+    batch.init();
+    const count = LinuxSendBatch.capacity + 3; // forces a flush while queueing
+    var dropped: usize = 0;
+    for (0..count) |i| {
+        const payload = [_]u8{ 'z', @intCast(i) };
+        dropped += try batch.queue(second, destination, &payload);
+    }
+    dropped += batch.flush(second);
+    try std.testing.expectEqual(@as(usize, 0), dropped);
+    var buffer: [64]u8 = undefined;
+    for (0..count) |i| {
+        const incoming = (try receiver.receiveTimeout(io, &buffer, 1000)) orelse
+            return error.MissingDatagram;
+        try std.testing.expectEqualSlices(u8, &.{ 'z', @intCast(i) }, incoming.data);
+        try std.testing.expectEqual(port, incoming.from.ip6.port);
+    }
+}
+
+test "Linux sendmmsg: a partial send skips only the failing datagram" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loopback = std.Io.net.IpAddress{ .ip6 = .loopback(0) };
+    const sender = try bindUdp(io, loopback, true);
+    defer sender.close(io);
+    var receiver = try bindUdp(io, loopback, true);
+    defer receiver.close(io);
+    var destination = loopback;
+    destination.setPort(try boundPort(receiver));
+    const batch = try std.testing.allocator.create(LinuxSendBatch);
+    defer std.testing.allocator.destroy(batch);
+    batch.init();
+    // Port 0 is refused with EINVAL, so sendmmsg stops early at 0, 4 and 5.
+    for (0..9) |i| {
+        const target = if (i == 0 or i == 4 or i == 5) loopback else destination;
+        _ = try batch.queue(sender, target, &.{@intCast(i)});
+    }
+    try std.testing.expectEqual(@as(usize, 3), batch.flush(sender));
+    try std.testing.expectEqual(@as(usize, 0), batch.len);
+    var buffer: [16]u8 = undefined;
+    for ([_]u8{ 1, 2, 3, 6, 7, 8 }) |expected| {
+        const incoming = (try receiver.receiveTimeout(io, &buffer, 1000)) orelse
+            return error.MissingDatagram;
+        try std.testing.expectEqualSlices(u8, &.{expected}, incoming.data);
+    }
+}
+
+test "UDP bind retry waits for a released port but not for a held one" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const holder = try bindUdp(io, .{ .ip6 = .loopback(0) }, true);
+    const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(try boundPort(holder)) };
+    // Held throughout: refused once the budget is spent, in both modes.
+    for ([_]bool{ false, true }) |reuse_port| {
+        const started = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.AddressInUse, bindUdpRetry(io, address, true, reuse_port, 30));
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - started >= 30 * std.time.ns_per_ms);
+    }
+    const Release = struct {
+        fn run(socket: UdpSocket, socket_io: std.Io) void {
+            socket_io.sleep(.fromMilliseconds(40), .awake) catch {};
+            socket.close(socket_io);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Release.run, .{ holder, io });
+    defer thread.join();
+    const bound = try bindUdpRetry(io, address, true, false, 5000);
+    defer bound.socket.close(io);
+    try std.testing.expect(bound.waited_milliseconds >= 20);
 }

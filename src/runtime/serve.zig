@@ -1,6 +1,7 @@
 //! Shared runtime startup for the standalone server and integration harness.
 const std = @import("std");
 const zt = @import("../root.zig");
+const embedded = @import("features").embedded;
 const log = zt.logging;
 
 pub fn serve(init: std.process.Init, path: []const u8, check_only: bool) !void {
@@ -27,7 +28,9 @@ pub fn serveWith(
     var config = try zt.config.load(io, arena, path);
     log.info("Starting ZOpenTracker {s}", .{zt.version.string});
     log.info("Configuration loaded from {s}", .{path});
-    const cpu_count = std.Thread.getCpuCount() catch 4;
+    // Affinity mask and cgroup quota, not host CPUs.
+    const cpu_count = zt.runtime_cpus.usable(io);
+    const explicit_workers = config.network.tcp_workers != 0 or config.udp.workers != 0;
     config.network.tcp_workers = zt.config.resolveTcpWorkers(
         config.network.tcp_workers,
         cpu_count,
@@ -139,6 +142,20 @@ pub fn serveWith(
         config.rate_limits.max_prefixes,
     );
     defer rate_limiter.deinit();
+    var connect_limiter = try zt.rate_limit.ConnectLimiter.init(
+        io,
+        allocator,
+        if (embedded) zt.rate_limit.ConnectLimiter.embedded_slots else zt.rate_limit.ConnectLimiter.server_slots,
+        if (config.udp.connect_limit_per_prefix != 0)
+            config.udp.connect_limit_per_prefix
+        else
+            config.rate_limits.burst,
+        if (config.udp.connect_replies_per_second != 0)
+            config.udp.connect_replies_per_second
+        else if (embedded) 5_000 else 100_000,
+        @as(usize, config.network.tcp_workers) + config.udp.workers,
+    );
+    defer connect_limiter.deinit(allocator);
     var handshake_rate_limiter = zt.rate_limit.RateLimiter.init(
         io,
         allocator,
@@ -220,6 +237,7 @@ pub fn serveWith(
         .accounting = if (accounting_pipeline) |*pipeline| pipeline else null,
         .reachability = if (reachability_manager) |*manager| manager else null,
         .rate_limiter = if (config.rate_limits.enabled) &rate_limiter else null,
+        .connect_limiter = if (config.rate_limits.enabled) &connect_limiter else null,
         .handshake_rate_limiter = if (config.rate_limits.enabled and
             config.tcpTransport() == .tls)
             &handshake_rate_limiter
@@ -234,6 +252,7 @@ pub fn serveWith(
         else
             null,
         .connection_tokens = tokens,
+        .explicit_workers = explicit_workers,
     };
     if (hooks) |h| {
         zt.runtime_shutdown.reset();

@@ -12,6 +12,8 @@ pub const rate_limit = @import("rate_limit.zig");
 pub const reachability = @import("reachability.zig");
 pub const runtime_address = @import("runtime/address.zig");
 pub const runtime_listener = @import("runtime/listener.zig");
+pub const runtime_cpus = @import("runtime/cpus.zig");
+pub const runtime_udp_io = @import("runtime/udp_io.zig");
 pub const runtime_transport = @import("runtime/transport.zig");
 pub const runtime_shutdown = @import("runtime/shutdown.zig");
 pub const peer_set = @import("core/peer_set.zig");
@@ -53,6 +55,8 @@ test {
     _ = reachability;
     _ = runtime_address;
     _ = runtime_listener;
+    _ = runtime_cpus;
+    _ = runtime_udp_io;
     _ = runtime_transport;
     _ = runtime_shutdown;
     _ = peer_set;

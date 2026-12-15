@@ -61,7 +61,22 @@ pub const Snapshot = struct {
     management_workers: usize = 0,
 };
 
+/// UDP request counters for one worker on its own cache line, so workers
+/// never contend on a shared counter in the datagram path.
+pub const UdpWorkerCounters = struct {
+    datagrams: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    connects: std.atomic.Value(u64) = .init(0),
+    announces: std.atomic.Value(u64) = .init(0),
+    scrapes: std.atomic.Value(u64) = .init(0),
+    errors: std.atomic.Value(u64) = .init(0),
+    rate_limited: std.atomic.Value(u64) = .init(0),
+};
+
+/// Worker indexes wrap at this; sharing a slot stays correct (atomics).
+pub const udp_counter_slots = 128;
+
 pub const Metrics = struct {
+    udp_workers: [udp_counter_slots]UdpWorkerCounters = @splat(.{}),
     http_requests: std.atomic.Value(u64) = .init(0),
     http_announces: std.atomic.Value(u64) = .init(0),
     http_scrapes: std.atomic.Value(u64) = .init(0),
@@ -77,6 +92,7 @@ pub const Metrics = struct {
     udp_announces: std.atomic.Value(u64) = .init(0),
     udp_scrapes: std.atomic.Value(u64) = .init(0),
     udp_errors: std.atomic.Value(u64) = .init(0),
+    udp_receive_buffers_exhausted: std.atomic.Value(u64) = .init(0),
     rate_limited: std.atomic.Value(u64) = .init(0),
     tls_handshakes: std.atomic.Value(u64) = .init(0),
     tls_handshake_failures: std.atomic.Value(u64) = .init(0),
@@ -90,6 +106,23 @@ pub const Metrics = struct {
     management_tls_handshake_failures: std.atomic.Value(u64) = .init(0),
     http_announce_rate: std.atomic.Value(u64) = .init(0),
     udp_announce_rate: std.atomic.Value(u64) = .init(0),
+
+    pub fn udpWorker(self: *Metrics, worker_index: usize) *UdpWorkerCounters {
+        return &self.udp_workers[worker_index % udp_counter_slots];
+    }
+
+    /// The shared counter plus every worker's counter.
+    pub fn udpTotal(self: *const Metrics, comptime field: enum { connects, announces, scrapes, errors, rate_limited }) u64 {
+        var total: u64 = switch (field) {
+            .connects => self.udp_connects.load(.monotonic),
+            .announces => self.udp_announces.load(.monotonic),
+            .scrapes => self.udp_scrapes.load(.monotonic),
+            .errors => self.udp_errors.load(.monotonic),
+            .rate_limited => self.rate_limited.load(.monotonic),
+        };
+        for (&self.udp_workers) |*worker| total +%= @field(worker, @tagName(field)).load(.monotonic);
+        return total;
+    }
 
     pub fn render(
         self: *const Metrics,
@@ -143,6 +176,9 @@ pub const Metrics = struct {
             \\# UDP packets that could not be processed
             \\zopentracker_udp_errors_total {d}
             \\
+            \\# Times io_uring UDP receive ran out of provided buffers (ENOBUFS)
+            \\zopentracker_udp_receive_buffers_exhausted_total {d}
+            \\
             \\# HTTP and UDP requests rejected by the rate limiter
             \\zopentracker_rate_limited_total {d}
             \\
@@ -180,11 +216,12 @@ pub const Metrics = struct {
             self.reload_failure.load(.monotonic),
             self.capacity_rejected.load(.monotonic),
             self.principal_limit_rejected.load(.monotonic),
-            self.udp_connects.load(.monotonic),
-            self.udp_announces.load(.monotonic),
-            self.udp_scrapes.load(.monotonic),
-            self.udp_errors.load(.monotonic),
-            self.rate_limited.load(.monotonic),
+            self.udpTotal(.connects),
+            self.udpTotal(.announces),
+            self.udpTotal(.scrapes),
+            self.udpTotal(.errors),
+            self.udp_receive_buffers_exhausted.load(.monotonic),
+            self.udpTotal(.rate_limited),
             self.tls_handshakes.load(.monotonic),
             self.tls_handshake_failures.load(.monotonic),
             self.tls_handshake_rejected.load(.monotonic),

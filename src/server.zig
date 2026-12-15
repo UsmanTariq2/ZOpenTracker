@@ -20,7 +20,8 @@ const management_service = @import("management/service.zig");
 const accounting_observation = @import("accounting/observation.zig");
 const accounting_pipeline = @import("accounting/pipeline.zig");
 const control_cache = @import("control/cache.zig");
-const RateLimiter = @import("rate_limit.zig").RateLimiter;
+const rate_limit = @import("rate_limit.zig");
+const RateLimiter = rate_limit.RateLimiter;
 const reachability = @import("reachability.zig");
 const ConnectionQueue = std.Io.Queue(*transport.Stream);
 const http3 = @import("runtime/http3.zig");
@@ -65,6 +66,17 @@ const Http3Listener = struct {
 
 /// Compile-time feature selection from the build (`-Dwebui`, `-Dprofile`).
 const features = @import("features");
+const udp_io = @import("runtime/udp_io.zig");
+const runtime_cpus = @import("runtime/cpus.zig");
+/// Whether `udp.io_backend = auto` prefers io_uring over recvmmsg/sendmmsg
+/// where both work. Set from the A/B in docs/udp-architecture.md: io_uring
+/// was not >= 5% faster at 1, 4 and 8 workers.
+const udp_prefer_uring = false;
+/// Whether `udp.socket_mode = auto` prefers per-worker SO_REUSEPORT
+/// sockets. Set from the same A/B: one shared socket was faster at 4 and 8
+/// workers on loopback, where reuseport's 4-tuple hash left workers up to
+/// 20% apart. Re-measure on NIC hardware with RSS before changing.
+const udp_prefer_reuseport = false;
 
 const ManagementOrigin = enum {
     local,
@@ -81,11 +93,16 @@ pub const Server = struct {
     accounting: ?*accounting_pipeline.Pipeline = null,
     reachability: ?*reachability.Manager = null,
     rate_limiter: ?*RateLimiter,
+    /// Lossy BEP 15 connect limiter (count-min); see rate_limit.zig.
+    connect_limiter: ?*rate_limit.ConnectLimiter = null,
+    /// Whether the configuration set a TCP or UDP worker count itself.
+    explicit_workers: bool = false,
     handshake_rate_limiter: ?*RateLimiter = null,
     management_rate_limiter: ?*RateLimiter = null,
     management_principal_rate_limiter: ?*RateLimiter = null,
     connection_tokens: connection_token.ConnectionTokens,
     metrics: Metrics = .{},
+    udp_plan: config_mod.UdpPlan = .{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 },
     background_tasks: std.Io.Group = .init,
     handshake_tasks: std.Io.Group = .init,
     connection_tasks: std.Io.Group = .init,
@@ -206,13 +223,12 @@ pub const Server = struct {
 
         var udp_address = bind_address;
         udp_address.setPort(self.config.trackerUdpPort());
-        const udp_socket = try listener.bindUdp(self.io, udp_address, ipv6_only);
-        defer udp_socket.close(self.io);
-        try udp_socket.setBufferSizes(
-            self.config.udp.receive_buffer_bytes,
-            self.config.udp.send_buffer_bytes,
-        );
-        try udp_socket.setReceiveTimeoutMilliseconds(100);
+        self.udp_plan = try self.planUdpPath();
+        const udp_sockets = try self.bindUdpSockets(udp_address, ipv6_only);
+        defer {
+            for (udp_sockets) |socket| socket.close(self.io);
+            self.allocator.free(udp_sockets);
+        }
 
         var admin_server: ?listener.TcpServer = if (self.config.admin.enabled) blk: {
             const address = try std.Io.net.IpAddress.parseIp6(
@@ -317,7 +333,7 @@ pub const Server = struct {
         for (0..self.config.udp.workers) |worker_index|
             try self.background_tasks.concurrent(self.io, udpTask, .{
                 self,
-                udp_socket,
+                udp_sockets[worker_index % udp_sockets.len],
                 @as(usize, self.config.network.tcp_workers) + worker_index,
             });
         if (self.accounting != null)
@@ -380,10 +396,14 @@ pub const Server = struct {
             },
         );
         log.info(
-            "UDP tracker ready on [{s}]:{d} using BEP 15",
+            "UDP tracker ready on [{s}]:{d} using BEP 15 ({s} socket{s}, {s} I/O, batch {d})",
             .{
                 self.config.network.bind,
                 self.config.trackerUdpPort(),
+                @tagName(self.udp_plan.socket_mode),
+                if (self.udp_plan.socket_mode == .reuseport) " per worker" else "",
+                @tagName(self.udp_plan.io_backend),
+                self.udp_plan.batch_size,
             },
         );
         log.info(
@@ -464,7 +484,21 @@ pub const Server = struct {
                 return error.AccountingDrainFailed;
         }
 
+        self.logUdpWorkerSpread();
         log.info("tracker stopped cleanly", .{});
+    }
+
+    /// Datagrams handled by each UDP worker, to show how evenly the kernel
+    /// spread flows (SO_REUSEPORT hashes the 4-tuple).
+    fn logUdpWorkerSpread(self: *Server) void {
+        var text: [512]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&text);
+        const first = self.config.network.tcp_workers;
+        for (0..self.config.udp.workers) |i| {
+            const count = self.metrics.udpWorker(first + i).datagrams.load(.monotonic);
+            writer.print("{s}{d}", .{ if (i == 0) "" else " ", count }) catch break;
+        }
+        log.info("UDP datagrams per worker: {s}", .{writer.buffered()});
     }
 
     fn startHttp3(self: *Server, kind: Http3Kind) ?*Http3Listener {
@@ -1339,65 +1373,184 @@ pub const Server = struct {
         try stream.writeAll(self.io, bytes, deadline);
     }
 
+    /// Resolves socket mode, I/O backend and batch size for this host.
+    fn planUdpPath(self: *Server) !config_mod.UdpPlan {
+        const is_linux = @import("builtin").os.tag == .linux;
+        const memory_constrained = if (is_linux) blk: {
+            var info: std.os.linux.Sysinfo = undefined;
+            if (std.os.linux.sysinfo(&info) != 0) break :blk false;
+            break :blk @as(u64, info.totalram) * info.mem_unit < 128 * 1024 * 1024;
+        } else false;
+        const wants_uring = self.config.udp.io_backend == .uring or
+            (udp_prefer_uring and self.config.udp.io_backend == .auto);
+        const uring_unavailable: ?[]const u8 = if (!is_linux)
+            "io_uring is Linux-only"
+        else if (wants_uring) udp_io.probeUring() else "not requested";
+        if (self.config.udp.io_backend == .uring) if (uring_unavailable) |reason| {
+            log.err("udp.io_backend is \"uring\" but {s}", .{reason});
+            return error.UdpIoUringUnavailable;
+        };
+        const usable_cpus = runtime_cpus.usable(self.io);
+        const all_workers = @as(usize, self.config.network.tcp_workers) + self.config.udp.workers;
+        if (all_workers > usable_cpus) {
+            const format = "{d} TCP + {d} UDP workers exceed {d} usable CPUs; workers will share cores";
+            const args = .{ self.config.network.tcp_workers, self.config.udp.workers, usable_cpus };
+            // The automatic counts overlap by design on small hosts.
+            if (self.explicit_workers) log.warn(format, args) else log.info(format, args);
+        }
+        const plan = config_mod.planUdp(self.config.udp, .{
+            .linux = is_linux,
+            .usable_cpus = usable_cpus,
+            .constrained = features.embedded or memory_constrained,
+            .uring_unavailable = uring_unavailable,
+            .prefer_uring = udp_prefer_uring,
+            .prefer_reuseport = udp_prefer_reuseport,
+        });
+        if (self.config.udp.io_backend == .auto and plan.io_backend != .uring and
+            udp_prefer_uring and is_linux and uring_unavailable != null)
+            log.info("UDP io_uring unavailable ({s}); using recvmmsg/sendmmsg", .{uring_unavailable.?});
+        return plan;
+    }
+
+    /// Waits briefly for a port that a killed tracker's io_uring still
+    /// holds, whatever backend this process uses.
+    fn bindFirstUdpSocket(
+        self: *Server,
+        address: std.Io.net.IpAddress,
+        ipv6_only: bool,
+        reuse_port: bool,
+    ) !listener.UdpSocket {
+        const budget: u64 = if (comptime @import("builtin").os.tag == .linux)
+            listener.udp_bind_retry_milliseconds
+        else
+            0;
+        const bound = listener.bindUdpRetry(self.io, address, ipv6_only, reuse_port, budget) catch |err| {
+            if (err == error.AddressInUse)
+                log.err("UDP port {d} is held by another process", .{address.getPort()});
+            return err;
+        };
+        if (bound.waited_milliseconds >= 5)
+            log.warn(
+                "UDP port {d} was still held by an exiting process; bound after {d} ms",
+                .{ address.getPort(), bound.waited_milliseconds },
+            );
+        return bound.socket;
+    }
+
+    /// One shared socket, or one SO_REUSEPORT socket per worker. An `auto`
+    /// reuseport group that cannot be formed (sandbox) falls back to shared.
+    fn bindUdpSockets(
+        self: *Server,
+        address: std.Io.net.IpAddress,
+        ipv6_only: bool,
+    ) ![]listener.UdpSocket {
+        const plan = &self.udp_plan;
+        const workers: usize = @max(self.config.udp.workers, 1);
+        var sockets: std.ArrayList(listener.UdpSocket) = .empty;
+        errdefer {
+            for (sockets.items) |socket| socket.close(self.io);
+            sockets.deinit(self.allocator);
+        }
+        if (plan.socket_mode == .reuseport and listener.udp_reuse_port_supported) {
+            try sockets.ensureTotalCapacity(self.allocator, workers);
+            for (0..workers) |index| {
+                const bound = if (index == 0)
+                    self.bindFirstUdpSocket(address, ipv6_only, true)
+                else
+                    listener.bindUdpReusePort(self.io, address, ipv6_only);
+                const socket = bound catch |err| {
+                    if (self.config.udp.socket_mode == .reuseport or sockets.items.len == 0) return err;
+                    log.warn("UDP SO_REUSEPORT group refused ({s}); using one shared socket", .{@errorName(err)});
+                    for (sockets.items) |open_socket| open_socket.close(self.io);
+                    sockets.clearRetainingCapacity();
+                    plan.socket_mode = .shared;
+                    break;
+                };
+                sockets.appendAssumeCapacity(socket);
+            }
+        }
+        if (sockets.items.len == 0) {
+            plan.socket_mode = .shared;
+            try sockets.append(self.allocator, try self.bindFirstUdpSocket(address, ipv6_only, false));
+        }
+        for (sockets.items, 0..) |*socket, index| {
+            try socket.setBufferSizes(
+                self.config.udp.receive_buffer_bytes,
+                self.config.udp.send_buffer_bytes,
+            );
+            try socket.setReceiveTimeoutMilliseconds(100);
+            if (index == 0) if (socket.bufferSizes()) |applied| {
+                if (applied.receive < self.config.udp.receive_buffer_bytes or
+                    applied.send < self.config.udp.send_buffer_bytes)
+                    log.warn(
+                        "UDP socket buffers clamped to {d}/{d} bytes (requested {d}/{d}); raise net.core.rmem_max/wmem_max",
+                        .{ applied.receive, applied.send, self.config.udp.receive_buffer_bytes, self.config.udp.send_buffer_bytes },
+                    );
+            } else |_| {};
+        }
+        return sockets.toOwnedSlice(self.allocator);
+    }
+
     fn udpTask(
         self: *Server,
         socket: listener.UdpSocket,
         worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
-        if (@import("builtin").os.tag == .linux and self.config.udp.receive_batch_size > 1)
-            return self.udpBatchLoop(socket, worker_index);
-        return self.udpSingleLoop(socket, worker_index);
+        udp_io.runWorker(self.allocator, self.io, socket, .{
+            .backend = switch (self.udp_plan.io_backend) {
+                .uring => .uring,
+                .mmsg => .mmsg,
+                .blocking, .auto => .blocking,
+            },
+            .batch_size = self.udp_plan.batch_size,
+            .worker_index = worker_index,
+            .uring_buffers = udp_io.uringBufferCount(self.config.udp.receive_buffer_bytes),
+        }, .{
+            .context = self,
+            .handle = processDatagram,
+            .dropped = udpDropped,
+            .buffers_exhausted = udpBuffersExhausted,
+            .stopping = &self.stopping,
+        });
     }
 
-    fn udpSingleLoop(self: *Server, socket: listener.UdpSocket, worker_index: usize) std.Io.Cancelable!void {
-        var packet_buffer: [2048]u8 = undefined;
-        while (!self.stopping.load(.acquire)) {
-            const incoming = (socket.receiveTimeout(
-                self.io,
-                &packet_buffer,
-                100,
-            ) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.ReceiveTimeout => continue,
-                else => {
-                    _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
-                    continue;
-                },
-            }) orelse continue;
-            self.processDatagram(socket, worker_index, incoming);
-        }
+    fn udpDropped(context: *anyopaque, worker_index: usize, count: usize) void {
+        const self: *Server = @ptrCast(@alignCast(context));
+        _ = self.metrics.udpWorker(worker_index).errors.fetchAdd(count, .monotonic);
     }
 
-    fn udpBatchLoop(self: *Server, socket: listener.UdpSocket, worker_index: usize) void {
-        var batch: listener.LinuxBatch = undefined;
-        batch.init(self.config.udp.receive_batch_size);
-        while (!self.stopping.load(.acquire)) {
-            const n = batch.receive(socket) catch {
-                // Keep the worker usable if the host disallows recvmmsg.
-                _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
-                return self.udpSingleLoop(socket, worker_index) catch {};
-            };
-            for (0..n) |i| {
-                if (self.stopping.load(.acquire)) return;
-                self.processDatagram(socket, worker_index, batch.at(i));
-            }
-        }
+    fn udpBuffersExhausted(context: *anyopaque, worker_index: usize) void {
+        _ = worker_index;
+        const self: *Server = @ptrCast(@alignCast(context));
+        _ = self.metrics.udp_receive_buffers_exhausted.fetchAdd(1, .monotonic);
     }
 
-    fn processDatagram(self: *Server, socket: listener.UdpSocket, worker_index: usize, packet: ?listener.IncomingDatagram) void {
-        if (packet == null or packet.?.truncated) {
-            _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
+    fn processDatagram(
+        context: *anyopaque,
+        socket: udp_io.Sink,
+        worker_index: usize,
+        packet: ?listener.IncomingDatagram,
+    ) void {
+        const self: *Server = @ptrCast(@alignCast(context));
+        const counters = self.metrics.udpWorker(worker_index);
+        _ = counters.datagrams.fetchAdd(1, .monotonic);
+        const datagram = packet orelse {
+            _ = counters.errors.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (datagram.truncated) {
+            _ = counters.errors.fetchAdd(1, .monotonic);
             return;
         }
-        self.handleUdp(socket, packet.?.from, packet.?.data, worker_index) catch {
-            _ = self.metrics.udp_errors.fetchAdd(1, .monotonic);
+        self.handleUdp(socket, datagram.from, datagram.data, worker_index) catch {
+            _ = counters.errors.fetchAdd(1, .monotonic);
         };
     }
 
     fn handleUdp(
         self: *Server,
-        socket: listener.UdpSocket,
+        socket: udp_io.Sink,
         source_socket: std.Io.net.IpAddress,
         packet: []const u8,
         worker_index: usize,
@@ -1412,8 +1565,15 @@ pub const Server = struct {
 
         switch (request) {
             .connect => |connect| {
-                _ = self.metrics.udp_connects.fetchAdd(1, .monotonic);
-                if (!self.allowUdpRequest(source, now)) return;
+                _ = self.metrics.udpWorker(worker_index).connects.fetchAdd(1, .monotonic);
+                // Unauthenticated: only the lossy sketch, which caps
+                // reflection and CPU at a few atomic adds per request.
+                if (self.connect_limiter) |limiter| {
+                    if (!limiter.allow(source, now, worker_index)) {
+                        _ = self.metrics.udpWorker(worker_index).rate_limited.fetchAdd(1, .monotonic);
+                        return;
+                    }
+                }
                 const body = try udp.encodeConnect(
                     &output,
                     connect.transaction_id,
@@ -1422,7 +1582,7 @@ pub const Server = struct {
                 try socket.send(self.io, &destination, body);
             },
             .announce => |announce_request| {
-                _ = self.metrics.udp_announces.fetchAdd(1, .monotonic);
+                _ = self.metrics.udpWorker(worker_index).announces.fetchAdd(1, .monotonic);
                 // Validate before rate limiting: a forged connection ID
                 // costs one SipHash and cannot spend a real prefix's tokens
                 // or grow the limiter's prefix table.
@@ -1431,7 +1591,7 @@ pub const Server = struct {
                     source,
                     now,
                 )) return;
-                if (!self.allowUdpRequest(source, now)) return;
+                if (!self.allowUdpRequest(source, now, worker_index)) return;
                 const family = source.family();
                 const requested = udp.boundedNumwant(
                     family,
@@ -1633,13 +1793,13 @@ pub const Server = struct {
                 try socket.send(self.io, &destination, body);
             },
             .scrape => |scrape_request| {
-                _ = self.metrics.udp_scrapes.fetchAdd(1, .monotonic);
+                _ = self.metrics.udpWorker(worker_index).scrapes.fetchAdd(1, .monotonic);
                 if (!self.connection_tokens.validate(
                     scrape_request.header.connection_id,
                     source,
                     now,
                 )) return;
-                if (!self.allowUdpRequest(source, now)) return;
+                if (!self.allowUdpRequest(source, now, worker_index)) return;
                 var stats: [udp.max_scrape_hashes]types.ScrapeStats = undefined;
                 {
                     self.policy.lockShared();
@@ -1683,10 +1843,10 @@ pub const Server = struct {
         }
     }
 
-    fn allowUdpRequest(self: *Server, source: types.IpAddress, now: u64) bool {
+    fn allowUdpRequest(self: *Server, source: types.IpAddress, now: u64, worker_index: usize) bool {
         const limiter = self.rate_limiter orelse return true;
         if (limiter.allow(source, now)) return true;
-        _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+        _ = self.metrics.udpWorker(worker_index).rate_limited.fetchAdd(1, .monotonic);
         return false;
     }
 
@@ -1710,7 +1870,7 @@ pub const Server = struct {
 
     fn sendUdpError(
         self: *Server,
-        socket: listener.UdpSocket,
+        socket: udp_io.Sink,
         destination: *const std.Io.net.IpAddress,
         transaction_id: u32,
         reason: []const u8,
@@ -1813,14 +1973,14 @@ pub const Server = struct {
         _ = self.background_started.fetchAdd(1, .release);
         var previous_time = nowSeconds(self.io);
         var previous_http = self.metrics.http_announces.load(.monotonic);
-        var previous_udp = self.metrics.udp_announces.load(.monotonic);
+        var previous_udp = self.metrics.udpTotal(.announces);
         var contention: WriterContention = .{};
         while (true) {
             try self.io.sleep(.fromSeconds(1), .awake);
             const now = nowSeconds(self.io);
             const elapsed = @max(now -| previous_time, 1);
             const current_http = self.metrics.http_announces.load(.monotonic);
-            const current_udp = self.metrics.udp_announces.load(.monotonic);
+            const current_udp = self.metrics.udpTotal(.announces);
             self.metrics.http_announce_rate.store(
                 (current_http -| previous_http) / elapsed,
                 .monotonic,

@@ -12,6 +12,8 @@ pub fn main(init: std.process.Init) !void {
     var start: usize = 0;
     var window: usize = 1;
     var url_data: []const u8 = "";
+    var socket_count: usize = 1;
+    var source_base: ?usize = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const value = if (i + 1 < args.len) args[i + 1] else return error.InvalidArguments;
@@ -29,6 +31,10 @@ pub fn main(init: std.process.Init) !void {
             window = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, args[i], "--url-data")) {
             url_data = value;
+        } else if (std.mem.eql(u8, args[i], "--sockets")) {
+            socket_count = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, args[i], "--source")) {
+            source_base = try std.fmt.parseInt(usize, value, 10);
         } else {
             return error.InvalidArguments;
         }
@@ -36,23 +42,34 @@ pub fn main(init: std.process.Init) !void {
     }
     if (port == 0 or requests == 0 or swarms == 0 or peers == 0 or
         peers > 64_000 or window == 0 or window > 256 or
-        url_data.len > 255)
+        url_data.len > 255 or socket_count == 0 or socket_count > 4096)
         return error.InvalidArguments;
     const last_operation = std.math.add(usize, start, requests - 1) catch
         return error.InvalidArguments;
     if (last_operation > std.math.maxInt(u32)) return error.InvalidArguments;
 
-    const bind_address = std.Io.net.IpAddress{
-        .ip6 = .loopback(0),
-    };
-    const socket = try zt.runtime_listener.bindUdp(init.io, bind_address, true);
-    defer socket.close(init.io);
-    // On Linux `receiveTimeout` relies on SO_RCVTIMEO; without it a lost
-    // datagram blocks forever instead of reporting ResponseTimeout.
-    try socket.setReceiveTimeoutMilliseconds(2000);
-    const destination = std.Io.net.IpAddress{
-        .ip6 = .loopback(port),
-    };
+    // Each socket is one client flow with its own ephemeral port and, with
+    // --source, its own IPv4 loopback source 127.a.b.c (sent as
+    // IPv4-mapped IPv6; the tracker must run dual-stack). Many distinct
+    // tuples are what spread load across SO_REUSEPORT sockets.
+    const clients = try init.gpa.alloc(Client, socket_count);
+    defer init.gpa.free(clients);
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |client| client.socket.close(init.io);
+    for (clients, 0..) |*client, index| {
+        const bind_address: std.Io.net.IpAddress = if (source_base) |base|
+            mappedLoopback(base + index, 0)
+        else
+            .{ .ip6 = .loopback(0) };
+        client.* = .{ .socket = try zt.runtime_listener.bindUdp(init.io, bind_address, source_base == null) };
+        opened += 1;
+        // Matching SO_RCVTIMEO keeps each receive to one blocking call.
+        try client.socket.setReceiveTimeoutMilliseconds(2000);
+    }
+    const destination: std.Io.net.IpAddress = if (source_base != null)
+        mappedLoopback(0, port)
+    else
+        .{ .ip6 = .loopback(port) };
 
     var packet: [356]u8 = @splat(0);
     const packet_len = if (url_data.len == 0)
@@ -67,24 +84,26 @@ pub fn main(init: std.process.Init) !void {
     }
     var response: [2048]u8 = undefined;
     var latency_buckets: [32]u64 = @splat(0);
-    var connection_id: u64 = 0;
-    var token_uses: usize = 0;
     const started = std.Io.Clock.awake.now(init.io).nanoseconds;
     var offset: usize = 0;
-    while (offset < requests) {
-        if (token_uses == 0 or token_uses == 4096) {
-            connection_id = try connect(
+    var round: usize = 0;
+    while (offset < requests) : (round += 1) {
+        const client = &clients[round % clients.len];
+        const socket = client.socket;
+        if (client.token_uses == 0 or client.token_uses == 4096) {
+            client.connection_id = try connect(
                 init.io,
                 socket,
                 destination,
                 &response,
                 @truncate(start + offset),
             );
-            token_uses = 0;
+            client.token_uses = 0;
         }
+        const connection_id = client.connection_id;
         const batch_len = @min(
             @min(window, requests - offset),
-            4096 - token_uses,
+            4096 - client.token_uses,
         );
         var sent_at: [256]i96 = undefined;
         for (0..batch_len) |batch_offset| {
@@ -155,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
             );
         }
         offset += batch_len;
-        token_uses += batch_len;
+        client.token_uses += batch_len;
     }
     const elapsed =
         std.Io.Clock.awake.now(init.io).nanoseconds - started;
@@ -175,6 +194,25 @@ pub fn main(init: std.process.Init) !void {
             percentileUpperMicroseconds(&latency_buckets, requests, 99),
         },
     );
+}
+
+const Client = struct {
+    socket: zt.runtime_listener.UdpSocket,
+    connection_id: u64 = 0,
+    token_uses: usize = 0,
+};
+
+/// ::ffff:127.a.b.c for client `index` (index 0 is 127.0.0.1).
+fn mappedLoopback(index: usize, port: u16) std.Io.net.IpAddress {
+    var bytes: [16]u8 = @splat(0);
+    bytes[10] = 0xff;
+    bytes[11] = 0xff;
+    bytes[12] = 127;
+    const host: u24 = @intCast((index % ((1 << 24) - 2)) + 1);
+    bytes[13] = @intCast(host >> 16);
+    bytes[14] = @intCast((host >> 8) & 0xff);
+    bytes[15] = @intCast(host & 0xff);
+    return .{ .ip6 = .{ .port = port, .bytes = bytes } };
 }
 
 fn recordLatency(buckets: *[32]u64, nanoseconds_value: i96) void {

@@ -155,14 +155,22 @@ Private operation requires accounting. Private plaintext needs both
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `connection_secret_file` | generated in memory if absent | Optional persistent HMAC token secret |
+| `connection_secret_file` | generated in memory if absent | Optional persistent 32-byte secret for connection IDs |
 | `connection_slice_seconds` | `60` | UDP connection-ID time slice, 10–600 seconds |
-| `workers` | `0` | `0` selects `min(CPUs, 8)` |
+| `workers` | `0` | `0` selects `min(usable CPUs, 8)` (affinity and cgroup quota) |
+| `socket_mode` | `"auto"` | `"auto"`, `"shared"` or `"reuseport"` (Linux) |
+| `io_backend` | `"auto"` | `"auto"`, `"uring"`, `"mmsg"` (Linux) or `"blocking"` |
+| `receive_batch_size` | `0` | Datagrams per `recvmmsg`/`sendmmsg`; `0` is automatic, 1–16 (above 1 Linux only) |
+| `connect_limit_per_prefix` | `0` | Connects per second per /24 or /64; `0` uses `rate_limits.burst` |
+| `connect_replies_per_second` | `0` | Global connect-reply ceiling; `0` is 100,000 |
 | `receive_buffer_bytes` | `4194304` | Requested kernel receive buffer |
 | `send_buffer_bytes` | `4194304` | Requested kernel send buffer |
 
 Explicit UDP worker counts may be 1–64. UDP connection IDs are short-lived,
-source-bound HMAC values; they are not transport encryption.
+source-bound SipHash-2-4 MACs; they are not transport encryption. With
+`reuseport`, run the tracker under a dedicated service user: any process
+with the same UID can join the port's socket group. See
+[UDP architecture](udp-architecture.md).
 
 ### `admin`
 
@@ -539,7 +547,8 @@ Scaling properties:
 
 - unrelated info hashes distribute across keyed store shards;
 - TCP workers handle established connections in parallel;
-- UDP workers share one datagram socket;
+- UDP workers share one datagram socket; per-worker `SO_REUSEPORT` sockets
+  are opt-in on Linux, see [UDP architecture](udp-architecture.md);
 - tracker requests perform no store query;
 - management, accounting, reachability, and maintenance use bounded separate
   work;

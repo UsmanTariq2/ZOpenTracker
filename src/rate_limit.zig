@@ -166,7 +166,7 @@ pub const RateLimiter = struct {
         return false;
     }
 
-    fn prefixKey(source: types.IpAddress) Key {
+    pub fn prefixKey(source: types.IpAddress) Key {
         var key: Key = @splat(0);
         switch (source) {
             .v4 => |bytes| {
@@ -195,6 +195,159 @@ fn removeBucketLocked(shard: *Shard, key: Key) void {
         shard.buckets.getPtr(moved_key).?.sweep_index = index;
     if (shard.sweep_cursor > shard.sweep_keys.items.len)
         shard.sweep_cursor = shard.sweep_keys.items.len;
+}
+
+/// Lossy limiter for BEP 15 connect requests, which arrive before any
+/// proof of address ownership and so must cost almost nothing.
+///
+/// Goal: cap reflection and CPU, not per-client fairness. A count-min
+/// sketch of `slots` u32 counters keyed by source prefix (IPv4 /24, IPv6
+/// /64) with two hash positions per prefix: every connect charges both, and
+/// is allowed while the smaller count is within `per_prefix` this second.
+/// Collisions only overestimate, so an unlucky prefix may be limited early,
+/// never late. Each second the counters reset and the hash is rekeyed, so an
+/// attacker cannot learn which prefixes collide. A global ceiling bounds
+/// connect replies per second from all sources together; workers claim it
+/// from one counter in chunks of `global_chunk`, so the hot path touches no
+/// shared cache line for the ceiling.
+///
+/// One sketch is shared by all workers with relaxed atomics. Per-worker
+/// sketches are about 14 ns faster per connect at 8 workers
+/// (docs/udp-architecture.md) but would multiply the per-prefix limit by
+/// the number of SO_REUSEPORT sockets a prefix's flows hash to.
+pub const ConnectLimiter = struct {
+    slots: []std.atomic.Value(u32),
+    per_prefix: u32,
+    global_per_second: u32,
+    base_seed: u64,
+    second: std.atomic.Value(u64) = .init(0),
+    seed: std.atomic.Value(u64) = .init(0),
+    global_used: std.atomic.Value(u32) = .init(0),
+    budgets: []WorkerBudget,
+
+    pub const global_chunk = 32;
+
+    /// One per worker thread, written only by its worker.
+    const WorkerBudget = struct {
+        second: u64 align(std.atomic.cache_line) = 0,
+        tokens: u32 = 0,
+    };
+
+    /// About 64 Ki slots on servers, 4 Ki on embedded builds.
+    pub const server_slots = 64 * 1024;
+    pub const embedded_slots = 4 * 1024;
+
+    pub fn init(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        slot_count: usize,
+        per_prefix: u32,
+        global_per_second: u32,
+        /// Distinct `worker_index` values passed to `allow` are below this.
+        workers: usize,
+    ) !ConnectLimiter {
+        std.debug.assert(std.math.isPowerOfTwo(slot_count) and slot_count >= 2);
+        const slots = try allocator.alloc(std.atomic.Value(u32), slot_count);
+        errdefer allocator.free(slots);
+        @memset(slots, .init(0));
+        const budgets = try allocator.alloc(WorkerBudget, @max(workers, 1));
+        @memset(budgets, .{});
+        var seed: u64 = undefined;
+        io.random(std.mem.asBytes(&seed));
+        return .{
+            .slots = slots,
+            .per_prefix = per_prefix,
+            .global_per_second = global_per_second,
+            .base_seed = seed,
+            .seed = .init(seed),
+            .budgets = budgets,
+        };
+    }
+
+    pub fn deinit(self: *ConnectLimiter, allocator: std.mem.Allocator) void {
+        allocator.free(self.slots);
+        allocator.free(self.budgets);
+        self.* = undefined;
+    }
+
+    /// `worker_index` must be unique to the calling thread.
+    pub fn allow(
+        self: *ConnectLimiter,
+        source: types.IpAddress,
+        now_seconds: u64,
+        worker_index: usize,
+    ) bool {
+        self.advance(now_seconds);
+        const budget = &self.budgets[worker_index % self.budgets.len];
+        if (budget.second != now_seconds) {
+            budget.second = now_seconds;
+            budget.tokens = 0;
+        }
+        if (budget.tokens == 0) {
+            const used = self.global_used.fetchAdd(global_chunk, .monotonic);
+            if (used >= self.global_per_second) return false;
+            budget.tokens = @min(global_chunk, self.global_per_second - used);
+        }
+        budget.tokens -= 1;
+        const key = RateLimiter.prefixKey(source);
+        const hash = std.hash.Wyhash.hash(self.seed.load(.monotonic), &key);
+        const mask = self.slots.len - 1;
+        const first: usize = @intCast(hash & mask);
+        var second: usize = @intCast((hash >> 32) & mask);
+        if (second == first) second ^= 1;
+        const a = self.slots[first].fetchAdd(1, .monotonic) +| 1;
+        const b = self.slots[second].fetchAdd(1, .monotonic) +| 1;
+        return @min(a, b) <= self.per_prefix;
+    }
+
+    /// The first caller in a new second clears the counters and rekeys.
+    /// Racing callers may count against a half-cleared array; the limiter
+    /// is lossy by design.
+    fn advance(self: *ConnectLimiter, now_seconds: u64) void {
+        const current = self.second.load(.monotonic);
+        if (now_seconds <= current) return;
+        if (self.second.cmpxchgStrong(current, now_seconds, .monotonic, .monotonic) != null) return;
+        self.seed.store(std.hash.Wyhash.hash(self.base_seed, std.mem.asBytes(&now_seconds)), .monotonic);
+        for (self.slots) |*slot| slot.store(0, .monotonic);
+        self.global_used.store(0, .monotonic);
+    }
+};
+
+test "connect limiter: per-prefix limit, reset each second, global ceiling" {
+    var limiter = try ConnectLimiter.init(std.testing.io, std.testing.allocator, 1024, 3, 1000, 1);
+    defer limiter.deinit(std.testing.allocator);
+    const a: types.IpAddress = .{ .v4 = .{ 198, 51, 100, 7 } };
+    const same_prefix: types.IpAddress = .{ .v4 = .{ 198, 51, 100, 200 } };
+    const b: types.IpAddress = .{ .v6 = .{ 0x20, 1, 0xd, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 } };
+    try std.testing.expect(limiter.allow(a, 10, 0));
+    try std.testing.expect(limiter.allow(a, 10, 0));
+    try std.testing.expect(limiter.allow(same_prefix, 10, 0));
+    try std.testing.expect(!limiter.allow(a, 10, 0)); // the /24 is spent
+    try std.testing.expect(limiter.allow(b, 10, 0)); // others are not charged
+    try std.testing.expect(limiter.allow(a, 11, 0)); // a new second resets
+    // Global ceiling across distinct prefixes.
+    var small = try ConnectLimiter.init(std.testing.io, std.testing.allocator, 4096, 100, 50, 3);
+    defer small.deinit(std.testing.allocator);
+    var allowed: usize = 0;
+    for (0..200) |i| {
+        if (small.allow(.{ .v4 = .{ 10, @intCast(i), 0, 1 } }, 5, i % 3)) allowed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 50), allowed);
+}
+
+test "connect limiter: count-min never under-counts a prefix" {
+    // A tiny sketch saturated by many prefixes still enforces the limit
+    // for each one (collisions only overestimate).
+    var limiter = try ConnectLimiter.init(std.testing.io, std.testing.allocator, 64, 4, 1_000_000, 1);
+    defer limiter.deinit(std.testing.allocator);
+    for (0..500) |i| {
+        const source: types.IpAddress = .{ .v4 = .{ 10, @intCast(i >> 8), @intCast(i & 0xff), 1 } };
+        var allowed: usize = 0;
+        for (0..10) |_| {
+            if (limiter.allow(source, 1, 0)) allowed += 1;
+        }
+        try std.testing.expect(allowed <= 4);
+    }
 }
 
 test "token buckets are bounded by canonical source prefix" {
