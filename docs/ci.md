@@ -1,10 +1,9 @@
 # Continuous integration
 
-Three GitHub Actions workflows are set up to build and test ZOpenTracker.
-**None of them has run on GitHub yet.** They pass actionlint, and the commands
-they call were run locally on x86_64 Linux where that was possible; see
-[What has not been run](#what-has-not-been-run). This page describes what the
-workflows are written to do.
+Three GitHub Actions workflows build and test ZOpenTracker. `ci.yml` has run
+on GitHub since 2026-12-15; the [Actions page](https://github.com/UsmanTariq2/ZOpenTracker/actions)
+has the current results, and [Results so far](#results-so-far) records the
+first ones. This page describes what the workflows do.
 
 | Workflow | Trigger | Purpose | Wall time (estimate) |
 | --- | --- | --- | --- |
@@ -113,7 +112,7 @@ report only.
 | --- | --- | --- | --- | --- | --- |
 | x86_64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault, overload (Fedora 45, OpenSSL 4) | Build (musl), plus Mbed TLS unit tests, TLS and WebUI e2e on Ubuntu | Build (gnu) | PR | Primary platform |
 | aarch64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault (Fedora 45 on `ubuntu-24.04-arm`) | Build (musl); QEMU unit tests nightly | Build (gnu) | PR | Primary platform, native runner available |
-| riscv64 Linux | Build (musl, Mbed TLS) | Build (musl) | Build (gnu) | PR; QEMU unit tests nightly | No hosted runner; libmdbx supports riscv64 (`vendor/libmdbx-0.14.4/mdbx.h` detects it) and an earlier tree cross-compiled |
+| riscv64 Linux | Build (musl, Mbed TLS) | Build (musl) | Build (gnu) | PR; QEMU unit tests nightly | No hosted runner; libmdbx supports riscv64 (`vendor/libmdbx-0.14.4/mdbx.h` detects it) |
 | x86_64 Windows | Run: check, unit tests, integration, TLS, storage-fault (`windows-2025`) | Build | Build | PR | Supported platform |
 | aarch64 Windows | Build in PR; run nightly (`windows-11-arm`) | Build | Build | PR + nightly | Supported; arm runner kept out of PR CI for queue time |
 | aarch64 / x86_64 macOS | Build | Build | Build | Nightly | Not supported; cheap canary for POSIX portability |
@@ -158,8 +157,8 @@ libmdbx's fallback SEH for non-MSVC compilers on Windows rewrites the
 x86 `Eip`/`Rip` context register, so `mdbx.c` did not compile for
 `aarch64-windows-gnu`. Clang supports `__try`/`__except` on that target,
 so build.zig now compiles libmdbx there with `-DMDBX_NATIVE_SEH=1
--fms-extensions`. An earlier tree built with this; the binary has never run,
-and the final code has not been rebuilt for Windows.
+-fms-extensions`. The Windows builds, including this target, have passed on CI.
+That shows the code compiles; no run of the aarch64 binary is recorded here.
 
 ## Jobs
 
@@ -203,16 +202,21 @@ runners are too noisy to gate on).
 
 See [Releasing](releasing.md#release-procedure).
 
-## What has not been run
+## Results so far
 
-- Every workflow, job and action on GitHub: container images, caching,
-  attestations, artifact upload and the release itself.
-- Windows, aarch64 and riscv64 binaries, natively or under QEMU. All 20
-  target and variant combinations compiled locally on 2026-12-15, before the
-  last UDP and storage changes; they were not recompiled afterwards.
-- macOS builds, the `kernel-vm` job, and `interop-transmission`.
-- Any kernel other than the development machine's 7.3.8, and the tracker
-  inside a real container (where seccomp may block io_uring).
+In the first CI runs, from 2026-12-15:
+
+- **Passed:** lint, all 8 platform builds in the `cross` job (Linux and
+  Windows), and the native Linux x86_64 job.
+- **Failed on the first runs:** the static Linux, Windows x86_64 and Linux
+  ARM64 jobs. Fixes were pushed afterwards.
+
+This is a record of those runs, not the current state. See the
+[Actions page](https://github.com/UsmanTariq2/ZOpenTracker/actions) for that.
+
+No result is recorded here for the nightly or release workflows. That includes
+the QEMU tests for riscv64 and aarch64, the Windows ARM64 tests, the macOS
+builds, the `kernel-vm` job and `interop-transmission`.
 
 [Testing](testing.md#what-has-and-has-not-been-run) lists what did run.
 

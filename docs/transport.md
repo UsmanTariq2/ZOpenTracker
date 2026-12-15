@@ -463,6 +463,10 @@ sizes here.
 
 ## Measured sizes
 
+**Historical.** These builds predate the switch from SQLite to libmdbx, so the
+totals are too high for the current code. [Binary size](binary-size.md#current-x86_64-linux-sizes)
+has newer totals. The table is kept to compare TLS and HTTP/3 options.
+
 `-Doptimize=small`, stripped, measured on 2026-12-14 with Zig 0.17.1 and
 OpenSSL 4.0.4. The native rows are glibc builds linked dynamically, and the
 cross rows are static. The vendored C (Mbed TLS, nghttp3) is compiled with

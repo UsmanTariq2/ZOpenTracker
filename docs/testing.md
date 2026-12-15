@@ -204,13 +204,11 @@ All in *HTTP/3 and post-quantum TLS*.
 Run on Linux x86_64 (Fedora 45) on 2026-12-15: every suite above except
 `interop-transmission`, and `webui-e2e` with Brave as the browser.
 
-Never run, only compiled:
+Not covered by that run:
 
-- **The Windows suites on Windows.** They last cross-compiled for
-  `x86_64-windows` on 2026-12-15, before the final UDP and storage changes, so
-  the current code has not been compiled for Windows. The same tests pass on Linux, which says
-  nothing about Windows sockets, processes or file modes. Windows, aarch64,
-  riscv64 and macOS are left to [CI](ci.md).
+- **Other platforms.** Windows, aarch64 and riscv64 are left to [CI](ci.md).
+  The same tests pass on Linux x86_64, which says nothing about Windows
+  sockets, processes or file modes.
 - **`interop-transmission`.** Transmission was not installed.
 - **`bench-compare-udp` and `bench-compare-http`** against the real C
   opentracker and `wrk`. Only the program flow and the output parser were

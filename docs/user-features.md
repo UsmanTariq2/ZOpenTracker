@@ -13,13 +13,16 @@ passkey-bearing URL.
 | Explicit HTTP announce | yes | yes, only when operator acknowledges risk | none |
 | HTTPS multi-scrape | yes | yes | TLS |
 | Explicit HTTP multi-scrape | yes | yes, with the same plaintext warning | none |
+| HTTP/3 announce and multi-scrape, in some builds | yes | yes | TLS 1.3 (QUIC) |
 | BEP 15 UDP announce | yes | opt-in, client must support BEP 41 | none |
 | BEP 15 UDP scrape | yes | no | none |
 
 ZOpenTracker implements tracker-specific HTTP/1.0 and HTTP/1.1 GET requests.
-It does not implement HTTP/2 or HTTP/3. BitTorrent clients broadly interoperate
-with the HTTP/1 tracker protocol; adding HTTP/3 would require client-side
-tracker support that cannot be assumed.
+It does not implement HTTP/2. HTTP/3 is available when the operator runs a
+Linux build that uses the system's OpenSSL 4 and the tracker serves HTTPS. It
+has its own UDP port, which HTTPS responses advertise with `Alt-Svc`. A client
+needs HTTP/3 support of its own to use it. Other clients keep using the same
+HTTPS URL.
 
 UDP tracker traffic is never encrypted by BEP 15. A client’s “prefer
 encrypted connections” option normally applies to peer-to-peer payload
@@ -325,7 +328,7 @@ provide:
 - DHT, PEX, or local peer discovery services;
 - enforcement inside a BitTorrent client;
 - private UDP encryption;
-- HTTP/2 or HTTP/3 tracker service;
+- HTTP/2 tracker service;
 - built-in multi-node swarm replication.
 
 The private flag in metainfo tells conforming clients to avoid DHT/PEX for

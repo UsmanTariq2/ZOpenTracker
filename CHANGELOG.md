@@ -42,7 +42,9 @@ directory.
   (C).
 - GitHub Actions workflows: CI for x86_64, aarch64 and riscv64 Linux and
   x86_64 and aarch64 Windows, a nightly run, and a tag-driven release with
-  SHA-256 checksums and build provenance. They have not run on GitHub yet.
+  SHA-256 checksums and build provenance. CI has run on GitHub since
+  2026-12-15; see the [Actions page](https://github.com/UsmanTariq2/ZOpenTracker/actions)
+  for results.
 - Workload, store, UDP and accounting benchmarks.
 - UDP settings: `udp.io_backend` (`auto`, `uring`, `mmsg`, `blocking`),
   `udp.socket_mode` (`auto`, `shared`, `reuseport`), a connect limit per

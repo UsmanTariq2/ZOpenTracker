@@ -49,7 +49,7 @@ cd /var/lib/zopentracker && ./zopentracker
 
 The first start creates `tracker-data/` atomically and then serves it:
 
-- `tracker-data/zopentracker.json`, the ZOpenTracker 0.2 runtime configuration;
+- `tracker-data/zopentracker.json`, the runtime configuration (format version 2);
 - `tracker-data/zopentracker.db`, the durable control and accounting store;
 - `tracker-data/tls/`, a self-signed `localhost` tracker certificate and key;
 - `tracker-data/initial-admin.token`, the first administrator token.
@@ -92,7 +92,9 @@ shared folder or source-control repository.
 The generated configuration is intentionally compact; omitted fields use the
 validated defaults from the current runtime.
 
-Important initial choices in `zopentracker.json`:
+The generated file uses `"mode": "ipv6_only"` and `"bind": "::1"`, so only this
+machine can connect. For a server that others can reach, these are the main
+settings in `zopentracker.json`:
 
 ```json
 {
@@ -125,34 +127,43 @@ listener opens. Edit the file only while the tracker is stopped.
 
 ## 5. Start the tracker
 
-Start the binary from the directory that contains `tracker-data/`. In an
-interactive terminal, startup is presented as readable UTF-8 status lines. The
-final success line appears only after all configured listeners and worker
-groups are ready:
+Start the binary from the directory that contains `tracker-data/`. It logs one
+JSON object per line to standard error, in a terminal as well as under a
+service manager. The last line below appears only after all configured
+listeners and worker groups are ready. This is the second start of a new
+installation, with a native Linux build on a machine with at least 8 CPUs:
 
 ```text
-•  Starting ZOpenTracker 0.2.0
-•  TCP tracker ready on [::]:6969 using HTTPS
-•  UDP tracker ready on [::]:6969 using BEP 15
-
-✓  SUCCESS
-   ZOpenTracker started successfully and is ready to accept peers.
+{"level":"info","message":"Starting ZOpenTracker 0.3.0"}
+{"level":"info","message":"Configuration loaded from tracker-data/zopentracker.json"}
+{"level":"warning","message":"using an ephemeral UDP connection secret; tokens reset on restart"}
+{"level":"info","message":"HTTP/3 tracker ready on UDP [::1]:6970 (QUIC, TLS 1.3, groups X25519MLKEM768,X25519,secp256r1,secp384r1, nghttp3 1.19.0)"}
+{"level":"info","message":"TCP tracker ready on [::1]:6969 using HTTPS"}
+{"level":"info","message":"UDP tracker ready on [::1]:6969 using BEP 15 (shared socket, mmsg I/O, batch 16)"}
+{"level":"info","message":"Network mode: IPv6-only; workers: 8 TCP and 8 UDP"}
+{"level":"info","message":"Local management ready at http://[::1]:9090"}
+{"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers."}
 ```
 
-When standard error is redirected or captured by a service manager, logs are
-bounded JSON lines.
+Builds from an untagged checkout report a longer version, such as
+`0.3.0-dev.N+gHASH`. Builds without HTTP/3 omit its line. The first start also
+logs that local setup is complete.
 
-The default listeners are:
+The generated configuration opens these listeners:
 
-| Purpose | Default |
+| Purpose | Address |
 |---|---|
-| TCP tracker | `[::]:6969`, TLS unless plaintext was explicitly selected |
-| UDP tracker | `[::]:6969`, BEP 15 |
+| TCP tracker | `[::1]:6969`, TLS |
+| UDP tracker | `[::1]:6969`, BEP 15 |
+| HTTP/3 tracker, in builds that have it | `[::1]:6970` (UDP) |
 | Local management | `[::1]:9090`, authenticated HTTP |
 | Remote management | disabled |
 
-Allow inbound TCP 6969 and UDP 6969 in the host firewall if remote peers must
-reach the tracker. Do not expose port 9090; the runtime enforces `::1`
+To serve other machines, set `network.mode` to `dual_stack` and `network.bind`
+to `::` as shown in step 4.
+
+Allow inbound TCP 6969 and UDP 6969 (and UDP 6970 for HTTP/3) in the host
+firewall if remote peers must reach the tracker. Do not expose port 9090; the runtime enforces `::1`
 loopback binding for that listener.
 
 ## 6. Open the management WebUI
@@ -199,7 +210,10 @@ pages.
 
 ## 8. Run a public tracker
 
-Public operation is enabled by the initialized defaults. A client can use:
+A new installation is reachable only from the same machine and accepts only
+torrents you register. Set `network.mode` and `network.bind` as shown in step 4.
+To accept any torrent, also set `tracker.auto_register_public` to `true`. Then
+restart the tracker. A client can use:
 
 ```text
 https://tracker.example.com:6969/announce

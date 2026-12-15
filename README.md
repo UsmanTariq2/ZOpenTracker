@@ -1,23 +1,128 @@
 # ZOpenTracker
 
-ZOpenTracker is a BitTorrent tracker written in Zig, for public and private
-swarms. It is one small executable that serves HTTPS and UDP announces, plus
-HTTP/3 on Linux. It keeps live peers in memory and comes with a browser
-console and a management API. You can also embed the full service in a Zig or
-C program, or use only its in-memory core from Zig.
+ZOpenTracker is a modern, lightweight BitTorrent tracker written in Zig. It
+tells the clients sharing a torrent how to find each other, and it can keep
+accounts and ratios for private communities.
 
-| | |
+**Modern** means current protocols and simple management. Clients can announce
+over UDP or HTTPS with TLS 1.3, on IPv4 and IPv6, for v1, v2 and hybrid
+torrents. Linux builds that use the system's OpenSSL 4 add HTTP/3, with HTTPS
+as the fallback, and post-quantum key exchange. On Linux, UDP packets are
+handled in batches. You manage users, torrents and rules from a browser
+console or a JSON API.
+
+**Lightweight** means there is little to install and run. The tracker is one
+program: about 1.5 MB when built for size and 2.4 MB when built for speed,
+console included. Users, torrents and accounting live in a local file, so you
+don't need a database server. The speed build uses about 18 MB of memory when
+idle with default settings on Linux. You can also make a fully static Linux
+build with no system dependencies.
+
+It is made for:
+
+- **Public trackers**, open to any torrent or limited to the ones you register.
+- **Private communities** that need user accounts, passkeys and ratio rules.
+- **Programs that embed a tracker**: the full service from Zig or C, or just
+  the in-memory core from Zig.
+
+| Key numbers | |
 | --- | --- |
-| **Estimated capacity** | 20 million peers on one server, in about 6.5 GB of RAM. That is 1 million users with 20 torrents each. Large public trackers need [one setting raised](#how-many-users-can-it-handle) |
+| **Estimated capacity** | 20 million peers on one server in about 6.5 GB of RAM, or 1 million users with 20 torrents each. Large public trackers need [one setting raised](#how-many-users-can-it-handle) |
 | **UDP speed** | 1.89 million announces per second with 8 workers on an 8-core desktop, over loopback, without peer lists in the replies |
 | **Memory** | 327 bytes per peer, measured with 1 million peers in 100,000 swarms |
-| **Private accounting** | About 174,000 durable updates per second |
-| **Size** | About 1.5 MB, with the browser console included |
 
-[How the numbers were obtained](#performance) ·
 [Quick start](#quick-start) ·
+[How the numbers were obtained](#performance) ·
 [Embedding](#embedding) ·
 [Documentation](docs/README.md)
+
+## Features
+
+**Tracker**
+
+- HTTP and HTTPS announce and multi-torrent scrape, with compact peer lists.
+- UDP announce and scrape (BEP 15), with authenticated private announces for
+  clients that support BEP 41.
+- IPv4 and IPv6 on one socket, or IPv6 only.
+- Rate limits for each source network, and caps on swarms, peers and
+  connections.
+
+**Encryption**
+
+- TLS 1.2 and 1.3. You can replace the certificate without a restart.
+- X25519MLKEM768 is the post-quantum key exchange in builds with the system's
+  OpenSSL. Portable builds use Mbed TLS: no HTTP/3, and classical key exchange
+  only.
+- UDP tracker traffic is never encrypted. That is how the protocol works.
+
+**Private tracking**
+
+- A separate passkey for each user, with rotation, expiry and revocation.
+- Upload, download and seed-time accounting, written durably to disk.
+- Groups, ratio rules, hit-and-run rules, bonus points, bans, client rules
+  and limits for each user.
+
+**Operation**
+
+- An audit log of administrator actions.
+- Prometheus-compatible metrics, health and readiness checks.
+- Storage in [libmdbx](docs/storage.md), compiled into the program.
+
+## Quick start
+
+You need [Zig](https://ziglang.org/download/) 0.17.1. These commands are for
+Linux x86_64:
+
+```sh
+git clone https://github.com/UsmanTariq2/ZOpenTracker.git
+cd ZOpenTracker
+zig build release-fast
+
+mkdir run && cd run
+../zig-out/release/release-fast/linux-x86_64/bin/zopentracker
+```
+
+The program takes no arguments. Its first start creates `tracker-data/` in
+the current directory:
+
+| File | Purpose |
+| --- | --- |
+| `initial-admin.token` | The first administrator token. Save it somewhere safe, then delete the file |
+| `zopentracker.json` | Configuration |
+| `zopentracker.db` | Users, torrents and accounting |
+| `tls/` | A self-signed certificate for `localhost` |
+
+**Open the console** at `http://[::1]:9090/admin/` on the same machine and
+paste the token. The same token works with the API:
+
+```sh
+TOKEN=$(cat tracker-data/initial-admin.token)
+curl -g -H "Authorization: Bearer $TOKEN" 'http://[::1]:9090/admin/v1/status'
+```
+
+**Go public.** A new installation listens on `::1` only and accepts only
+torrents you register. To run an open tracker, stop it with Ctrl+C and change
+these values in `tracker-data/zopentracker.json`:
+
+```json
+"network": {"mode": "dual_stack", "bind": "::"},
+"tracker": {"auto_register_public": true},
+```
+
+Replace the files in `tracker-data/tls/` with a certificate for your host
+name, open TCP and UDP port 6969 (and UDP 6970 for HTTP/3), and start it
+again. Keep port 9090 private.
+
+**Announce URLs:**
+
+```text
+https://tracker.example.com:6969/announce
+udp://tracker.example.com:6969/announce
+https://tracker.example.com:6969/<passkey>/announce      private torrents
+```
+
+[Getting started](docs/getting-started.md) continues with private torrents,
+certificates and remote administration.
 
 ## Performance
 
@@ -122,98 +227,6 @@ Before you plan for that scale:
 
 The [administrator guide](docs/administrator-guide.md#14-performance-and-capacity)
 has the details.
-
-## Features
-
-**Tracker**
-
-- HTTP and HTTPS announce and multi-torrent scrape, with compact peer lists.
-- UDP announce and scrape (BEP 15), with authenticated private announces for
-  clients that support BEP 41.
-- HTTP/3 in Linux builds that use the system's OpenSSL 4. Clients can
-  always fall back to HTTPS.
-- IPv4 and IPv6 on one socket, or IPv6 only.
-- v1, v2 and hybrid torrents.
-- Rate limits for each source network, and caps on swarms, peers and
-  connections.
-
-**Encryption**
-
-- TLS 1.2 and 1.3, with certificate reload without a restart.
-- Post-quantum key exchange (X25519MLKEM768) in Linux builds that use the
-  system's OpenSSL. Portable builds use Mbed TLS, with classical key exchange
-  only.
-- UDP tracker traffic is never encrypted. That is how the protocol works.
-
-**Private tracking**
-
-- A separate passkey for each user, with rotation, expiry and revocation.
-- Upload, download and seed-time accounting, written durably to disk.
-- Groups, ratio rules, hit-and-run rules, bonus points, bans, client rules
-  and limits for each user.
-
-**Operation**
-
-- Browser console and JSON management API with an audit log.
-- Prometheus-compatible metrics, health and readiness checks.
-- Storage in [libmdbx](docs/storage.md), compiled in. No database server is
-  needed.
-
-## Quick start
-
-You need [Zig](https://ziglang.org/download/) 0.17.1. These commands are for
-Linux x86_64:
-
-```sh
-git clone https://github.com/UsmanTariq2/ZOpenTracker.git
-cd ZOpenTracker
-zig build release-fast
-
-mkdir run && cd run
-../zig-out/release/release-fast/linux-x86_64/bin/zopentracker
-```
-
-The program takes no arguments. Its first start creates `tracker-data/` in
-the current directory:
-
-| File | Purpose |
-| --- | --- |
-| `initial-admin.token` | The first administrator token. Save it somewhere safe, then delete the file |
-| `zopentracker.json` | Configuration |
-| `zopentracker.db` | Users, torrents and accounting |
-| `tls/` | A self-signed certificate for `localhost` |
-
-**Open the console** at `http://[::1]:9090/admin/` on the same machine and
-paste the token. The same token works with the API:
-
-```sh
-TOKEN=$(cat tracker-data/initial-admin.token)
-curl -g -H "Authorization: Bearer $TOKEN" 'http://[::1]:9090/admin/v1/status'
-```
-
-**Go public.** A new installation listens on `::1` only and accepts only
-torrents you register. To run an open tracker, stop it with Ctrl+C and change
-these values in `tracker-data/zopentracker.json`:
-
-```json
-"network": {"mode": "dual_stack", "bind": "::"},
-"tracker": {"auto_register_public": true},
-```
-
-Replace the files in `tracker-data/tls/` with a certificate for your host
-name, open TCP and UDP port 6969 (and UDP 6970 for HTTP/3), and start it
-again. Keep port 9090 private.
-
-**Announce URLs:**
-
-```text
-https://tracker.example.com:6969/announce
-udp://tracker.example.com:6969/announce
-https://tracker.example.com:6969/<passkey>/announce      private torrents
-```
-
-[Getting started](docs/getting-started.md) continues with private torrents,
-certificates and remote administration.
 
 ## Builds
 

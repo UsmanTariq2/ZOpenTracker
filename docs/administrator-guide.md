@@ -33,7 +33,7 @@ first start. That directory contains:
 
 | File | Purpose | Backup requirement |
 |---|---|---|
-| `zopentracker.json` | Static ZOpenTracker 0.2 runtime configuration | Required |
+| `zopentracker.json` | Static runtime configuration (format version 2) | Required |
 | `zopentracker.db` | Durable control and accounting state | Required |
 | `accounting-history.key` | Stable protected accounting-history identity | Required |
 | `tls/tracker-chain.pem` | Tracker certificate chain | Required or reproducible |
@@ -321,16 +321,12 @@ Restrict the remote-management port with a network firewall even though the
 application also enforces authentication, connection caps, TLS handshake
 caps, source-prefix limits, and administrator-principal limits.
 
-### Startup and terminal presentation
+### Startup output
 
-Interactive startup uses descriptive UTF-8 status lines instead of raw JSON.
-Information, warnings, errors, and the final ready state have distinct
-symbols and semantic colors. The success line is emitted only after the
-configured tracker and management listeners and their worker groups have
-started successfully.
-
-Redirected standard error uses bounded JSON so service managers and log
-collectors retain a stable machine-readable stream.
+The tracker logs one bounded JSON object per line to standard error, in a
+terminal as well as under a service manager. The message "ZOpenTracker started
+successfully and is ready to accept peers." is logged only after the configured
+tracker and management listeners and their worker groups have started.
 
 ## 6. Administrator and token lifecycle
 
