@@ -8,21 +8,33 @@ management API and its listener requirements.
 
 - [Architecture](architecture.md) describes ownership, concurrency and
   runtime boundaries.
+- [UDP architecture](udp-architecture.md) describes sockets, I/O backends,
+  connection IDs, the connect limiter, defaults and measurements.
 - [Implementation guide](implementation.md) maps those decisions to code
   and verification steps.
 - [Core review](core-review.md) covers the original performance goals,
   data structures, measured behavior and optimization priorities.
 - [Core implementation](core-implementation.md) explains the swarm mutation
   sequence, sampling, quota boundaries and test strategy.
-- [Embedding](embedding.md) explains the Zig module, lifetime, host
-  responsibilities and examples.
+- [Embedding](embedding.md) explains the embedded profile (full service,
+  in-process management from Zig or C, no WebUI), the socket-free core
+  module, lifetime, host responsibilities and examples.
+- [Binary size](binary-size.md) lists artifact sizes per profile and target
+  and what each feature costs.
 - [Web administration and management API](web-api.md) covers the browser
   console, HTTP contract, paging, route ownership, tests and extension plan.
+- [Testing](testing.md) lists the live suites, their requirements and the
+  cases each one covers.
+- [Continuous integration](ci.md) explains the CI target and variant
+  matrix, platform requirements and how to run the same builds locally.
+- [Versioning and releasing](releasing.md) covers the version source of
+  truth, compatibility rules for configuration, storage and the C ABI, and
+  the release procedure.
 
 ## Operating the tracker
 
 1. [Getting started](getting-started.md) — install, initialize, configure TLS,
-   start the tracker, connect the management CLI, and exercise common public
+   start the tracker, open the management WebUI, and exercise common public
    and private tracker workflows.
 2. [Administrator guide](administrator-guide.md) — production configuration,
    security, lifecycle, backups, monitoring, remote management, capacity, and
@@ -30,7 +42,7 @@ management API and its listener requirements.
 3. [User-facing features](user-features.md) — everything a BitTorrent client
    user can use or observe.
 4. [Administrator-facing features](administrator-features.md) — management
-   commands, account controls and policy features.
+   API routes, account controls and policy features.
 
 ## Terminology
 
@@ -40,10 +52,8 @@ management API and its listener requirements.
 - **Private torrent** means the torrent is registered in ZOpenTracker and the
   announce or scrape request must carry a valid user passkey.
 - **Denied torrent** means ZOpenTracker refuses tracker access for that hash.
-- **Management profile** means a local CLI file containing an administration
-  endpoint, administrator token, and optional certificate-authority path.
 
-The public tracker serves BitTorrent clients. Operators use the CLI or
-the browser console at `/admin/` on a management listener. Both clients
-use the authenticated `/admin/v1/` API. The console has no public signup,
+The public tracker serves BitTorrent clients. Operators use the
+browser console at `/admin/` on a management listener or call the
+authenticated `/admin/v1/` API directly. The console has no public signup,
 torrent hosting or public statistics pages.

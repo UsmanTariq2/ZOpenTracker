@@ -20,26 +20,26 @@ time. The following decisions reconcile them with the source in this checkout.
 |---|---|---|
 | Small single-node public and private tracker | One process with one sharded soft-state store and distinct trust classes | Keep administrative data and private swarm existence out of public responses |
 | No database query on announce | Published in-memory policy plus bounded private observations | Exercise degraded storage, queue pressure, restart reconciliation and stop cleanup |
-| CLI-only administration | CLI and WebUI share the authenticated management API | Keep static assets free of operator data, exercise both management listeners |
-| Embedded storage | SQLite remains internal to standalone. A separate Zig module provides an in-process tracker | Hosts supply scheduling, security decisions and durability. No C ABI is implied |
+| CLI-only administration | WebUI and automation share the authenticated management API; the executable takes no arguments | Keep static assets free of operator data, exercise both management listeners |
+| Embedded storage | The libmdbx control store remains internal to standalone. A separate Zig module provides an in-process tracker | Hosts supply scheduling, security decisions and durability. No C ABI is implied |
 | One keyed shard per announce, work proportional to requested peers | Full-hash routing and bounded output, with a potentially linear search for scarce eligible sessions | Absent and requester-only families can exit early. Sparse eligible addresses can still require a long walk |
-| Cross-platform deployment | Zig 0.17.1 compiler, portable receive path, Linux batching available explicitly | Run native Linux x86-64, Linux aarch64 and Windows x86-64 tests. Cross-compilation alone only checks the build |
+| Cross-platform deployment | Zig 0.17.1 compiler, portable receive path, batched by default on Linux | Run native Linux x86-64, Linux aarch64 and Windows x86-64 tests. Cross-compilation alone only checks the build |
 | High throughput on contemporary CPUs | Shorter store critical sections and separate accounting cursor ownership | Benchmark hot and dispersed traffic independently. Measure p99 and loss before changing defaults |
 
 An operator console changes the earlier exclusion of a web UI. Public torrent
 hosting, end-user accounts for a website, public search, distributed consensus
-and cross-process peer replication remain outside this architecture. The CLI,
-management UI and embedding API serve different callers.
+and cross-process peer replication remain outside this architecture. The
+management UI/API and the embedding API serve different callers.
 
 ## Components and ownership
 
 ```text
 Standalone process
-  tracker TCP/TLS + UDP → admission → protocol codecs → policy → swarm store
+  tracker TCP/TLS + HTTP/3 (QUIC) + UDP → admission → protocol codecs → policy → swarm store
                                                           ↘ private reservation
-  store transition → one queue per worker → reducer and writer → SQLite
-  CLI / browser → management listener → API → control transaction → SQLite
-  SQLite → control snapshot → policy publication → swarm registration updates
+  store transition → one queue per worker → reducer and writer → control store (libmdbx)
+  browser / HTTP client → management listener → API → control transaction → control store
+  control store → control snapshot → policy publication → swarm registration updates
 
 Host process
   verified typed request or borrowed HTTP / UDP input → embedded.Tracker
@@ -54,14 +54,17 @@ shared between independently created trackers.
 |---|---|---|
 | Initialization | [main.zig](../src/main.zig) owns allocator-backed state until server tasks finish | Config validation, opening storage, startup policy, selected worker counts |
 | Network | [runtime](../src/runtime/) owns listener operations and transport adapters. [server.zig](../src/server.zig) owns worker groups and connection limits | Timeouts, queueing, error handling, I/O cancellation |
+| Transport and TLS | [tls](../src/tls/) holds the Zig TLS backends (`openssl_shim.zig`, `mbedtls_shim.zig`) behind [mbedtls.zig](../src/tls/mbedtls.zig). [runtime/http3.zig](../src/runtime/http3.zig) is the QUIC/HTTP/3 glue. See [transport.md](transport.md) | TLS policy, groups, Alt-Svc, fallback, certificate reload |
 | Tracker wire contract | [protocol](../src/protocol/) consumes bounded inputs and formats responses | Parse and encode before changing state or sending bytes respectively |
 | Policy | [control/cache.zig](../src/control/cache.zig) builds a candidate. [core/policy.zig](../src/core/policy.zig) guards the published maps | Credential channels, groups, bans, limits and versioned decisions |
 | Peer state | [core/store.zig](../src/core/store.zig) owns shards, swarms and activity manager. [session_set.zig](../src/core/session_set.zig) owns records, optional index and overflow | Registration, announce, scrape, sampling, expiry |
 | Accounting | [pipeline.zig](../src/accounting/pipeline.zig) owns queues, batch buffer and accounting database connection | Admission, reconciliation, drain, commit failure and recovery |
-| Administration | [management](../src/management/) and server handlers share CLI and browser operations. [storage](../src/storage/) owns migrations and transactions | Keep authority and validation at the server boundary |
+| Administration | [management](../src/management/) and server handlers serve browser and API operations. [storage](../src/storage/) owns the format record, migrate-on-open and transactions | Keep authority and validation at the server boundary |
 | Embedded host | [embedded.zig](../src/embedded.zig) wraps a store, connection tokens, optional limiter and private resolver | No implicit files, listeners, worker threads or SQL |
 
-The standalone build links SQLite and Mbed TLS. A host can import
+The standalone build links libmdbx and a TLS backend: system OpenSSL 4 on
+native Linux (needed for HTTP/3 and post-quantum key exchange), or vendored
+static Mbed TLS for cross, Windows and small builds. A host can import
 `zopentracker-core` independently. A live tracker must stay at a stable
 address. The embedding host retains the allocator and I/O backend, joins
 callers before destruction, supplies a trustworthy source and identity, calls
@@ -69,6 +72,35 @@ maintenance and keeps each output buffer alive through transmission. A typed
 private request is already trusted by the host. Wire adapters depend on the
 host resolver for private credentials. Neither interface silently inherits
 standalone bans, accounting, audit, TLS or service lifecycle.
+
+## Transport and encryption
+
+Tracker and management HTTP run over plain TCP, TLS over TCP, or HTTP/3 over
+QUIC. All three feed the same handlers. An HTTP/3 request is rendered as
+an HTTP/1.1 message on an in-memory `transport.Stream` (`Exchange`) and passes
+through `Server.handleConnection` or `handleManagement`. Announce, scrape and
+management semantics, limits and response bytes are therefore identical on
+every transport. The policy source address is the QUIC connection's
+validated UDP peer address, never a header.
+
+* **Libraries, not protocol code.** OpenSSL 4 provides QUIC and TLS.
+  Vendored nghttp3 provides HTTP/3 framing and QPACK. Our code is Zig glue
+  over translate-c'd headers, with no C files of our own.
+* **TLS policy:** TLS 1.3 with X25519MLKEM768 first, then X25519, P-256 and
+  P-384 (OpenSSL backend), AEAD suites only, no tickets, resumption or 0-RTT.
+  TLS 1.2 (ECDHE+AEAD) remains available on TCP for legacy BitTorrent
+  clients unless `minimum_version` is `tls1_3`. The Mbed TLS backend is
+  classical ECDHE only.
+* **Discovery and fallback:** HTTPS responses advertise `Alt-Svc: h3`. If the
+  QUIC listener can't start or fails at runtime, the tracker keeps serving
+  HTTPS and stops advertising.
+* **Build split:** `-Dhttp3` (native Linux with OpenSSL 4+ by default) and
+  `-Dtls-backend=openssl|mbedtls`. With `-Dhttp3=false`, nghttp3 and the
+  QUIC code are not compiled. `-Dtls12=false` makes Mbed TLS builds TLS 1.3
+  only.
+
+Full design, library evaluation, configuration and measured sizes:
+[transport.md](transport.md).
 
 ## Request path and lock ordering
 
@@ -83,7 +115,7 @@ standalone bans, accounting, audit, TLS or service lifecycle.
    transition and peer publication are distinct decisions.
 3. When private accounting applies, the worker reserves its own queue slot.
    Normal admission fails when capacity or writer health is insufficient.
-   Cleanup has special rules below. No SQLite call is made by the store.
+   Cleanup has special rules below. No storage call is made by the store.
 4. The store validates port and completion, clamps requested count to the
    configured and compiled cap (200), derives a session tag and only
    calculates the sampling seed when needed. A per-process seeded Wyhash of
@@ -189,11 +221,14 @@ and [false sharing](https://docs.kernel.org/kernel-hacking/false-sharing.html).
 capacity. A third party can observe different instants. Use the reconciliation
 barrier and writer acknowledgement for an exact accounting cut. Queue depth
 alone cannot prove durability. Size memory by worker count × capacity ×
-observation size, plus batch buffers, alignment, live store and SQLite.
+observation size, plus batch buffers, alignment, live store and the libmdbx map.
 
-The writer processes bounded batches. [SQLite WAL](https://www.sqlite.org/wal.html)
-allows concurrent readers but serializes writers. Track busy failures, WAL
-size, commit latency, queue rejections and unpersisted stops together.
+The writer processes bounded batches. libmdbx gives wait-free MVCC readers
+and one writer slot, shared with management mutations and other processes.
+The pipeline waits at most `database_busy_timeout_milliseconds` for that slot
+and then fails the batch, which degrades admission instead of stalling. Track
+busy failures, commit latency, queue rejections and unpersisted stops
+together.
 Cleanup reservations can proceed while degraded. A stop with unavailable
 capacity may still remove live state and increment the unpersisted-stop
 counter. An active reconciliation barrier rejects private reservations.
@@ -201,35 +236,36 @@ Acknowledging an announce precedes durable commit. On graceful stop, readiness
 falls, workers drain or cancel within configured connection handling rules,
 then accounting receives its stop request. A failed drain is an error.
 
-## Linux receive batching and measured default
+## Durable storage
 
-`udp.receive_batch_size` defaults to **1**. Linux accepts 2–16. Other
-targets require 1. A Linux batch worker initializes a fixed array in place.
-Its vectors point into its own 16 × 2,048-byte buffers, so moving it would
-invalidate pointers. [recvmmsg(2)](https://man7.org/linux/man-pages/man2/recvmmsg.2.html)
-with `MSG_WAITFORONE` waits for the first packet under the socket receive
-timeout and then reads available datagrams without waiting to fill the batch.
-`MSG_TRUNC` and length checks reject oversized packets. Interrupted and
-would-block reads retry. A hard receive error increments UDP errors and the
-worker falls back to individual receives. Processing and replies remain
-per-datagram. This feature does not batch sends.
+All control and accounting state lives in one libmdbx 0.14.4 file,
+`zopentracker.db`, through the typed table layer in
+[src/storage](../src/storage/). Uniqueness, partial indexes, CHECK-style
+validation, foreign-key checks and cascades are explicit Zig with tests.
+The file carries a format record. Writable opens migrate older formats in
+one transaction, and newer formats fail closed. Commits are durable, a crash
+loses only uncommitted transactions, and no recovery runs at startup.
+`backup create` takes a compacted online copy and verifies it. Stores from
+the SQLite builds are refused (`LegacySqliteDatabase`) and must be
+re-initialised; there is no import before 1.0. [Storage](storage.md) has
+the layout, invariants, recovery, migration rules, measurements and supply
+chain.
 
-[The comparison harness](../bench/udp_batch.py) alternated five pairs on a
-shared Linux host. Each run used a temporary instance, IPv6 loopback, four
-UDP workers, 64 shards, 32,768 population requests, 1,024 swarms, 200,000
-measured requests, one client and a window of 64.
+## UDP sockets, I/O backends and batching
 
-| Receive size | Requests/s in run order | Median |
-|---|---|---:|
-| 1 | 475617, 463615, 472262, 451064, 461477 | 463615 |
-| 8 | 463544, 468378, 456391, 447176, 450940 | 456391 |
-
-Size 8 was 1.56% below size 1 by median, and ranges overlap. Keep it opt-in.
-Before choosing another default, repeat on a real NIC and an independent
-load generator, varying workers, fan-in and burst size. Collect loss,
-p50/p99 response latency, CPU per accepted request, system calls and queue
-overruns. Confirm the batch path stayed active. Compare 1, 2, 4, 8 and 16
-with identical datasets, then test idle shutdown and partial batches.
+On Linux, UDP workers share one socket, receive with `recvmmsg` and reply
+with `sendmmsg` in batches of 16 (4 on 1–2 CPU hosts). Per-worker
+`SO_REUSEPORT` sockets (`udp.socket_mode = "reuseport"`) and io_uring with
+multishot `RECVMSG` (`udp.io_backend = "uring"`, probed at startup) are
+opt-in, because neither measured faster across worker counts. Windows,
+other platforms, the embedded library and boards under 128 MiB use one
+blocking `recvfrom`/`sendto` loop per worker. Connection IDs are
+SipHash-2-4 MACs validated with one MAC. Connects pass a lossy count-min
+limiter with a global reply ceiling. Announces and scrapes are validated
+before the per-prefix limiter charges them. [UDP architecture](udp-architecture.md)
+has the per-platform table, knobs, automatic rules, the security notes
+(reuseport same-UID hijack, amplification), io_uring design and sizing, and
+the measurements.
 
 The [store-only tests](core-review.md) saw 16-worker medians of 24.07 million
 announces/s across dispersed swarms and 1.21 million/s on one hot swarm.
@@ -255,7 +291,7 @@ zig build bench-hot-swarm
 zig build bench-sparse-family
 zig build bench-session-memory
 zig build -Doptimize=fast --prefix zig-out-fast install install-loadgen
-python3 -B bench/udp_batch.py
+zig build bench-udp-batch -Doptimize=fast
 ```
 
 The final two commands target Linux. The default-profile commands exercise

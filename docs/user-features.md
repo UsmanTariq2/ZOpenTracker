@@ -1,7 +1,7 @@
 # User-facing features
 
 This is the complete feature view for people using ZOpenTracker through a
-BitTorrent client. Users do not need the ZOpenTracker administration CLI.
+BitTorrent client. Users never need access to the ZOpenTracker management console or API.
 Their administrator supplies a tracker URL and, for private torrents, a
 passkey-bearing URL.
 

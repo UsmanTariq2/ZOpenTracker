@@ -1,8 +1,9 @@
 # ZOpenTracker
 
 ZOpenTracker is a BitTorrent tracker for public and authenticated private
-swarms. Run it as a standalone service with a CLI and browser console, or
-embed its in-memory tracker in another Zig application.
+swarms. Run it as a standalone service managed from a browser console and
+authenticated HTTP API, embed the full service (managed in-process from Zig
+or C, no WebUI) in another application, or embed only its in-memory tracker.
 
 Start with the [documentation index](docs/README.md),
 [architecture](docs/architecture.md) and
@@ -12,13 +13,39 @@ Start with the [documentation index](docs/README.md),
 | --- | --- |
 | Run a standalone service | [Getting started](docs/getting-started.md) and [administrator guide](docs/administrator-guide.md) |
 | Manage it from a browser or HTTP client | [Web console and management API](docs/web-api.md) |
-| Import a socket-free tracker | [Embedding guide](docs/embedding.md) and [runnable example](examples/embedded.zig) |
+| Embed the full service (`-Dprofile=embedded`) | [Embedding guide](docs/embedding.md), [Zig host](examples/host.zig) and [C ABI](include/zopentracker.h) |
+| Import a socket-free tracker | [Embedding guide](docs/embedding.md#core-module-socket-free-tracker) and [runnable example](examples/embedded.zig) |
+| Understand binary size | [Binary size](docs/binary-size.md) |
 | Evaluate performance | [Store measurements](docs/core-review.md) and [sampling implementation](docs/core-implementation.md) |
+
+## Platform requirements
+
+ZOpenTracker targets current platforms only; older versions are not
+supported. So far the current code has run on Linux x86_64 only.
+[CI](docs/ci.md#platform-requirements) describes how the other platforms are
+to be tested, and [Testing](docs/testing.md#what-has-and-has-not-been-run)
+lists what has not been run.
+
+| Platform | Requirement | Release artifacts |
+| --- | --- | --- |
+| Linux x86_64, aarch64 | Kernel 7.3+ recommended (the target); 6.x is expected to work but is untested, see below. Standard build: glibc 2.38 and OpenSSL 4.0 (`libssl.so.4`), for example Fedora 45 | `standard` (OpenSSL 4, post-quantum TLS, HTTP/3), `minimal` (static), `embedded` |
+| Linux riscv64 | Kernel 7.3+ recommended; 6.x untested, see below | `standard` and `minimal` (static, Mbed TLS), `embedded` |
+| Windows x86_64, aarch64 | Windows 11 24H2 or Windows Server 2025 | `standard`, `minimal`, `embedded` (Mbed TLS) |
+| macOS, FreeBSD, all 32-bit targets (x86, x32, armv7, x86 Windows) | Not supported; only 64-bit x86_64, aarch64 and riscv64 are | None |
+| Toolchain | Zig 0.17.1 exactly; Bun 1.4.5 only to rebuild the WebUI bundle | |
+
+Linux 7.3 is the target and recommended kernel, not a hard minimum; nothing
+checks the kernel version. UDP uses `recvmmsg`/`sendmmsg` by default, which
+needs no io_uring. The opt-in io_uring backend (`udp.io_backend = "uring"`)
+probes the features it needs at start-up and refuses to start, with the
+reason, when io_uring is missing or blocked (container seccomp profiles in
+Docker or Kubernetes, `kernel.io_uring_disabled`). 6.x kernels are expected
+to work but are not the support target and have not been tested.
 
 ## Build
 
 Use Zig `0.17.1`. The standalone build includes the browser assets and
-[vendored sources](THIRD_PARTY_NOTICES.md) for SQLite 3.55.0, Mbed TLS 4.3.0
+[vendored sources](THIRD_PARTY_NOTICES.md) for libmdbx 0.14.4, Mbed TLS 4.3.0
 and TF-PSA-Crypto 1.3.0. The core-only `zopentracker-core` module uses Zig
 without these C dependencies. Run `zig build example-embedded` to exercise
 a typed announce and an HTTP scrape without starting a server.
@@ -30,7 +57,7 @@ zig build release-small
 zig build release-fast
 ```
 
-All three named profiles retain every tracker, SQLite, TLS, accounting, and
+All three named profiles retain every tracker, storage, TLS, accounting, and
 management feature. `release-small` minimizes the distributable size;
 `release-fast` gives throughput equal priority; `debug` retains debug
 information and, on Windows, installs its PDB. Outputs are organized as:
@@ -50,44 +77,43 @@ zig build -Dtarget=x86_64-linux-gnu debug release-small release-fast
 If the default compiler cache is unavailable, point `ZIG_GLOBAL_CACHE_DIR`
 at a writable directory before running Zig.
 
-On native Windows, run the integration and storage recovery suites.
+Run the live suites on a native Linux or Windows host:
 
-```powershell
-zig build windows-integration
-zig build windows-storage-fault
+```text
+zig build integration -Doptimize=safe
+zig build integration-tls -Doptimize=safe
+zig build integration-http3 -Doptimize=safe
+zig build storage-fault -Doptimize=safe
+zig build overload -Doptimize=safe
 ```
 
-The live suite covers dual-stack and IPv6-only TCP/UDP, TLS, authenticated
+[Testing](docs/testing.md) lists what each suite covers, the external tools
+some of them need, and how to select one test or UDP backend.
+
+The suites cover dual-stack and IPv6-only TCP/UDP, TLS, authenticated
 remote management, connection bounds, public full scrape, private HTTP and
 BEP 41 UDP, reload rollback/rotation, trust-domain peer eviction, and graceful
 shutdown.
 
-On a native Linux host:
-
-```text
-zig build posix-integration -Doptimize=safe
-zig build posix-tls -Doptimize=safe
-zig build posix-storage-fault -Doptimize=safe
-zig build posix-overload -Doptimize=safe
-```
-
-Those suites additionally exercise partial-startup unwind, immediate same-port
+They also exercise partial-startup unwind, immediate same-port
 restart, SIGTERM, fixed TCP-worker slow headers, UDP saturation, live reload,
 RSS bounds, recovery, and saturated graceful shutdown.
 
-With Transmission 4.1.1 tools installed, the optional maintained-client test
+With the Transmission tools installed, the optional maintained-client test
 is:
 
 ```text
-python3 tests/transmission_interop.py \
-  --executable zig-out/bin/zopentracker
+zig build interop-transmission
 ```
 
-It creates real torrents and proves native-IPv6 HTTP and BEP 15 UDP announces.
+It creates real torrents and checks native-IPv6 HTTP and BEP 15 UDP announces.
+It has not been run against the current code.
 
-`udp.workers: 0` selects `min(logical CPUs, 8)`; explicit values from 1
-through 64 remain available. Linux can opt into batched reception with
-`udp.receive_batch_size` from 1 to 16. The default is 1 on every platform.
+`udp.workers: 0` selects `min(usable CPUs, 8)`; explicit values from 1
+through 64 remain available. On Linux, workers share one socket and use
+`recvmmsg`/`sendmmsg` in batches of 16 (4 on hosts with 1 or 2 CPUs) by
+default; `udp.receive_batch_size` sets 1 to 16 explicitly.
+[UDP architecture](docs/udp-architecture.md) has the measurements.
 The worker cap comes from the matched WSL2 scaling
 report in `bench/results/2026-07-26-wsl-udp-comparison.md`.
 
@@ -130,22 +156,21 @@ hiding is required. Neither mode exposes private peers or counts publicly.
 
 ## Private operation
 
-ZOpenTracker 0.2 uses native TLS for the TCP tracker listener by default. Initialize
-a data directory and first administrator with:
+ZOpenTracker 0.2 uses native TLS for the TCP tracker listener by default. The
+executable takes no arguments: the first start in a working directory creates
+`tracker-data/` (configuration, durable store, a self-signed `localhost`
+certificate and a one-time `initial-admin.token`) and later starts reuse it.
 
-```text
-zopentracker init --data-dir <path> --admin-name <name>
-```
-
-Install the configured certificate and private key before serving. Plaintext
-private HTTP requires both the explicit `--plaintext` initialization mode and
-the corresponding insecure-transport acknowledgement. UDP tracker traffic is
+Replace the generated certificate and key with ones for your hostname before
+serving remote clients. Plaintext private HTTP requires both
+`tracker_tcp.transport = "plaintext"` and the corresponding
+insecure-transport acknowledgement. UDP tracker traffic is
 never encrypted by BEP 15; authenticated private UDP is disabled by default
 and should be exposed only where its plaintext passkey is acceptable (for
 example, inside a trusted VPN).
 
-Issue HTTP and UDP tracker passkeys through authenticated user-management
-commands. Only digests are retained in SQLite; the one-time raw passkey is
+Issue HTTP and UDP tracker passkeys through the authenticated management API
+or WebUI. Only digests are retained in the store; the one-time raw passkey is
 used in the client announce URL:
 
 ```text
@@ -158,8 +183,8 @@ UDP private announce requires a client that sends BEP 41 URLData. Private UDP
 scrape is intentionally unsupported because the standard scrape packet has no
 credential channel.
 
-The files in `examples/import-v1/` are migration-validator fixtures only. They
-are not runtime policy or credential files.
+The files in `examples/import-v1/` are fixtures for the legacy v1 policy
+validator unit tests. They are not runtime policy or credential files.
 
 ## Operations
 
@@ -170,46 +195,14 @@ public tracker port serves BitTorrent traffic. The [API guide](docs/web-api.md)
 explains authentication, paging, writes, retries and the browser build.
 
 Health, readiness, status, metrics, reload, and shutdown are authenticated
-management resources under `/admin/v1/*`. The CLI exposes them as:
-
-```text
-zopentracker health
-zopentracker ready
-zopentracker status
-zopentracker metrics
-zopentracker reload
-zopentracker shutdown
-zopentracker console
-```
-
-Ordinary management commands render readable fields and lists. Pass `--json`
-for stable machine-readable API output, `--plain` for uncolored human output,
-or `--color auto|always|never` to control terminal color.
-
-`zopentracker console` opens a persistent menu over the same management API.
-It provides dashboard and resource navigation plus initial user/group
-mutations without bypassing authentication, idempotency, or audit.
-
-Management profiles default to AppData on Windows and the XDG configuration
-location on Linux. `--profile-dir <absolute-path>` stores and loads credentials
-from an explicitly selected directory instead; no new environment variable is
-required.
+management resources under `/admin/v1/*`, available in the WebUI and to any
+HTTP client that sends the administrator bearer token.
 
 When the tracker starts in an interactive terminal, startup output uses
-descriptive UTF-8 text, semantic color, and a final success block emitted only
-after listeners, workers, management, and readiness have initialized. When
+descriptive UTF-8 text and a final success block emitted only after
+listeners, workers, management, and readiness have initialized. When
 standard error is redirected, startup and runtime logs remain bounded JSON for
-service managers and log collectors. Pass `--plain` to force uncolored human
-text or `--json` to force structured output.
-
-UTF-8 and terminal color are separate capabilities. UTF-8 encodes symbols and
-text such as `✓`, `⚠`, and box-drawing characters. Color uses ANSI/VT SGR
-control sequences; ZOpenTracker uses modern 24-bit RGB colors when color is
-enabled. PowerShell 7 hosted in Windows Terminal and common modern Unix
-terminal emulators support this presentation. `--no-color` removes color
-without removing UTF-8 text. On Windows, ZOpenTracker configures its attached
-native console for UTF-8 rather than relying on the console code page inherited
-from PowerShell.
+service managers and log collectors.
 
 The local management transport is restricted to the loopback admin listener.
 The optional remote management transport is a separate TLS-only AF_INET6
@@ -242,9 +235,10 @@ version metadata; torrent hashes, passkeys, peer IDs, and addresses are never
 published. There is intentionally no `/stats` route or tracker HTML page.
 `/metrics` and `/healthz` return 404 on the public tracker listener.
 
-Durable control and accounting state is stored in SQLite while live peers
-remain in memory. Version 1 runtime configuration and snapshot persistence are
-not supported.
+Durable control and accounting state is stored in libmdbx (see
+[Storage](docs/storage.md)) while live peers remain in memory. Databases
+from earlier SQLite builds must be re-initialised. Version 1 runtime
+configuration and snapshot persistence are not supported.
 
 ## Benchmarking
 
@@ -255,7 +249,7 @@ zig build bench-store -- --operations 5000000
 zig build bench-peer-set
 zig build bench-hot-swarm
 zig build bench-sparse-family
-zig build windows-soak
+zig build overload
 ```
 
 Method and recorded results live in `bench/`. Store numbers do not substitute
