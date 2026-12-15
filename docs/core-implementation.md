@@ -283,3 +283,120 @@ exclusions, multiple requester addresses, replacement, overflow collapse,
 expiry, stop, eviction and a 10,000-operation independent counter model.
 The benchmark uses a checksum and count check. It does not instrument visits,
 p99 lock waits or packet loss. Those remain separate experiments.
+
+## 9. Request path and scaling measurements (December 2026)
+
+**Setup.**
+- Host: Linux x86-64, Ryzen 7 9700X (8 cores, 16 threads; logical CPUs
+  `n` and `n+8` are SMT siblings).
+- Toolchain: Zig 0.17.1, `-Doptimize=fast`, unstripped.
+- Other builds were running on the host, so every run was pinned with
+  `taskset`. Comparisons alternated the two binaries, five or six repeats
+  each. Figures are the median, with min–max in parentheses.
+
+### Store scaling across workers
+
+Run `bench/store_scaling.zig`, which now takes worker counts as arguments:
+
+```sh
+zig build-exe -OReleaseFast --dep zopentracker -Mroot=bench/store_scaling.zig \
+  -OReleaseFast -Mzopentracker=src/root.zig -femit-bin=./store-scaling
+./store-scaling 1 2 4 8 16
+```
+
+Each workload is 262,144 established renewals over 1,024 swarms and 1,024
+shards. Rates are in millions of renewals per second.
+
+| Workload | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| public | 12.6 | 22.1 | 40.0 | 72.2 (66.6–75.0) | 99.2 (88.3–100.8) |
+| shared (one private principal, no limits) | 12.1 | 20.6 | 37.9 | 63.6 | 80.8 (79.7–107.7) |
+| spread (one principal per swarm) | 12.5 | 21.4 | 40.2 | 66.5 | 85.1 (76.7–108.7) |
+| limited (one principal with a rate limit) | 10.2 | 8.4 | 8.1 | 6.7 | 5.9 |
+
+**Shard locks.**
+- They are not the bottleneck. Public traffic scales 5.7× on 8 physical
+  cores and 7.9× with SMT.
+- The single-shard rule from the [core review](core-review.md) holds up.
+
+**Rate-limited principals.**
+- A principal with rate limits serializes on its `principal_activity`
+  stripe, because the limit is checked and charged exactly around the store
+  mutation. Several workers announcing for that one principal therefore
+  run slower than one worker does: the mutex hands off between cores.
+- This is intentional for exact quotas. A real principal sends nowhere near
+  10 M announces/s.
+- If this ever matters, the place to work on is a bounded per-principal
+  admission token taken outside the shard lock, not more stripes.
+
+### UDP end to end
+
+Run `bench/udp_scaling.sh`. It starts the harness on pinned server CPUs and
+runs `zopentracker-loadgen` clients on other CPUs (window 16, rate limits
+off). The results below are aggregate announces per second.
+
+| UDP workers (server CPUs) | Clients (CPUs) | Median (min–max) |
+|---|---|---:|
+| 1 (0) | 8 (8–15) | 428,853 (402,534–444,093) |
+| 2 (0–1) | 8 (8–15) | 770,433 (766,270–786,821) |
+| 4 (0–3) | 8 (8–15) | 1,171,703 (1,157,722–1,173,163) |
+| 6 (0–5) | 8 (8–15) | 1,581,685 (1,572,826–1,587,555) |
+| 8 (0–7) | 8 (8–15) | 1,955,127 (1,834,107–1,977,441) |
+| 4 (0–3) | 4 (4–7, separate cores) | 1,504,164 (1,425,466–1,525,075) |
+
+**Throughput.**
+- Going from 1 to 8 workers gives 4.6×. With 8 workers the clients share
+  physical cores with the server.
+- On separate cores, 4 workers reach 3.45×.
+
+**Profile at 4 workers** (`perf record -e cpu-clock:u`, user space only):
+
+| Share of user samples | Where |
+|---:|---|
+| 50% | syscall entry/exit (`recvfrom`/`sendto`) |
+| 9% | `Store.announceWithTransition` |
+| 8% | SHA-256 rounds (HMAC connection-ID check: two compressions per announce) |
+| 7% | `memcpy` |
+| 5% | `processDatagram` |
+| 3% | SipHash shard routing |
+| 3% | `SessionSet.findIndex` |
+| 2% | Policy decision |
+
+The policy `RwLock` shared-lock pair was under 1%. No allocation occurs per
+request:
+- UDP and HTTP responses are encoded into stack buffers.
+- HTTP allocates one `transport.Stream` per connection.
+
+**Experiments, both rejected because they did not clear the noise:**
+
+- **In-place UDP parsing.** `udp.Request` is about 1.5 KB because of the
+  scrape hashes and the 512-byte URL buffer, and it was returned and copied
+  by value. That copy accounted for most of the `memcpy`. Parsing in place
+  and capturing by pointer gave:
+  - 1 worker: 437,615 vs 435,652.
+  - 4 workers: 1,514,196 vs 1,504,164.
+  - Both within the spread, so the change was reverted.
+- **`udp.receive_batch_size = 16`** (recvmmsg), as a configuration change:
+  - +14% at 1 worker: 482,179 (480,241–497,699) vs 423,702.
+  - −9% at 4 workers sharing the socket: 1,303,633 (1,114,644–1,373,803)
+    vs 1,425,911.
+  - The default stays at 1. Batching only helps single-worker deployments.
+
+**Conclusions.**
+- The UDP path is bound by syscalls, and one socket is shared by every
+  worker.
+- The next measurable gains are in the transport, not the core:
+  - per-worker `SO_REUSEPORT` sockets, which remove contention on the
+    socket queue and make batching useful with several workers;
+  - `sendmmsg` paired with `recvmmsg`.
+- A cheaper connection-ID MAC (keyed SipHash instead of HMAC-SHA-256) would
+  remove the second-largest user-space cost. It should only be considered
+  after the syscall cost drops, and it needs its own security review.
+
+### Tooling fixes
+
+`tools/loadgen.zig` now sets `SO_RCVTIMEO`. On Linux,
+`UdpSocket.receiveTimeout` relies on the socket option rather than its
+argument. Before this fix, one dropped datagram (for example, from default
+rate limits) blocked the generator forever instead of reporting
+`ResponseTimeout`.

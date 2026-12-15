@@ -62,7 +62,7 @@ The comparison uses the previous Zig implementation on the same compiler.
 
 The host was shared during measurement. Single-swarm ranges overlap,
 especially with 16 workers. Random process secrets change sampling and
-shard placement on each run. These tests exclude sockets, TLS, SQLite,
+shard placement on each run. These tests exclude sockets, TLS, the durable store,
 private policy, queue backpressure, churn and tail latency. They cannot
 establish a capacity guarantee or superiority over the original C tracker.
 

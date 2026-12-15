@@ -116,6 +116,68 @@ pub const RemovalObserver = struct {
     on_removal: *const fn (*anyopaque, Removal) void,
 };
 
+// Large swarms can have very few eligible addresses. Reject impossible
+// candidates from a byte per record and leave exact realm checks to chooseEndpoint.
+// The side index is optional, maintained under the existing shard lock.
+const Filter = struct {
+    const threshold = 512;
+    const v4: u8 = 1;
+    const v6: u8 = 2;
+    const private: u8 = 4;
+    const ula: u8 = 8;
+
+    // XOR recovers the sole index when exactly one membership remains.
+    const Bin = struct { count: usize = 0, xor: usize = 0 };
+    masks: []u8,
+    bins: [4]Bin = @splat(.{}),
+
+    fn mask(record: *const Record) u8 {
+        if (!record.visible) return 0;
+        var bits: u8 = 0;
+        for (0..record.endpoint_count) |i| {
+            const e = endpointAt(record, i);
+            bits |= switch (e.scope) {
+                .global => if (e.address == .v4) v4 else v6,
+                .private => private,
+                .ula => ula,
+                else => 0,
+            };
+        }
+        return bits;
+    }
+
+    fn requested(scope: types.AddressScope, family: ?types.AddressFamily) u8 {
+        var bits: u8 = 0;
+        if (family != .v6) bits |= if (scope == .private) v4 | private else v4;
+        if (family != .v4) bits |= if (scope == .ula) v6 | ula else v6;
+        return bits;
+    }
+
+    fn replace(self: *Filter, i: usize, bits: u8) void {
+        var changes = self.masks[i] ^ bits;
+        self.masks[i] = bits;
+        while (changes != 0) : (changes &= changes - 1) {
+            const bin = &self.bins[@ctz(changes)];
+            if (changes & (0 -% changes) & bits != 0) {
+                bin.count += 1;
+            } else {
+                bin.count -= 1;
+            }
+            bin.xor ^= i;
+        }
+    }
+
+    fn include(self: *Filter, i: usize, record: *const Record) void {
+        self.masks[i] = 0;
+        self.replace(i, mask(record));
+    }
+
+    fn deinit(self: *Filter, allocator: std.mem.Allocator) void {
+        allocator.free(self.masks);
+        allocator.destroy(self);
+    }
+};
+
 pub const SessionSet = struct {
     records: std.ArrayList(Record) = .empty,
     index: ?Index = null,
@@ -125,13 +187,15 @@ pub const SessionSet = struct {
     // Includes hidden and non-publishable addresses, just like endpoint_count.
     ipv6_endpoint_count: usize = 0,
     expiry_session_cursor: usize = 0,
-    expiry_endpoint_cursor: usize = 0,
+    expiry_endpoint_cursor: u8 = 0,
+    filter: ?*Filter = null,
     next_incarnation: u64 = 1,
 
     pub fn deinit(self: *SessionSet, allocator: std.mem.Allocator) void {
         for (self.records.items) |record| {
             if (record.overflow) |overflow| allocator.destroy(overflow);
         }
+        if (self.filter) |filter| filter.deinit(allocator);
         self.records.deinit(allocator);
         if (self.index) |*index| index.deinit(allocator);
         self.* = .{};
@@ -153,6 +217,48 @@ pub const SessionSet = struct {
     fn releaseEndpoint(self: *SessionSet, address: types.IpAddress) void {
         self.endpoint_count -= 1;
         self.ipv6_endpoint_count -= @intFromBool(address == .v6);
+    }
+
+    fn dropFilter(self: *SessionSet, allocator: std.mem.Allocator) void {
+        self.filter.?.deinit(allocator);
+        self.filter = null;
+    }
+
+    fn appendFilter(self: *SessionSet, allocator: std.mem.Allocator) void {
+        const n = self.count();
+        if (self.filter) |filter| {
+            if (n > filter.masks.len) {
+                filter.masks = allocator.realloc(filter.masks, n * 2) catch
+                    return self.dropFilter(allocator);
+            }
+            filter.include(n - 1, &self.records.items[n - 1]);
+        } else if (n >= Filter.threshold and std.math.isPowerOfTwo(n) and self.index != null) {
+            // Only retry an optional allocation at geometric growth boundaries.
+            const filter = allocator.create(Filter) catch return;
+            const masks = allocator.alloc(u8, n * 2) catch {
+                allocator.destroy(filter);
+                return;
+            };
+            filter.* = .{ .masks = masks };
+            for (self.records.items, 0..) |*record, i| filter.include(i, record);
+            self.filter = filter;
+        }
+    }
+
+    fn updateFilter(self: *SessionSet, i: usize) void {
+        if (self.filter) |filter| filter.replace(i, Filter.mask(&self.records.items[i]));
+    }
+
+    fn removeFilter(self: *SessionSet, allocator: std.mem.Allocator, i: usize) void {
+        const filter = self.filter orelse return;
+        const n = self.count(); // swapRemove already moved the last record to i
+        if (n < Filter.threshold / 2) return self.dropFilter(allocator);
+        if (i != n) filter.replace(i, filter.masks[n]);
+        filter.replace(n, 0);
+        if (n < filter.masks.len / 4) {
+            filter.masks = allocator.realloc(filter.masks, n * 2) catch
+                return self.dropFilter(allocator);
+        }
     }
 
     pub fn visibleCount(self: *const SessionSet) usize {
@@ -419,6 +525,7 @@ pub const SessionSet = struct {
                     .port = endpoint.port,
                     .last_seen_seconds = now_seconds,
                 };
+                self.updateFilter(record_index);
                 record.last_seen_seconds = now_seconds;
                 record.completed_reported =
                     record.completed_reported or completed;
@@ -446,6 +553,7 @@ pub const SessionSet = struct {
             };
             record.endpoint_count += 1;
             self.retainEndpoint(endpoint.address);
+            self.updateFilter(record_index);
             const completion_transition =
                 completed and !record.completed_reported;
             adjustSeeder(self, record, seeder);
@@ -494,6 +602,7 @@ pub const SessionSet = struct {
         } else {
             self.buildIndex(allocator) catch {};
         }
+        self.appendFilter(allocator);
         self.next_incarnation += 1;
         self.retainEndpoint(endpoint.address);
         self.visible_count += 1;
@@ -525,6 +634,7 @@ pub const SessionSet = struct {
             if (record.seeder) self.seed_count -= 1;
         }
         record.visible = visible;
+        self.updateFilter(index_value);
         return true;
     }
 
@@ -558,6 +668,7 @@ pub const SessionSet = struct {
                     .was_seeder = was_seeder,
                 };
             }
+            self.updateFilter(record_index);
             record.last_seen_seconds = newestEndpointTime(record);
             return .{
                 .observed_session = true,
@@ -607,6 +718,7 @@ pub const SessionSet = struct {
         std.debug.assert(removed.endpoint_count == 0);
         if (removed.overflow) |overflow| allocator.destroy(overflow);
         _ = self.records.swapRemove(index_value);
+        self.removeFilter(allocator, index_value);
         if (self.index) |*index| {
             _ = index.remove(removed.tag);
             if (index_value != last_index)
@@ -687,6 +799,7 @@ pub const SessionSet = struct {
                     self.expiry_endpoint_cursor = 0;
                     continue;
                 }
+                self.updateFilter(self.expiry_session_cursor);
                 record.last_seen_seconds = newestEndpointTime(record);
                 continue;
             }
@@ -780,11 +893,61 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
     ) usize {
-        const count_value = self.records.items.len;
         if (self.visible_count == 0 or limit == 0) return 0;
         const wanted = if (required_family) |family| self.familyLimit(limit, exclude, family) else limit;
         if (wanted == 0) return 0;
         const requester_scope = requester.scope();
+        if (self.filter) |filter| {
+            const bits = Filter.requested(requester_scope, required_family);
+            var remaining = bits;
+            var candidates: Filter.Bin = .{};
+            while (remaining != 0) : (remaining &= remaining - 1) {
+                const bin = filter.bins[@ctz(remaining)];
+                candidates.count += bin.count;
+                candidates.xor ^= bin.xor;
+            }
+            // A multi-address session can contribute to multiple bins.
+            // Membership count is an upper bound, never a visibility decision.
+            if (candidates.count < self.count() / 4) {
+                if (candidates.count == 0) return 0;
+                if (exclude) |tag| {
+                    if (candidates.count -| 2 < limit) {
+                        if (self.findIndex(tag)) |i| {
+                            const own = @popCount(filter.masks[i] & bits);
+                            candidates.count -= own;
+                            if (own & 1 != 0) candidates.xor ^= i;
+                        }
+                    }
+                }
+                if (candidates.count == 0) return 0;
+                if (candidates.count == 1) {
+                    const i = candidates.xor;
+                    const record = &self.records.items[i];
+                    if (chooseEndpoint(record, requester, requester_scope, required_family, random_seed ^ i)) |endpoint| {
+                        emit(output, 0, record, endpoint);
+                        return 1;
+                    }
+                    return 0;
+                }
+                return self.walk(output, @min(limit, candidates.count), exclude, requester, requester_scope, required_family, random_seed, true, bits);
+            }
+        }
+        return self.walk(output, wanted, exclude, requester, requester_scope, required_family, random_seed, false, 0);
+    }
+
+    inline fn walk(
+        self: *const SessionSet,
+        output: anytype,
+        wanted: usize,
+        exclude: ?SessionTag,
+        requester: types.IpAddress,
+        requester_scope: types.AddressScope,
+        required_family: ?types.AddressFamily,
+        random_seed: u64,
+        comptime filtered: bool,
+        bits: u8,
+    ) usize {
+        const count_value = self.records.items.len;
         var stride: usize = @intCast((random_seed >> 32) % count_value);
         stride |= 1;
         if (stride >= count_value) stride = 1;
@@ -796,6 +959,13 @@ pub const SessionSet = struct {
         var visited: usize = 0;
         var written: usize = 0;
         while (visited < count_value and written < wanted) : (visited += 1) {
+            if (filtered) {
+                if (self.filter.?.masks[cursor] & bits == 0) {
+                    cursor += stride;
+                    if (cursor >= count_value) cursor -= count_value;
+                    continue;
+                }
+            }
             const record = &self.records.items[cursor];
             if (record.visible and (exclude == null or
                 !std.mem.eql(u8, &record.tag, &exclude.?)))
@@ -807,25 +977,7 @@ pub const SessionSet = struct {
                     required_family,
                     random_seed ^ cursor,
                 )) |endpoint| {
-                    if (@TypeOf(output) == *types.AnnounceResult) {
-                        const peer: types.Endpoint = .{ .address = endpoint.address, .port = endpoint.port };
-                        switch (peer.address) {
-                            .v4 => {
-                                output.peers_v4[output.peers_v4_len] = peer.compactV4().?;
-                                output.peers_v4_len += 1;
-                            },
-                            .v6 => {
-                                output.peers_v6[output.peers_v6_len] = peer.compactV6().?;
-                                output.peers_v6_len += 1;
-                            },
-                        }
-                    } else {
-                        output[written] = .{
-                            .tag = record.tag,
-                            .endpoint = endpoint,
-                            .seeder = record.seeder,
-                        };
-                    }
+                    emit(output, written, record, endpoint);
                     written += 1;
                 }
             }
@@ -837,6 +989,28 @@ pub const SessionSet = struct {
         return written;
     }
 };
+
+inline fn emit(output: anytype, written: usize, record: *const Record, endpoint: EndpointRecord) void {
+    if (@TypeOf(output) == *types.AnnounceResult) {
+        const peer: types.Endpoint = .{ .address = endpoint.address, .port = endpoint.port };
+        switch (peer.address) {
+            .v4 => {
+                output.peers_v4[output.peers_v4_len] = peer.compactV4().?;
+                output.peers_v4_len += 1;
+            },
+            .v6 => {
+                output.peers_v6[output.peers_v6_len] = peer.compactV6().?;
+                output.peers_v6_len += 1;
+            },
+        }
+    } else {
+        output[written] = .{
+            .tag = record.tag,
+            .endpoint = endpoint,
+            .seeder = record.seeder,
+        };
+    }
+}
 
 pub fn deriveTag(
     secret: [16]u8,

@@ -47,6 +47,9 @@ pub fn main(init: std.process.Init) !void {
     };
     const socket = try zt.runtime_listener.bindUdp(init.io, bind_address, true);
     defer socket.close(init.io);
+    // On Linux `receiveTimeout` relies on SO_RCVTIMEO; without it a lost
+    // datagram blocks forever instead of reporting ResponseTimeout.
+    try socket.setReceiveTimeoutMilliseconds(2000);
     const destination = std.Io.net.IpAddress{
         .ip6 = .loopback(port),
     };

@@ -358,6 +358,9 @@ pub const State = struct {
 const manager_shard_count = 64;
 
 const ManagerShard = struct {
+    // Writers hold the stripe mutex. A zero lets an unchanged, unmetered
+    // renewal avoid the mutex without forgetting to reset a prior bucket.
+    initialized_rates: std.atomic.Value(usize) = .init(0),
     mutex: std.Io.Mutex = .init,
     states: std.AutoHashMapUnmanaged(u64, State) = .empty,
 };
@@ -388,6 +391,10 @@ pub const Manager = struct {
             shard.states.deinit(self.allocator);
         }
         self.* = undefined;
+    }
+
+    pub fn needsRateReset(self: *const Manager, user_id: u64) bool {
+        return self.shards[user_id % manager_shard_count].initialized_rates.load(.acquire) != 0;
     }
 
     pub fn lock(self: *Manager, user_id: u64) !Guard {
@@ -468,7 +475,12 @@ pub const Manager = struct {
             limits: Limits,
             now_seconds: u64,
         ) ?RateReservation {
-            return self.state.reserveRate(limits, now_seconds);
+            const was_initialized = self.state.rate_initialized;
+            const reservation = self.state.reserveRate(limits, now_seconds);
+            if (was_initialized and !self.state.rate_initialized) {
+                _ = self.shard.initialized_rates.fetchSub(1, .release);
+            }
+            return reservation;
         }
 
         pub fn commitRate(
@@ -476,7 +488,11 @@ pub const Manager = struct {
             limits: Limits,
             reservation: RateReservation,
         ) void {
+            const was_initialized = self.state.rate_initialized;
             self.state.commitRate(limits, reservation);
+            if (!was_initialized and self.state.rate_initialized) {
+                _ = self.shard.initialized_rates.fetchAdd(1, .release);
+            }
         }
 
         pub fn deinit(self: *Guard) void {

@@ -53,6 +53,31 @@ pub const PolicyRule = struct {
     completed: u64 = 0,
 };
 
+/// A copy for the trusted owner. Includes private and denied registrations.
+pub const ManagementEntry = struct {
+    info_hash: types.InfoHash,
+    access: types.Access,
+    groups: u64,
+    completed: u64,
+    registered: bool,
+    endpoints: usize,
+    sessions: usize,
+    seeds: usize,
+
+    fn copy(hash: types.InfoHash, swarm: *const Swarm) ManagementEntry {
+        return .{
+            .info_hash = hash,
+            .access = swarm.access,
+            .groups = swarm.groups,
+            .completed = swarm.completed,
+            .registered = swarm.registered,
+            .endpoints = swarm.peerCount(),
+            .sessions = swarm.sessionCount(),
+            .seeds = swarm.seedCount(),
+        };
+    }
+};
+
 pub const PublicScrapeEntry = struct {
     info_hash: types.InfoHash,
     stats: types.ScrapeStats,
@@ -342,43 +367,69 @@ pub const Store = struct {
         groups: u64,
         now_seconds: u64,
     ) !void {
+        try self.registerManaged(hash, .{ .access = access, .groups = groups }, now_seconds);
+    }
+
+    /// Also used on removal so session, quota and endpoint counters stay paired.
+    fn evictLocked(self: *Store, hash: types.InfoHash, swarm: *Swarm) void {
+        var ctx: RemovalContext = .{ .store = self, .info_hash = hash };
+        const old = swarm.clearPeers(self.allocator, .{ .context = &ctx, .on_removal = observeRemoval });
+        _ = self.peer_count.fetchSub(old.endpoints, .monotonic);
+        _ = self.session_count.fetchSub(old.sessions, .monotonic);
+        _ = self.seed_count.fetchSub(old.seeds, .monotonic);
+        _ = self.multi_endpoint_session_count.fetchSub(old.multi_endpoint_sessions, .monotonic);
+    }
+
+    pub fn registerManaged(self: *Store, hash: types.InfoHash, rule: PolicyRule, now_seconds: u64) !void {
         const shard = self.shardFor(hash);
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
-
-        if (shard.swarms.get(hash)) |swarm| {
-            if (swarm.access != access or
-                (access == .private and swarm.groups != groups))
-            {
-                var removal_context: RemovalContext = .{
-                    .store = self,
-                    .info_hash = hash,
-                };
-                const old = swarm.clearPeers(self.allocator, .{
-                    .context = &removal_context,
-                    .on_removal = observeRemoval,
-                });
-                _ = self.peer_count.fetchSub(old.endpoints, .monotonic);
-                _ = self.session_count.fetchSub(old.sessions, .monotonic);
-                _ = self.seed_count.fetchSub(old.seeds, .monotonic);
-                _ = self.multi_endpoint_session_count.fetchSub(
-                    old.multi_endpoint_sessions,
-                    .monotonic,
-                );
-            }
-            swarm.access = access;
-            swarm.groups = groups;
-            swarm.registered = true;
-            return;
-        }
-        _ = try self.createSwarmLocked(
+        const swarm = shard.swarms.get(hash) orelse try self.createSwarmLocked(
             shard,
             hash,
-            access,
-            groups,
+            rule.access,
+            rule.groups,
             now_seconds,
             true,
         );
+        if (swarm.access != rule.access or (rule.access == .private and swarm.groups != rule.groups))
+            self.evictLocked(hash, swarm);
+        swarm.access = rule.access;
+        swarm.groups = rule.groups;
+        swarm.completed = @max(swarm.completed, rule.completed);
+        swarm.registered = true;
+    }
+
+    pub fn removeManaged(self: *Store, hash: types.InfoHash) bool {
+        const shard = self.shardFor(hash);
+        shard.mutex.lockUncancelable(self.io);
+        defer shard.mutex.unlock(self.io);
+        const swarm = removeSwarmLocked(shard, hash) orelse return false;
+        self.evictLocked(hash, swarm);
+        self.allocator.destroy(swarm);
+        _ = self.swarm_count.fetchSub(1, .monotonic);
+        return true;
+    }
+
+    pub fn lookupManaged(self: *Store, hash: types.InfoHash) ?ManagementEntry {
+        const shard = self.shardFor(hash);
+        shard.mutex.lockUncancelable(self.io);
+        defer shard.mutex.unlock(self.io);
+        return ManagementEntry.copy(hash, shard.swarms.get(hash) orelse return null);
+    }
+
+    pub fn managedBatch(self: *Store, index: usize, skip: usize, out: []ManagementEntry) PublicScrapeBatch {
+        if (index >= self.shards.len) return .{ .written = 0, .visited = 0, .done = true };
+        const shard = &self.shards[index];
+        shard.mutex.lockUncancelable(self.io);
+        defer shard.mutex.unlock(self.io);
+        const remaining = shard.sweep_keys.items.len -| skip;
+        const n = @min(out.len, remaining);
+        for (out[0..n], 0..) |*item, i| {
+            const hash = shard.sweep_keys.items[skip + i];
+            item.* = ManagementEntry.copy(hash, shard.swarms.get(hash).?);
+        }
+        return .{ .written = n, .visited = n, .done = n == remaining };
     }
 
     pub fn applyPolicy(
@@ -603,6 +654,16 @@ pub const Store = struct {
         result: *types.AnnounceResult,
         transition: *?AnnounceTransition,
     ) StoreError!void {
+        return self.announceImpl(request, result, transition, true);
+    }
+
+    fn announceImpl(
+        self: *Store,
+        request: types.AnnounceRequest,
+        result: *types.AnnounceResult,
+        transition: *?AnnounceTransition,
+        comptime shortcut_renewals: bool,
+    ) StoreError!void {
         transition.* = null;
         result.reset();
         if (request.port == 0) return error.InvalidPort;
@@ -762,22 +823,33 @@ pub const Store = struct {
             if (request.request_class == .private) {
                 if (!inserting_session and inspection.owner_id != owner_id)
                     return error.SessionOwnerMismatch;
-                activity_change = upsertActivityChange(
-                    request.info_hash,
-                    inspection,
-                    request.source,
-                    seeder,
-                );
-                activity_guard = try self.activity.lock(owner_id);
-                rate_reservation = activity_guard.?.reserveRate(
-                    request.principal_limits,
-                    request.now_seconds,
-                ) orelse return error.PrincipalRateLimit;
-                if (try reserveActivity(
-                    &activity_guard.?,
-                    request.principal_limits,
-                    activity_change.?,
-                )) |rejection| return limitError(rejection);
+                // Quotas constrain growth only. Unchanged renewals have
+                // no torrent, session, role or source prefix delta. Rate
+                // admission and a previous bucket reset still take the lock.
+                const unchanged = shortcut_renewals and (preview == .renewal or preview == .session_only_renewal) and
+                    inspection.seeder_before == seeder;
+                if (!unchanged or request.principal_limits.requests_per_second != 0 or
+                    self.activity.needsRateReset(owner_id))
+                {
+                    activity_guard = try self.activity.lock(owner_id);
+                    rate_reservation = activity_guard.?.reserveRate(
+                        request.principal_limits,
+                        request.now_seconds,
+                    ) orelse return error.PrincipalRateLimit;
+                    if (!unchanged) {
+                        activity_change = upsertActivityChange(
+                            request.info_hash,
+                            inspection,
+                            request.source,
+                            seeder,
+                        );
+                        if (try reserveActivity(
+                            &activity_guard.?,
+                            request.principal_limits,
+                            activity_change.?,
+                        )) |rejection| return limitError(rejection);
+                    }
+                }
             }
             const seeds_before = swarm.sessions.seed_count;
             const update = try swarm.sessions.upsertOwnedWithLimits(
@@ -977,6 +1049,10 @@ pub const Store = struct {
                 const swarm = shard.swarms.get(hash).?;
                 visits += 1;
                 examined += 1;
+                // Spending the last unit on the same live swarm every
+                // round can starve it forever. Retry it at the next visit.
+                // A one-unit budget can only do empty-swarm housekeeping.
+                if (examined == budget and budget > 1 and swarm.peerCount() != 0) break;
                 const seeds_before = swarm.sessions.seed_count;
                 var removal_context: RemovalContext = .{
                     .store = self,
@@ -985,7 +1061,8 @@ pub const Store = struct {
                 const expired = swarm.sessions.expireBeforeObserved(
                     self.allocator,
                     cutoff,
-                    @min(64, budget - examined),
+                    // Never spend a full quantum circling one live endpoint.
+                    @min(64, swarm.peerCount(), budget - examined),
                     .{
                         .context = &removal_context,
                         .on_removal = observeRemoval,
@@ -2455,4 +2532,234 @@ test "same-family announce returns only an eligible sibling across stop and poli
     try store.announce(own, &result);
     try std.testing.expectEqual(@as(u32, 1), result.incomplete);
     try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
+}
+
+test "last budget unit cannot starve an expired swarm after a full live quantum" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{
+        .shard_count = 1,
+        .peer_timeout_seconds = 10,
+        .empty_swarm_timeout_seconds = 1000,
+    });
+    defer store.deinit();
+    var result: types.AnnounceResult = .{};
+    var req: types.AnnounceRequest = .{
+        .info_hash = @splat(1),
+        .source = .{ .v4 = .{ 192, 0, 2, 4 } },
+        .port = 6000,
+        .left = 1,
+        .now_seconds = 100,
+        .numwant = 0,
+    };
+    for (0..64) |i| {
+        req.port = @intCast(6000 + i);
+        try store.announce(req, &result);
+    }
+    req.info_hash = @splat(2);
+    req.now_seconds = 1;
+    req.left = 0;
+    req.request_class = .{ .private = .{ .id = 7, .groups = 1 } };
+    try store.registerSwarm(req.info_hash, .private, 1, 1);
+    try store.announce(req, &result);
+    try std.testing.expectEqual(0, store.expire(101, 66));
+    try std.testing.expectEqual(1, store.expire(101, 66));
+    try std.testing.expectEqual(64, store.peer_count.load(.monotonic));
+    try std.testing.expectEqual(0, store.seed_count.load(.monotonic));
+    try std.testing.expect(store.activity.counts(7) == null);
+}
+
+test "fresh singletons charge one endpoint, including mixed three-unit sweeps" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{
+        .shard_count = 1,
+        .peer_timeout_seconds = 10,
+        .empty_swarm_timeout_seconds = 1000,
+    });
+    defer store.deinit();
+    var result: types.AnnounceResult = .{};
+    for (0..8) |i| try store.announce(.{
+        .info_hash = @splat(@intCast(i)),
+        .source = .{ .v4 = .{ 192, 0, 2, 4 } },
+        .port = 6000,
+        .left = 1,
+        .now_seconds = if (i % 2 == 0) 100 else 1,
+    }, &result);
+    try std.testing.expectEqual(0, store.expire(101, 0));
+    try std.testing.expectEqual(2, store.expire(101, 8));
+    try std.testing.expectEqual(0, store.expire(101, 3));
+    try std.testing.expectEqual(1, store.expire(101, 3));
+    try std.testing.expectEqual(0, store.expire(101, 3));
+    try std.testing.expectEqual(1, store.expire(101, 3));
+    try std.testing.expectEqual(4, store.session_count.load(.monotonic));
+    try std.testing.expectEqual(0, store.expire(111, 1));
+    try std.testing.expectEqual(0, store.expire(110, 32));
+    try std.testing.expectEqual(4, store.expire(111, 32));
+}
+
+const RateStateForTest = struct {
+    tokens: u32,
+    last: u64,
+    initialized: bool,
+
+    fn read(store: *Store, id: u64) ?RateStateForTest {
+        var guard = store.activity.lockExisting(id) orelse return null;
+        defer guard.deinit();
+        return .{
+            .tokens = guard.state.rate_tokens,
+            .last = guard.state.rate_last_seconds,
+            .initialized = guard.state.rate_initialized,
+        };
+    }
+};
+
+test "private renewals match full accounting under quota and rate policy changes" {
+    const options: Options = .{ .shard_count = 4, .peer_timeout_seconds = 10 };
+    var reference = try Store.init(std.testing.io, std.testing.allocator, options);
+    defer reference.deinit();
+    var optimized = try Store.init(std.testing.io, std.testing.allocator, options);
+    defer optimized.deinit();
+    optimized.session_secret = reference.session_secret;
+    optimized.shard_seed = reference.shard_seed;
+    const hash: types.InfoHash = @splat(81);
+    for ([_]*Store{ &reference, &optimized }) |store| try store.registerSwarm(hash, .private, 1, 0);
+    var req: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .source = .{ .v4 = .{ 192, 0, 2, 9 } },
+        .port = 6881,
+        .left = 1,
+        .now_seconds = 100,
+        .key_present = true,
+        .key = 1,
+        .request_class = .{ .private = .{ .id = 1, .groups = 1 } },
+    };
+    var rng: u64 = 0x812094ca7815;
+    for (0..2000) |i| {
+        rng = modelRandom(rng);
+        const user: u64 = if (rng & 1 == 0) 1 else 65; // same principal stripe
+        req.request_class.private.id = user;
+        req.peer_id = @splat(@truncate((rng >> 1) % 3));
+        req.left = @intFromBool(rng & 8 != 0);
+        req.visible = rng & 16 != 0;
+        req.source.v4[2] = @truncate((rng >> 5) % 3);
+        req.event = if (i % 19 == 0) .stopped else if (req.left == 0 and i % 13 == 0) .completed else .none;
+        req.now_seconds = 100 + i / 10 - @as(usize, @intFromBool(i % 7 == 0));
+        req.quarantine_new_endpoints = i % 11 == 0;
+        req.principal_limits = .{
+            .requests_per_second = if (i % 9 < 5) 1 else 0,
+            .request_burst = 2,
+            .minimum_announce_interval_seconds = if (i % 5 == 0) 2 else 0,
+            .max_sessions = if (i % 4 == 0) 1 else 3,
+            .max_source_prefixes = if (i % 6 == 0) 1 else 2,
+            .max_leech_torrents = if (i % 8 == 0) 0 else 1,
+        };
+        var slow: types.AnnounceResult = .{};
+        var fast: types.AnnounceResult = .{};
+        var a: ?AnnounceTransition = null;
+        var b: ?AnnounceTransition = null;
+        const e1: ?StoreError = if (reference.announceImpl(req, &slow, &a, false)) null else |err| err;
+        const e2: ?StoreError = if (optimized.announceWithTransition(req, &fast, &b)) null else |err| err;
+        try std.testing.expectEqual(e1, e2);
+        try std.testing.expectEqualDeep(a, b);
+        try std.testing.expectEqual(slow.complete, fast.complete);
+        try std.testing.expectEqual(slow.incomplete, fast.incomplete);
+        try std.testing.expectEqual(slow.downloaded, fast.downloaded);
+        try std.testing.expectEqualSlices(types.CompactV4, slow.peers_v4[0..slow.peers_v4_len], fast.peers_v4[0..fast.peers_v4_len]);
+        inline for (.{ "session_count", "peer_count", "seed_count", "multi_endpoint_session_count" }) |name|
+            try std.testing.expectEqual(@field(reference, name).load(.monotonic), @field(optimized, name).load(.monotonic));
+        for ([_]u64{ 1, 65 }) |id| {
+            try std.testing.expectEqualDeep(reference.activity.counts(id), optimized.activity.counts(id));
+            try std.testing.expectEqualDeep(RateStateForTest.read(&reference, id), RateStateForTest.read(&optimized, id));
+        }
+    }
+}
+
+test "quarantine preserves existing private sessions above large swarm threshold" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{ .shard_count = 4 });
+    defer store.deinit();
+    const hash: types.InfoHash = @splat(17);
+    try store.registerSwarm(hash, .private, 1, 0);
+    var req: types.AnnounceRequest = .{
+        .info_hash = hash,
+        .source = .{ .v4 = .{ 192, 0, 2, 9 } },
+        .port = 6881,
+        .left = 1,
+        .now_seconds = 100,
+        .numwant = 0,
+        .key_present = true,
+        .request_class = .{ .private = .{ .id = 1, .groups = 1 } },
+    };
+    var result: types.AnnounceResult = .{};
+    for (0..600) |i| {
+        std.mem.writeInt(u64, req.peer_id[0..8], @intCast(i), .little);
+        try store.announce(req, &result);
+    }
+    req.quarantine_new_endpoints = true;
+    req.principal_limits.max_sessions = 1;
+    req.numwant = 50;
+    try store.announce(req, &result);
+    try std.testing.expectEqual(600, result.incomplete);
+    req.source = .{ .v6 = @splat(0x20) };
+    try std.testing.expectError(error.HeuristicQuarantine, store.announce(req, &result));
+    try std.testing.expectEqual(600, store.activity.counts(1).?.sessions);
+    try store.registerSwarm(hash, .denied, 0, 101);
+    try std.testing.expect(store.activity.counts(1) == null);
+    try std.testing.expectEqual(0, store.session_count.load(.monotonic));
+}
+
+test "concurrent private rate toggles preserve one activity per swarm and release after reset" {
+    var store = try Store.init(std.testing.io, std.testing.allocator, .{ .shard_count = 64, .max_sessions = 8, .max_peers = 8 });
+    defer store.deinit();
+    var requests: [8]types.AnnounceRequest = undefined;
+    var result: types.AnnounceResult = .{};
+    for (&requests, 0..) |*req, i| {
+        req.* = .{
+            .info_hash = @splat(@intCast(i)),
+            .source = .{ .v4 = .{ 192, 0, 2, 9 } },
+            .port = 6881,
+            .left = 1,
+            .now_seconds = 100,
+            .numwant = 0,
+            .request_class = .{ .private = .{ .id = 1, .groups = 1 } },
+        };
+        try store.registerSwarm(req.info_hash, .private, 1, 1);
+        try store.announce(req.*, &result);
+    }
+    var group: std.Io.Group = .init;
+    errdefer group.cancel(std.testing.io);
+    var unexpected: std.atomic.Value(usize) = .init(0);
+    for (requests, 0..) |req, i| {
+        try group.concurrent(std.testing.io, renewalLimitTask, .{ &store, req, i, &unexpected });
+    }
+    try group.await(std.testing.io);
+    try std.testing.expectEqual(0, unexpected.load(.monotonic));
+    try std.testing.expectEqual(8, store.activity.counts(1).?.sessions);
+    try std.testing.expectEqual(8, store.session_count.load(.monotonic));
+    try std.testing.expectEqual(8, store.peer_count.load(.monotonic));
+    try std.testing.expectEqual(0, store.seed_count.load(.monotonic));
+    try store.announce(requests[0], &result);
+    try std.testing.expect(!store.activity.needsRateReset(1));
+    for (requests) |req| {
+        var stop = req;
+        stop.event = .stopped;
+        try store.announce(stop, &result);
+    }
+    try std.testing.expect(store.activity.counts(1) == null);
+    try std.testing.expectEqual(0, store.activity.state_count.load(.monotonic));
+    try std.testing.expectEqual(0, store.session_count.load(.monotonic));
+    try std.testing.expectEqual(0, store.peer_count.load(.monotonic));
+}
+
+fn renewalLimitTask(store: *Store, initial: types.AnnounceRequest, worker: usize, unexpected: *std.atomic.Value(usize)) std.Io.Cancelable!void {
+    var req = initial;
+    var result: types.AnnounceResult = .{};
+    for (0..1024) |i| {
+        req.principal_limits = .{
+            .max_sessions = if ((worker + i) % 2 == 0) 1 else 8,
+            .requests_per_second = if ((worker + i) % 3 == 0) 0 else 1,
+            .request_burst = 1,
+        };
+        req.now_seconds = 100 + i / 10;
+        store.announce(req, &result) catch |err| {
+            if (err != error.PrincipalRateLimit or req.principal_limits.requests_per_second == 0)
+                _ = unexpected.fetchAdd(1, .monotonic);
+        };
+    }
 }

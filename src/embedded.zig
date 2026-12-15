@@ -1,5 +1,5 @@
 //! In-memory tracker for a host that owns I/O, identity, and maintenance.
-//! The module has no dependency on the process entry point, SQLite or TLS.
+//! The module has no dependency on the process entry point, storage or TLS.
 const std = @import("std");
 const store = @import("core/store.zig");
 const RateLimiter = @import("rate_limit.zig").RateLimiter;
@@ -73,6 +73,73 @@ fn canonical(source: types.IpAddress) types.IpAddress {
     };
 }
 
+pub const ManagementEntry = store.ManagementEntry;
+pub const ManagementCursor = struct {
+    shard: usize = 0,
+    offset: usize = 0,
+    done: bool = false,
+};
+
+/// Trusted parent-only control surface. This is a borrowed capability, not
+/// an authorization check. Never route untrusted client calls into it.
+pub const Management = struct {
+    tracker: *Tracker,
+
+    pub fn upsert(self: Management, entry: Registration) !void {
+        const t = self.tracker;
+        t.registrations.lockUncancelable(t.state.io);
+        defer t.registrations.unlock(t.state.io);
+        try t.state.registerManaged(entry.info_hash, .{
+            .access = entry.access,
+            .groups = entry.groups,
+            .completed = entry.completed,
+        }, t.now());
+    }
+
+    pub fn deny(self: Management, hash: types.InfoHash) !void {
+        try self.upsert(.{ .info_hash = hash, .access = .denied });
+    }
+
+    /// Erases the swarm. In open mode the next public announce may recreate it.
+    pub fn remove(self: Management, hash: types.InfoHash) bool {
+        const t = self.tracker;
+        t.registrations.lockUncancelable(t.state.io);
+        defer t.registrations.unlock(t.state.io);
+        return t.state.removeManaged(hash);
+    }
+
+    pub fn replace(self: Management, entries: []const Registration) !void {
+        try self.tracker.replaceRegistrations(entries);
+    }
+
+    pub fn get(self: Management, hash: types.InfoHash) ?ManagementEntry {
+        return self.tracker.state.lookupManaged(hash);
+    }
+
+    /// At most one shard. Keep calling through empty results until cursor.done.
+    pub fn list(self: Management, cursor: *ManagementCursor, out: []ManagementEntry, budget: usize) []ManagementEntry {
+        if (cursor.done or out.len == 0 or budget == 0) return out[0..0];
+        const state = &self.tracker.state;
+        const batch = state.managedBatch(cursor.shard, cursor.offset, out[0..@min(budget, out.len)]);
+        if (batch.done) {
+            cursor.shard +|= 1;
+            cursor.offset = 0;
+            cursor.done = cursor.shard >= state.shardCount();
+        } else cursor.offset += batch.visited;
+        return out[0..batch.written];
+    }
+
+    pub fn counts(self: Management) Counts {
+        return self.tracker.counts();
+    }
+    pub fn limits(self: Management) store.Options {
+        return self.tracker.state.options;
+    }
+    pub fn maintain(self: Management, now_seconds: u64, budget: usize) usize {
+        return self.tracker.maintain(now_seconds, budget);
+    }
+};
+
 pub const Tracker = struct {
     state: store.Store,
     tokens: ConnectionTokens,
@@ -82,6 +149,17 @@ pub const Tracker = struct {
     // Prevent concurrent registration writers from invalidating the store's
     // preallocated staging capacity. Announce and scrape take no extra lock.
     registrations: std.Io.Mutex = .init,
+
+    /// Default to an allowlist even when passed the general-purpose options.
+    pub fn initManaged(io: std.Io, allocator: std.mem.Allocator, options: Options) !Tracker {
+        var managed = options;
+        managed.store.auto_register_public = false;
+        return init(io, allocator, managed);
+    }
+
+    pub fn management(self: *Tracker) Management {
+        return .{ .tracker = self };
+    }
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, options: Options) !Tracker {
         const opts = options.store;
@@ -128,9 +206,7 @@ pub const Tracker = struct {
 
     /// Change one registration. Changing trust domain evicts its live peers.
     pub fn register(self: *Tracker, hash: types.InfoHash, access: types.Access, groups: u64) !void {
-        self.registrations.lockUncancelable(self.state.io);
-        defer self.registrations.unlock(self.state.io);
-        try self.state.registerSwarm(hash, access, groups, self.now());
+        try self.management().upsert(.{ .info_hash = hash, .access = access, .groups = groups });
     }
 
     /// Atomically replace *registered* swarms. Omitted registrations are removed.
@@ -486,4 +562,78 @@ test "embedded private UDP opt-in authenticates its own channel and keeps scrape
     std.mem.writeInt(u32, packet[8..12], 2, .big);
     const scrape_reply = (try tracker.handleUdp(test_source, packet[0..36], &out)).?;
     try std.testing.expect(std.mem.allEqual(u8, scrape_reply[8..], 0));
+}
+
+test "trusted host lists private and denied records without widening public visibility" {
+    var tracker = try Tracker.initManaged(std.testing.io, std.testing.allocator, .{ .store = .{ .shard_count = 1, .max_swarms = 3 } });
+    defer tracker.deinit();
+    const admin = tracker.management();
+    try std.testing.expect(!admin.limits().auto_register_public);
+    try admin.replace(&.{
+        .{ .info_hash = test_hash, .access = .private, .groups = 1, .completed = 9 },
+        .{ .info_hash = @splat(1), .access = .public },
+    });
+    try admin.deny(@splat(2));
+    try std.testing.expectError(error.CapacityExceeded, admin.deny(@splat(3)));
+    var cursor: ManagementCursor = .{};
+    var records: [3]ManagementEntry = undefined;
+    try std.testing.expectEqual(0, admin.list(&cursor, &records, 0).len);
+    try std.testing.expect(!cursor.done);
+    var total: usize = 0;
+    while (!cursor.done) {
+        const page = admin.list(&cursor, &records, 1);
+        try std.testing.expectEqual(1, page.len);
+        try std.testing.expectEqualDeep(page[0], admin.get(page[0].info_hash).?);
+        total += page.len;
+    }
+    try std.testing.expectEqual(3, total);
+    var public_cursor: PublicCursor = .{};
+    var public: [3]PublicEntry = undefined;
+    try std.testing.expectEqual(1, tracker.publicPage(&public_cursor, &public, 3).len);
+    try std.testing.expect(tracker.scrape(test_hash, .public) == null);
+    var result: AnnounceResult = .{};
+    const req: AnnounceRequest = .{
+        .info_hash = test_hash,
+        .source = test_source,
+        .port = 6881,
+        .left = 0,
+        .request_class = .{ .private = .{ .id = 9, .groups = 3 } },
+        .principal_limits = .{ .max_sessions = 1 },
+        .now_seconds = tracker.now(),
+    };
+    _ = try tracker.announce(req, &result);
+    try admin.upsert(.{ .info_hash = test_hash, .access = .private, .groups = 1, .completed = 2 });
+    const saved = admin.get(test_hash).?;
+    try std.testing.expectEqual(9, saved.completed);
+    try std.testing.expectEqual(1, saved.sessions);
+    try std.testing.expectEqual(1, saved.seeds);
+    try admin.upsert(.{ .info_hash = test_hash, .access = .private, .groups = 2 });
+    try std.testing.expectEqual(0, admin.counts().sessions);
+    _ = try tracker.announce(req, &result);
+    try std.testing.expect(admin.remove(test_hash));
+    try std.testing.expect(!admin.remove(test_hash));
+    try std.testing.expect(admin.get(test_hash) == null);
+    try std.testing.expectEqual(0, admin.counts().endpoints);
+    try std.testing.expectEqual(0, admin.counts().seeds);
+    try admin.upsert(.{ .info_hash = test_hash, .access = .private, .groups = 1 });
+    _ = try tracker.announce(req, &result);
+    try admin.deny(test_hash);
+    try std.testing.expectEqual(0, admin.get(test_hash).?.sessions);
+    try std.testing.expectError(error.AccessDenied, tracker.announce(req, &result));
+    try std.testing.expectEqual(0, admin.maintain(tracker.now(), 100));
+}
+
+test "open mode host can distinguish and deny auto-registered swarms" {
+    var tracker = try Tracker.init(std.testing.io, std.testing.allocator, .{ .store = .{ .shard_count = 2 } });
+    defer tracker.deinit();
+    const admin = tracker.management();
+    var result: AnnounceResult = .{};
+    const request: AnnounceRequest = .{ .info_hash = test_hash, .source = test_source, .port = 6881, .left = 1, .now_seconds = tracker.now() };
+    _ = try tracker.announce(request, &result);
+    try std.testing.expect(!admin.get(test_hash).?.registered);
+    try std.testing.expect(admin.remove(test_hash));
+    _ = try tracker.announce(request, &result);
+    try admin.deny(test_hash);
+    try std.testing.expect(admin.get(test_hash).?.registered);
+    try std.testing.expectError(error.AccessDenied, tracker.announce(request, &result));
 }
