@@ -81,7 +81,9 @@ Contract:
 
 `include/zopentracker.h` exposes the same contract: `zt_initialize`,
 `zt_host_create`, `zt_host_run` (blocking), `zt_host_wait_ready`,
-`zt_host_manage`, `zt_host_stop` and `zt_host_destroy`. Link
+`zt_host_manage`, `zt_host_stop` and `zt_host_destroy`, plus
+`zt_version()` and the `ZT_VERSION_*` macros (compatibility rules in
+[Releasing](releasing.md#embedded-library-api-and-abi-policy)). Link
 `libzopentracker.a` with libc and pthread (on Windows also `ws2_32`,
 `bcrypt` and `advapi32`). The C ABI is implemented in Zig
 ([src/capi.zig](../src/capi.zig), `export fn`) and the header is

@@ -3865,10 +3865,18 @@ pub const Server = struct {
                 "\"seeds\":{d},\"leechers\":{d}",
                 .{ logical_counts.seeds, logical_counts.leechers },
             );
-            var body_buffer: [1024]u8 = undefined;
+            const build_version = @import("version.zig");
+            var body_buffer: [1536]u8 = undefined;
             const body = try std.fmt.bufPrint(
                 &body_buffer,
-                "{{\"ok\":true,\"version\":\"{s}\",\"uptime_seconds\":{d}," ++
+                "{{\"ok\":true,\"version\":\"{s}\"," ++
+                    // Constant build identity; contains no format braces.
+                    "\"commit\":\"" ++ build_version.commit ++ "\"," ++
+                    std.fmt.comptimePrint("\"config_format\":{d},\"storage_format\":{d},", .{
+                        build_version.config_format,
+                        build_version.storage_format,
+                    }) ++
+                    "\"uptime_seconds\":{d}," ++
                     "\"ready\":{s},\"transport\":\"{s}\"," ++
                     "\"network_mode\":\"{s}\",\"swarms\":{d}," ++
                     "\"peers\":{d},{s}," ++

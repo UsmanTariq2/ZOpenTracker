@@ -2,7 +2,7 @@ import { pretty, resources, type Command, type Detail, type Route } from "./sche
 
 export type Row = Record<string, unknown>;
 export type OverviewData = Row & {
-  ready: boolean; swarms: number; peers: number; seeds: number; leechers: number; accounting: Row;
+  ready: boolean; version?: string; swarms: number; peers: number; seeds: number; leechers: number; accounting: Row;
 };
 export type Result =
   | {kind: "overview"; data: OverviewData}
@@ -37,6 +37,7 @@ function parse(text: string): Row {
 
 function overview(row: Row): OverviewData {
   if (typeof row.ready !== "boolean") invalid();
+  if (row.version !== undefined && typeof row.version !== "string") invalid();
   for (const key of ["swarms", "peers", "seeds", "leechers"]) {
     const count = row[key];
     if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) invalid();

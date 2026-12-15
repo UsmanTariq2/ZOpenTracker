@@ -1,6 +1,28 @@
 const std = @import("std");
 const version = @import("version.zig");
 
+/// Constant build identity as a Prometheus info gauge (value 1; the labels
+/// carry the data), so dashboards can join on version and features.
+const build_info_metric = std.fmt.comptimePrint(
+    "# Build identity: version, parsed semver parts, commit, Zig, TLS backend and features\n" ++
+        "zopentracker_build_info{{version=\"{s}\",major=\"{d}\",minor=\"{d}\",patch=\"{d}\"," ++
+        "commit=\"{s}\",zig=\"{s}\",tls_backend=\"{s}\",http3=\"{}\",webui=\"{}\"," ++
+        "config_format=\"{d}\",storage_format=\"{d}\"}} 1",
+    .{
+        version.string,
+        version.major,
+        version.minor,
+        version.patch,
+        version.commit,
+        version.zig,
+        if (@import("transport_options").tls_openssl) "openssl" else "mbedtls",
+        @import("transport_options").http3,
+        @import("features").webui,
+        version.config_format,
+        version.storage_format,
+    },
+);
+
 pub const Snapshot = struct {
     uptime_seconds: u64,
     swarms: usize,
@@ -397,6 +419,7 @@ pub const Metrics = struct {
             \\# Build and uptime
             \\# Running ZOpenTracker version
             \\zopentracker_version_info{{version="{s}"}} 1
+            \\{s}
             \\# Uptime: {d}d {d}h {d}m {d}s
             \\# Exact process uptime in seconds
             \\zopentracker_uptime_seconds {d}
@@ -459,6 +482,7 @@ pub const Metrics = struct {
             \\
         , .{
             version.string,
+            build_info_metric,
             uptime_days,
             uptime_hours,
             uptime_minutes,
@@ -559,7 +583,8 @@ test "metrics schema has bounded labels and no attacker values" {
     var output: [16 * 1024]u8 = undefined;
     const rendered = try metrics.render(&output, snapshot);
 
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "{"));
+    // Only the two constant build-identity info gauges carry labels.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, "{"));
     const metrics_heading = std.mem.find(
         u8,
         rendered,
@@ -589,6 +614,7 @@ test "metrics schema has bounded labels and no attacker values" {
         "# Service readiness: 1 is ready, 0 is not ready\nzopentracker_ready 1\n",
     ) != null);
     try std.testing.expect(std.mem.find(u8, rendered, "zopentracker_version_info{version=") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "\nzopentracker_build_info{version=\"" ++ version.string ++ "\",") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "info_hash") == null);
     try std.testing.expect(std.mem.find(u8, rendered, "passkey") == null);
     try std.testing.expect(std.mem.find(u8, rendered, "peer_id") == null);

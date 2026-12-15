@@ -19,6 +19,13 @@ const error_buffer_too_small: c_int = -4;
 const error_timeout: c_int = -5;
 const error_service: c_int = -6;
 
+/// Full semantic version of the library, e.g. "0.3.0" or
+/// "0.3.0-dev.4+g1a2b3c4d5e6f". Static storage; never NULL. Its
+/// MAJOR.MINOR.PATCH equals the header's ZT_VERSION_* macros.
+export fn zt_version() [*:0]const u8 {
+    return zt.version.c_string.ptr;
+}
+
 /// Creates `data_dir` with an embedded configuration and writes the
 /// one-time administrator token (64 hex characters plus NUL) to `token_out`.
 export fn zt_initialize(

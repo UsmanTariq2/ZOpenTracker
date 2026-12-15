@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) void {
         "webui",
         "Embed the browser console assets in the standalone service (default true; the embedded profile never includes them)",
     ) orelse (profile == .standalone);
+    version_options = addVersionOptions(b);
 
     const core = b.addModule("zopentracker-core", .{
         .root_source_file = b.path("src/embedded.zig"),
@@ -1143,6 +1144,115 @@ fn addFeatureOptions(b: *std.Build, module: *std.Build.Module, webui: bool, embe
     options.addOption(bool, "webui", webui);
     options.addOption(bool, "embedded", embedded);
     module.addOptions("features", options);
+    module.addOptions("build_version", version_options.?);
+}
+
+// ---------------------------------------------------------------------------
+// Versioning (docs/releasing.md). `build.zig.zon` `.version` is the single
+// source of truth; the resolved version reaches the code as
+// `@import("build_version")` and is read through src/version.zig.
+
+const zon = @import("build.zig.zon");
+
+/// The `build_version` options module, created once in build().
+var version_options: ?*std.Build.Step.Options = null;
+
+/// Resolves the full semantic version of this build:
+///
+/// * `-Dversion=X.Y.Z[-pre][+build]` wins. Its X.Y.Z must equal
+///   build.zig.zon, so an override can only add pre-release or build
+///   metadata (release builds pass the tag, CI may pass `-rc.N`).
+/// * Otherwise, in a git checkout whose top level is this build root:
+///   - on a clean `vX.Y.Z` tag equal to build.zig.zon: `X.Y.Z`;
+///   - after the last release tag, with build.zig.zon already bumped:
+///     `X.Y.Z-dev.N+gHASH` (N commits since that tag, or since the root
+///     commit when there is no tag), which sorts before the release;
+///   - after the tag of the same version (build.zig.zon not bumped yet):
+///     `X.Y.Z+dev.N.gHASH`, which does not claim a pre-release;
+///   - `.dirty` is appended to the build metadata for uncommitted changes.
+/// * Without git (source archive, package cache): build.zig.zon verbatim.
+fn addVersionOptions(b: *std.Build) *std.Build.Step.Options {
+    const base = std.SemanticVersion.parse(zon.version) catch
+        std.debug.panic("build.zig.zon .version \"{s}\" is not a semantic version", .{zon.version});
+    if (base.pre != null or base.build != null)
+        std.debug.panic("build.zig.zon .version must be plain X.Y.Z, found \"{s}\"", .{zon.version});
+
+    const git = gitState(b);
+    const override = b.option(
+        []const u8,
+        "version",
+        "Override the reported version (semver; X.Y.Z must equal build.zig.zon, e.g. 0.3.0-rc.1+ci.42)",
+    );
+    const string: []const u8 = if (override) |text| blk: {
+        const parsed = std.SemanticVersion.parse(text) catch
+            std.debug.panic("-Dversion=\"{s}\" is not a semantic version", .{text});
+        if (parsed.major != base.major or parsed.minor != base.minor or parsed.patch != base.patch)
+            std.debug.panic(
+                "-Dversion=\"{s}\" must keep build.zig.zon's {s}; bump build.zig.zon instead",
+                .{ text, zon.version },
+            );
+        break :blk text;
+    } else if (git) |state| blk: {
+        const dirty: []const u8 = if (state.dirty) ".dirty" else "";
+        if (state.tag) |tag| {
+            const tag_version = std.SemanticVersion.parse(tag[1..]) catch break :blk zon.version;
+            if (tag_version.order(base) == .eq) {
+                if (state.distance == 0)
+                    break :blk if (state.dirty) b.fmt("{s}+dirty", .{zon.version}) else zon.version;
+                break :blk b.fmt("{s}+dev.{d}.g{s}{s}", .{ zon.version, state.distance, state.commit, dirty });
+            }
+        }
+        break :blk b.fmt("{s}-dev.{d}+g{s}{s}", .{ zon.version, state.distance, state.commit, dirty });
+    } else zon.version;
+    // Re-validate the composed string; a bad hash or tag must not reach the binary.
+    _ = std.SemanticVersion.parse(string) catch
+        std.debug.panic("resolved version \"{s}\" is not a semantic version", .{string});
+
+    const options = b.addOptions();
+    options.addOption([]const u8, "string", string);
+    options.addOption([]const u8, "commit", if (git) |state| state.commit else "");
+    return options;
+}
+
+const GitState = struct {
+    commit: []const u8,
+    /// Nearest `vX.Y.Z` tag reachable from HEAD, if any.
+    tag: ?[]const u8,
+    /// Commits since `tag` (or since the root commit when there is none).
+    distance: u64,
+    dirty: bool,
+};
+
+fn gitState(b: *std.Build) ?GitState {
+    const root = b.root.joinString(b.allocator, ".") catch @panic("OOM");
+    // Only describe our own repository, never an enclosing one (for
+    // example a host project that vendors this package as a subdirectory):
+    // the prefix of the build root inside the work tree must be empty.
+    const prefix = gitOutput(b, &.{ "git", "-C", root, "rev-parse", "--show-prefix" }) orelse return null;
+    if (prefix.len != 0) return null;
+    const commit = gitOutput(b, &.{ "git", "-C", root, "rev-parse", "--short=12", "HEAD" }) orelse return null;
+    const dirty = if (gitOutput(b, &.{ "git", "-C", root, "status", "--porcelain", "--untracked-files=no" })) |out|
+        out.len != 0
+    else
+        false;
+    if (gitOutput(b, &.{ "git", "-C", root, "describe", "--tags", "--long", "--abbrev=12", "--match", "v[0-9]*.[0-9]*.[0-9]*" })) |describe| {
+        // vX.Y.Z-N-gHASH
+        var parts = std.mem.splitBackwardsScalar(u8, describe, '-');
+        _ = parts.next(); // gHASH
+        const count = parts.next() orelse return null;
+        const tag = parts.rest();
+        const distance = std.fmt.parseUnsigned(u64, count, 10) catch return null;
+        return .{ .commit = commit, .tag = tag, .distance = distance, .dirty = dirty };
+    }
+    const count = gitOutput(b, &.{ "git", "-C", root, "rev-list", "--count", "HEAD" }) orelse return null;
+    const distance = std.fmt.parseUnsigned(u64, count, 10) catch return null;
+    return .{ .commit = commit, .tag = null, .distance = distance, .dirty = dirty };
+}
+
+fn gitOutput(b: *std.Build, argv: []const []const u8) ?[]const u8 {
+    var code: u8 = 0;
+    const out = b.runAllowFail(argv, &code, .ignore) catch return null;
+    return std.mem.trim(u8, out, " \t\r\n");
 }
 
 /// The embedded profile: the full service (store, accounting, TLS tracker)
@@ -1222,7 +1332,10 @@ fn addEmbeddedSteps(
             .root_source_file = b.path("examples/host_c_abi.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zopentracker_h", .module = header.createModule() }},
+            .imports = &.{
+                .{ .name = "zopentracker_h", .module = header.createModule() },
+                .{ .name = "build_version", .module = version_options.?.createModule() },
+            },
         }),
     });
     c_example.root_module.linkLibrary(library);

@@ -3,6 +3,18 @@
 //! `libzopentracker.a`, proving the header and the Zig exports agree.
 const std = @import("std");
 const c = @import("zopentracker_h");
+const build_version = @import("build_version");
+
+// The hand-written header's version macros must track build.zig.zon; this
+// fails every build (native or cross) that includes test-embedded or check.
+comptime {
+    const v = std.SemanticVersion.parse(build_version.string) catch unreachable;
+    if (c.ZT_VERSION_MAJOR != v.major or c.ZT_VERSION_MINOR != v.minor or c.ZT_VERSION_PATCH != v.patch)
+        @compileError("include/zopentracker.h ZT_VERSION_* does not match build.zig.zon " ++ build_version.string);
+    const core = std.fmt.comptimePrint("{d}.{d}.{d}", .{ v.major, v.minor, v.patch });
+    if (!std.mem.eql(u8, c.ZT_VERSION_STRING, core))
+        @compileError("include/zopentracker.h ZT_VERSION_STRING is not " ++ core);
+}
 
 const Service = struct {
     host: *c.zt_host,
@@ -28,6 +40,9 @@ pub fn main(init: std.process.Init) !void {
         return error.InitializeFailed;
     var path_buffer: [128]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/zopentracker.json", .{dir}, 0);
+
+    const library_version = std.mem.span(c.zt_version());
+    if (!std.mem.startsWith(u8, library_version, c.ZT_VERSION_STRING)) return error.VersionMismatch;
 
     const host = c.zt_host_create() orelse return error.OutOfMemory;
     var service: Service = .{ .host = host, .path = path.ptr };

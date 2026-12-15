@@ -26,8 +26,9 @@ export const fields = (data: object) => Object.entries(data).filter(([key]) => k
   .map(([field, value]) => ({field: pretty(field), value}));
 
 export function Overview({data}: {data: OverviewData}) {
-  const {ready, swarms, peers, seeds, leechers, accounting, ...details} = data;
-  const cards = {State: ready ? "Ready" : "Offline", Swarms: swarms, Peers: peers, Seeds: seeds, Leechers: leechers};
+  const {ready, version, swarms, peers, seeds, leechers, accounting, ...details} = data;
+  const cards = {State: ready ? "Ready" : "Offline", Version: version ?? "—",
+    Swarms: swarms, Peers: peers, Seeds: seeds, Leechers: leechers};
   return <>
     <div class="cards">{Object.entries(cards).map(([label, value]) =>
       <div key={label} class="card"><small>{label}</small>

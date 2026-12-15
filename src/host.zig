@@ -15,6 +15,9 @@ const shutdown = @import("runtime/shutdown.zig");
 const protocol = @import("management/protocol.zig");
 const bootstrap = @import("admin/bootstrap.zig");
 
+/// Version of the embedded service (`version.string`, `version.major`, ...).
+pub const version = @import("version.zig");
+
 /// Creates a new data directory for an embedded service: durable store,
 /// first administrator and `zopentracker.json` with a loopback plaintext
 /// tracker on `tracker_port` (TCP and UDP) and no management listener. Returns the

@@ -20,7 +20,20 @@
 extern "C" {
 #endif
 
+/* Release version of this header. A library is ABI-compatible with this
+ * header when zt_version() has the same MAJOR and, while MAJOR is 0, the
+ * same MINOR (docs/releasing.md, "Embedded library"). The build fails when
+ * these macros differ from build.zig.zon. */
+#define ZT_VERSION_MAJOR 0
+#define ZT_VERSION_MINOR 3
+#define ZT_VERSION_PATCH 0
+#define ZT_VERSION_STRING "0.3.0"
+
 typedef struct zt_host zt_host;
+
+/* The library's full semantic version, e.g. "0.3.0" or
+ * "0.3.0-dev.4+g1a2b3c4d5e6f" (static storage, never NULL). */
+const char *zt_version(void);
 
 enum zt_status {
     ZT_OK = 0,
