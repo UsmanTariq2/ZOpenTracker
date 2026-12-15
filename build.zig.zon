@@ -1,6 +1,6 @@
 .{
     .name = .zopentracker,
-    .version = "0.3.0",
+    .version = "0.3.1",
     .fingerprint = 0x6257cb2fcf2944bb,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
@@ -18,6 +18,8 @@
         "zopentracker.json",
         "README.md",
         "CHANGELOG.md",
+        "LICENSE",
+        "licenses",
         "THIRD_PARTY_NOTICES.md",
     },
 }

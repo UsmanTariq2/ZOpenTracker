@@ -327,8 +327,8 @@ Run the complete examples with `zig build example-host` and
 
 ## Status and limits
 
-- The current version is 0.3.0, the first published release. Until 1.0, minor
-  versions may contain breaking changes. See the [changelog](CHANGELOG.md).
+- The current version is 0.3.1. Until 1.0, minor versions may contain breaking
+  changes. See the [changelog](CHANGELOG.md).
 - Databases from older SQLite builds are refused and cannot be imported. Start
   with a new data directory.
 - Live peers are not saved. After a restart, clients reappear as they
@@ -339,5 +339,9 @@ Run the complete examples with `zig build example-host` and
 - It has not been tested with real network cards, in Docker or Kubernetes, or
   against Transmission.
 
-Bundled third-party code and its licenses are listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## License
+
+ZOpenTracker is released under the [MIT License](LICENSE). The third-party code
+bundled with it keeps its own licenses, which are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The downloads contain the
+license texts in `licenses/`.

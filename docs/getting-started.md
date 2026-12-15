@@ -1,35 +1,71 @@
 # Getting started with ZOpenTracker
 
 This guide takes a new installation from an empty directory to a working
-public or private tracker. The examples use the release binary. Replace
+public or private tracker. Replace
 `.\zopentracker.exe` with `./zopentracker` on Linux.
 
-## 1. Choose a build
+## 1. Get the program
 
-Prebuilt outputs in this source tree are organized as:
+### Download a release
 
-```text
-zig-out/debug/<os>-<arch>/bin/
-zig-out/release/release-small/<os>-<arch>/bin/
-zig-out/release/release-fast/<os>-<arch>/bin/
+Each [release](https://github.com/UsmanTariq2/ZOpenTracker/releases/latest)
+has one archive per system, named `zopentracker-<version>-<system>`:
+
+| System | File |
+| --- | --- |
+| Linux, most distributions | `x86_64-linux-musl-standard` or `aarch64-linux-musl-standard` |
+| Linux with OpenSSL 4, such as Fedora 45 (adds HTTP/3 and post-quantum TLS) | `x86_64-linux-gnu-standard` or `aarch64-linux-gnu-standard` |
+| Linux on RISC-V | `riscv64-linux-musl-standard` |
+| Windows 11 24H2 or Server 2025 | `x86_64-windows-gnu-standard` or `aarch64-windows-gnu-standard` |
+| Smallest build, without the console, TLS 1.3 only | the `minimal` file for your system |
+| Library and C header for embedding | the `embedded` file for your system |
+
+`x86_64` is for Intel and AMD processors, `aarch64` for 64-bit Arm. If you are
+unsure on Linux, take `x86_64-linux-musl-standard`. The Windows `aarch64` and
+the RISC-V builds have not been run by the project yet.
+
+Download the archive and `SHA256SUMS` into the same directory, check the
+archive, unpack it and start the program from the directory where it should
+keep its data. On Linux:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+tar xzf zopentracker-0.3.1-x86_64-linux-musl-standard.tar.gz
+mkdir tracker && cd tracker
+../zopentracker-0.3.1-x86_64-linux-musl-standard/bin/zopentracker
 ```
 
-- **ReleaseFast** prioritizes throughput.
-- **ReleaseSmall** retains all features while minimizing file size.
-- **Debug** includes debug information and is intended for diagnosis.
+The check must print `OK` after the file name. On Windows, in PowerShell,
+compare the hash with the line for your file in `SHA256SUMS`:
 
-For a production tracker, copy either release binary to a dedicated program
-directory. Keep its writable data directory separate from the binary.
-
-If building from source:
-
-```text
-zig build release-small
-zig build release-fast
+```powershell
+Get-FileHash zopentracker-0.3.1-x86_64-windows-gnu-standard.zip -Algorithm SHA256
+Expand-Archive zopentracker-0.3.1-x86_64-windows-gnu-standard.zip -DestinationPath .
+mkdir tracker
+cd tracker
+..\zopentracker-0.3.1-x86_64-windows-gnu-standard\bin\zopentracker.exe
 ```
 
-The required source baseline is recorded in the repository README. The
-release binaries include the pinned libmdbx and Mbed TLS dependencies.
+The archive also contains an example configuration,
+`zopentracker.example.json`, and the license texts. You do not need to copy the
+example: the first start writes its own configuration.
+
+### Or build from source
+
+With [Zig](https://ziglang.org/download/) 0.17.1, in a copy of the repository:
+
+```sh
+zig build release-fast     # for speed
+zig build release-small    # for a small file, with all features
+```
+
+The programs are placed in `zig-out/release/release-fast/<os>-<arch>/bin/` and
+`zig-out/release/release-small/<os>-<arch>/bin/`. libmdbx and Mbed TLS are
+compiled in. `zig build` alone makes a debug build for diagnosis.
+
+For a production tracker, put the program in a directory of its own and keep
+its writable data directory separate from it. The commands below assume that
+the program is in the current directory. Otherwise, write its path instead.
 
 ## 2. First start
 
@@ -134,7 +170,7 @@ start of a new installation, with a native Linux build on a machine with at
 least 8 CPUs:
 
 ```text
-•  Starting ZOpenTracker 0.3.0
+•  Starting ZOpenTracker 0.3.1
 •  Configuration loaded from tracker-data/zopentracker.json
 ⚠  Warning  using an ephemeral UDP connection secret; tokens reset on restart
 •  HTTP/3 tracker ready on UDP [::1]:6970 (QUIC, TLS 1.3, groups X25519MLKEM768,X25519,secp256r1,secp384r1, nghttp3 1.19.0)
@@ -159,7 +195,7 @@ JSON, one object per line:
 ```
 
 Builds from an untagged checkout report a longer version, such as
-`0.3.0-dev.N+gHASH`. Builds without HTTP/3 omit its line. The first start also
+`0.3.1-dev.N+gHASH`. Builds without HTTP/3 omit its line. The first start also
 logs that local setup is complete.
 
 The generated configuration opens these listeners:

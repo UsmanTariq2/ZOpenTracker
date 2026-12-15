@@ -12,6 +12,70 @@ release version.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
+ZOpenTracker is a modern, lightweight BitTorrent tracker for public trackers,
+private communities and programs that embed one. It is one small program with a
+browser console and no database server.
+
+This release puts ZOpenTracker under the MIT License and adds the license texts
+of its third-party code to the downloads. The 0.3.0 downloads lacked most of
+those texts, so 0.3.1 replaces them. The tracker itself, its configuration and
+its storage have not changed. To upgrade from 0.3.0, stop the tracker, replace
+the program and start it again with the same data directory.
+
+The [README](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.3.1/README.md)
+describes the features and measured performance, and the
+[0.3.0 notes](https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.3.0)
+list everything that is new since 0.2.
+
+### Which file to download
+
+| System | File |
+| --- | --- |
+| Linux, most distributions | `x86_64-linux-musl-standard` or `aarch64-linux-musl-standard` |
+| Linux with OpenSSL 4, such as Fedora 45 (adds HTTP/3 and post-quantum TLS) | `x86_64-linux-gnu-standard` or `aarch64-linux-gnu-standard` |
+| Linux on RISC-V | `riscv64-linux-musl-standard` |
+| Windows 11 24H2 or Server 2025 | `x86_64-windows-gnu-standard` or `aarch64-windows-gnu-standard` |
+| Smallest build, without the console, TLS 1.3 only | the `minimal` file for your system |
+| Library and C header for embedding | the `embedded` file for your system |
+
+Unpack it and run `bin/zopentracker` from the directory where it should keep
+its data. [Getting started](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.3.1/docs/getting-started.md)
+covers the rest.
+
+### Before you use it
+
+- **Databases from 0.2 cannot be imported.** SQLite files are refused and left
+  untouched. Start with a new data directory.
+- **Large public trackers** must raise `rate_limits.max_prefixes`. The default
+  allows 100,000 source networks at a time.
+- **Keep disk space free and make backups.** libmdbx 0.14.5, not yet released,
+  lists a fix for failed disk writes being reported as success. The code in
+  question appears to be in the bundled 0.14.4 as well.
+- **Not tested yet:** real network cards, Docker and Kubernetes, and the
+  Transmission client. We have not run the RISC-V and Windows ARM64 builds.
+
+### Added
+
+- ZOpenTracker's own code is under the MIT License. Third-party code keeps its
+  own licenses, listed in
+  [THIRD_PARTY_NOTICES.md](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.3.1/THIRD_PARTY_NOTICES.md).
+- Every archive has a `licenses/` directory with the license texts of libmdbx,
+  Mbed TLS, TF-PSA-Crypto, nghttp3, sfparse, Preact, Zig, LLVM, musl, glibc and
+  mingw-w64. The notices now also cover the code that Zig links into the
+  programs.
+
+### Changed
+
+- Getting started explains the downloads first: which file to take, how to
+  check it, unpack it and start it.
+
+### Fixed
+
+- Links in the README, changelog and notices inside the archives work. Those to
+  files that are not in the archive lead to GitHub.
+
 ## [0.3.0] - 2026-12-16
 
 The first published release of ZOpenTracker, a modern, lightweight BitTorrent
@@ -192,7 +256,8 @@ covers the rest.
 
 - Public BEP 41 UDP announces using the canonical `/announce` URLData.
 
-[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.3.0
 [0.2.0]: https://github.com/UsmanTariq2/ZOpenTracker/compare/88772c3...d9ff63d
 [0.1.0]: https://github.com/UsmanTariq2/ZOpenTracker/tree/88772c3

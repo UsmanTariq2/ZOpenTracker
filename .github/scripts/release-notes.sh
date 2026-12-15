@@ -39,7 +39,7 @@ for name in "$version" "$core" Unreleased; do
   if [ -n "${notes//[[:space:]]/}" ]; then
     printf '%s\n' "$notes" | unwrap
     echo
-    echo "Verify downloads with \`sha256sum -c SHA256SUMS\` and"
+    echo "Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS\` and"
     echo "\`gh attestation verify <file> --repo ${GITHUB_REPOSITORY:-UsmanTariq2/ZOpenTracker}\`."
     exit 0
   fi

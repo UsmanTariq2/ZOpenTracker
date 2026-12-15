@@ -141,8 +141,17 @@ records above. With both destination directories absent in a clean
 working copy, run `zig build verify-vendor -- "$ARCHIVES" --install`.
 It refuses to overwrite existing source directories. Verify again without
 `--install` after reviewing the diff. Keep the upstream license texts
-and per-file notices in the package. Remove superseded directories after
-the new version passes qualification.
+and per-file notices in the package, and update the paths of the license
+files in `.github/scripts/package.sh` and THIRD_PARTY_NOTICES.md. Remove
+superseded directories after the new version passes qualification.
+
+[`licenses/`](../licenses) holds the license texts that are not in a vendored
+directory: Preact, Zig, and the musl, glibc and mingw-w64 code that Zig links
+into the programs. When Zig or Preact is updated, compare them with the new version's
+files. The three `NOTICES.txt` files collect the license comments of the C
+and assembly sources in Zig's `lib/libc/musl`, `lib/libc/glibc` and
+`lib/libc/mingw`. Packaging stops until
+they name the Zig version in `build.zig.zon`.
 
 The libmdbx subset is the amalgamated `mdbx.c`, its two headers and the
 license, notice, copyright and version files.

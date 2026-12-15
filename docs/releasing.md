@@ -185,7 +185,8 @@ Releases are cut from `main`. Example: releasing 0.3.0.
    - builds every target and variant with `-Dversion=<tag>` without any
      cache ([Zig setup](ci.md#zig-setup)), runs the unit tests and the embedded asset scan, and packages
      reproducible `zopentracker-<version>-<target>-<variant>.tar.gz`
-     (`.zip` for Windows);
+     (`.zip` for Windows). Each contains the third-party license texts in
+     `licenses/`, and its documents link to this repository at the tag;
    - writes `SHA256SUMS`, creates a signed SLSA build provenance
      attestation for every archive, and creates the GitHub release.
 

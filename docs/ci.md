@@ -347,7 +347,7 @@ version=$(.github/scripts/built-version.sh out/riscv64-linux-musl/minimal)
 zig build test -fqemu -Dtarget=riscv64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false
 
 # Release checks for a tag, and a reproducible archive
-.github/scripts/release-verify.sh v0.3.0
-.github/scripts/release-notes.sh 0.3.0
-.github/scripts/package.sh 0.3.0 riscv64-linux-musl minimal out/riscv64-linux-musl/minimal dist
+.github/scripts/release-verify.sh v0.3.1
+.github/scripts/release-notes.sh 0.3.1
+.github/scripts/package.sh 0.3.1 riscv64-linux-musl minimal out/riscv64-linux-musl/minimal dist
 ```
