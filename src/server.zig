@@ -1404,20 +1404,16 @@ pub const Server = struct {
     ) !void {
         const source = address_boundary.fromSocket(source_socket);
         const now = nowSeconds(self.io);
-        if (self.rate_limiter) |limiter| {
-            if (!limiter.allow(source, now)) {
-                _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
-                return;
-            }
-        }
         const source_port = address_boundary.sourcePort(source_socket);
         const destination = address_boundary.toSocket(source, source_port);
-        const request = try udp.parse(packet);
+        var scratch: udp.Scratch = undefined;
+        const request = try udp.parse(packet, &scratch);
         var output: [udp.max_response_datagram]u8 = undefined;
 
         switch (request) {
             .connect => |connect| {
                 _ = self.metrics.udp_connects.fetchAdd(1, .monotonic);
+                if (!self.allowUdpRequest(source, now)) return;
                 const body = try udp.encodeConnect(
                     &output,
                     connect.transaction_id,
@@ -1427,11 +1423,15 @@ pub const Server = struct {
             },
             .announce => |announce_request| {
                 _ = self.metrics.udp_announces.fetchAdd(1, .monotonic);
+                // Validate before rate limiting: a forged connection ID
+                // costs one SipHash and cannot spend a real prefix's tokens
+                // or grow the limiter's prefix table.
                 if (!self.connection_tokens.validate(
                     announce_request.header.connection_id,
                     source,
                     now,
                 )) return;
+                if (!self.allowUdpRequest(source, now)) return;
                 const family = source.family();
                 const requested = udp.boundedNumwant(
                     family,
@@ -1445,7 +1445,7 @@ pub const Server = struct {
                     self.policy.lockShared();
                     defer self.policy.unlockShared();
                     const identity = self.udpIdentity(
-                        announce_request.url_data[0..announce_request.url_data_len],
+                        announce_request.url_data,
                     ) orelse return self.sendUdpError(
                         socket,
                         &destination,
@@ -1639,6 +1639,7 @@ pub const Server = struct {
                     source,
                     now,
                 )) return;
+                if (!self.allowUdpRequest(source, now)) return;
                 var stats: [udp.max_scrape_hashes]types.ScrapeStats = undefined;
                 {
                     self.policy.lockShared();
@@ -1652,7 +1653,7 @@ pub const Server = struct {
                         "request unavailable",
                     );
                     for (
-                        scrape_request.hashes[0..scrape_request.hashes_len],
+                        scrape_request.hashes,
                         0..,
                     ) |hash, i| {
                         stats[i] = if (self.policy.decideLocked(null, .{
@@ -1675,11 +1676,18 @@ pub const Server = struct {
                 const body = try udp.encodeScrape(
                     &output,
                     scrape_request.header.transaction_id,
-                    stats[0..scrape_request.hashes_len],
+                    stats[0..scrape_request.hashes.len],
                 );
                 try socket.send(self.io, &destination, body);
             },
         }
+    }
+
+    fn allowUdpRequest(self: *Server, source: types.IpAddress, now: u64) bool {
+        const limiter = self.rate_limiter orelse return true;
+        if (limiter.allow(source, now)) return true;
+        _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+        return false;
     }
 
     const UdpIdentity = struct {

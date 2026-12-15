@@ -196,6 +196,7 @@ pub const Tracker = struct {
     /// Stop all callers first. Never copy a live Tracker.
     pub fn deinit(self: *Tracker) void {
         if (self.limiter) |*limiter| limiter.deinit();
+        self.tokens.deinit();
         self.state.deinit();
         self.* = undefined;
     }
@@ -343,19 +344,21 @@ pub const Tracker = struct {
     pub fn handleUdp(self: *Tracker, raw_source: types.IpAddress, packet: []const u8, out: *UdpBuffer) !?[]const u8 {
         const source = canonical(raw_source);
         const seconds = self.now();
-        if (!self.admit(source, seconds)) return null;
-        const request = udp.parse(packet) catch return null;
+        var scratch: udp.Scratch = undefined;
+        const request = udp.parse(packet, &scratch) catch return null;
         const header = switch (request) {
-            .connect => |c| return try udp.encodeConnect(out, c.transaction_id, self.tokens.issue(source, seconds)),
+            .connect => |c| return if (!self.admit(source, seconds)) null else try udp.encodeConnect(out, c.transaction_id, self.tokens.issue(source, seconds)),
             .announce => |a| a.header,
             .scrape => |s| s.header,
         };
+        // Forged IDs must not spend the real source's tokens.
         if (!self.tokens.validate(header.connection_id, source, seconds)) return null;
+        if (!self.admit(source, seconds)) return null;
         const tx = header.transaction_id;
         switch (request) {
             .connect => unreachable,
             .announce => |a| {
-                const path = a.url_data[0..a.url_data_len];
+                const path = a.url_data;
                 var identity: ?Identity = null;
                 if (path.len != 0 and !std.mem.eql(u8, path, "/announce")) {
                     if (!self.allow_private_udp or path.len != 65 + "/announce".len or
@@ -390,10 +393,10 @@ pub const Tracker = struct {
             },
             .scrape => |s| {
                 var stats: [udp.max_scrape_hashes]types.ScrapeStats = undefined;
-                for (s.hashes[0..s.hashes_len], 0..) |hash, i| {
+                for (s.hashes, 0..) |hash, i| {
                     stats[i] = self.scrape(hash, .public) orelse .{ .complete = 0, .incomplete = 0, .downloaded = 0 };
                 }
-                return try udp.encodeScrape(out, tx, stats[0..s.hashes_len]);
+                return try udp.encodeScrape(out, tx, stats[0..s.hashes.len]);
             },
         }
     }
@@ -464,6 +467,23 @@ test "embedded wire rate limits apply to the canonical address across transports
     std.mem.writeInt(u64, connect[0..8], udp.protocol_id, .big);
     try std.testing.expect(tracker.admit(test_source, tracker.now() + 120));
     try std.testing.expect((try tracker.handleUdp(test_source, &connect, &udp_out)) == null);
+}
+
+test "embedded UDP: forged connection IDs do not spend the source's rate limit" {
+    var tracker = try Tracker.init(std.testing.io, std.testing.allocator, .{
+        .store = .{ .shard_count = 1 },
+        .rate = .{ .requests_per_second = 1, .burst = 1 },
+    });
+    defer tracker.deinit();
+    var out: UdpBuffer = undefined;
+    var scrape: [36]u8 = @splat(0);
+    std.mem.writeInt(u32, scrape[8..12], 2, .big);
+    const genuine = tracker.tokens.issue(test_source, tracker.now());
+    std.mem.writeInt(u64, scrape[0..8], genuine ^ 2, .big);
+    for (0..50) |_| try std.testing.expect(try tracker.handleUdp(test_source, &scrape, &out) == null);
+    try std.testing.expectEqual(@as(usize, 0), tracker.limiter.?.bucket_count.load(.monotonic));
+    std.mem.writeInt(u64, scrape[0..8], genuine, .big);
+    try std.testing.expect(try tracker.handleUdp(test_source, &scrape, &out) != null);
 }
 
 test "embedded HTTP denies unknown identities and enforces private membership" {

@@ -38,15 +38,19 @@ pub const Announce = struct {
     key: u32,
     numwant: i32,
     port: u16,
-    url_data: [max_url_data]u8 = undefined,
-    url_data_len: u16 = 0,
+    /// BEP 41 URLData: a view into the datagram for one option, or into the
+    /// caller's scratch when several options must be joined.
+    url_data: []const u8 = "",
 };
 
 pub const Scrape = struct {
     header: Header,
-    hashes: [max_scrape_hashes]types.InfoHash = undefined,
-    hashes_len: u8,
+    /// A view into the datagram.
+    hashes: []const types.InfoHash,
 };
+
+/// Room for BEP 41 URLData split over several options.
+pub const Scratch = [max_url_data]u8;
 
 pub const Request = union(enum) {
     connect: Connect,
@@ -70,7 +74,9 @@ pub fn boundedNumwant(
     return @min(client_requested, configured_max);
 }
 
-pub fn parse(packet: []const u8) ParseError!Request {
+/// Parses without copying: the request borrows `packet` (and `scratch` for
+/// split URLData) and is valid while both are.
+pub fn parse(packet: []const u8, scratch: *Scratch) ParseError!Request {
     if (packet.len < 16) return error.Truncated;
     const header: Header = .{
         .connection_id = std.mem.readInt(u64, packet[0..8], .big),
@@ -83,13 +89,13 @@ pub fn parse(packet: []const u8) ParseError!Request {
             if (packet.len != 16) return error.InvalidAction;
             break :blk .{ .connect = .{ .transaction_id = header.transaction_id } };
         },
-        1 => .{ .announce = try parseAnnounce(packet, header) },
+        1 => .{ .announce = try parseAnnounce(packet, header, scratch) },
         2 => .{ .scrape = try parseScrape(packet, header) },
         else => error.InvalidAction,
     };
 }
 
-fn parseAnnounce(packet: []const u8, header: Header) ParseError!Announce {
+fn parseAnnounce(packet: []const u8, header: Header, scratch: *Scratch) ParseError!Announce {
     if (packet.len < 98) return error.Truncated;
     var result: Announce = .{
         .header = header,
@@ -104,11 +110,11 @@ fn parseAnnounce(packet: []const u8, header: Header) ParseError!Announce {
         .numwant = @bitCast(std.mem.readInt(u32, packet[92..96], .big)),
         .port = std.mem.readInt(u16, packet[96..98], .big),
     };
-    try parseOptions(packet[98..], &result);
+    try parseOptions(packet[98..], &result, scratch);
     return result;
 }
 
-fn parseOptions(options: []const u8, announce_request: *Announce) ParseError!void {
+fn parseOptions(options: []const u8, announce_request: *Announce, scratch: *Scratch) ParseError!void {
     var cursor: usize = 0;
     while (cursor < options.len) {
         const option_type = options[cursor];
@@ -122,13 +128,18 @@ fn parseOptions(options: []const u8, announce_request: *Announce) ParseError!voi
                 cursor += 1;
                 if (len > options.len - cursor) return error.Truncated;
                 if (option_type == 2) {
-                    const old_len: usize = announce_request.url_data_len;
-                    if (old_len + len > max_url_data) return error.OptionTooLarge;
-                    @memcpy(
-                        announce_request.url_data[old_len..][0..len],
-                        options[cursor..][0..len],
-                    );
-                    announce_request.url_data_len += len;
+                    const old = announce_request.url_data;
+                    const piece = options[cursor..][0..len];
+                    if (old.len + len > max_url_data) return error.OptionTooLarge;
+                    if (old.len == 0) {
+                        announce_request.url_data = piece;
+                    } else {
+                        // A second option: join in scratch (old may already
+                        // be there; copyForwards handles that in place).
+                        std.mem.copyForwards(u8, scratch[0..old.len], old);
+                        @memcpy(scratch[old.len..][0..len], piece);
+                        announce_request.url_data = scratch[0 .. old.len + len];
+                    }
                 }
                 cursor += len;
             },
@@ -140,11 +151,10 @@ fn parseScrape(packet: []const u8, header: Header) ParseError!Scrape {
     if (packet.len < 36 or (packet.len - 16) % 20 != 0) return error.InvalidScrape;
     const count = (packet.len - 16) / 20;
     if (count > max_scrape_hashes) return error.InvalidScrape;
-    var result: Scrape = .{ .header = header, .hashes_len = @intCast(count) };
-    for (0..count) |i| {
-        @memcpy(&result.hashes[i], packet[16 + i * 20 ..][0..20]);
-    }
-    return result;
+    return .{
+        .header = header,
+        .hashes = std.mem.bytesAsSlice(types.InfoHash, packet[16..][0 .. count * 20]),
+    };
 }
 
 pub fn encodeConnect(out: []u8, transaction_id: u32, connection_id: u64) ![]const u8 {
@@ -210,12 +220,14 @@ pub fn encodeScrape(
     return out[0..total_len];
 }
 
+var test_scratch: Scratch = undefined;
+
 test "parse connect and BEP 41 URLData announce" {
     var connect: [16]u8 = undefined;
     std.mem.writeInt(u64, connect[0..8], protocol_id, .big);
     std.mem.writeInt(u32, connect[8..12], 0, .big);
     std.mem.writeInt(u32, connect[12..16], 42, .big);
-    const connect_request = try parse(&connect);
+    const connect_request = try parse(&connect, &test_scratch);
     try std.testing.expectEqual(@as(u32, 42), connect_request.connect.transaction_id);
 
     var announce_packet: [128]u8 = @splat(0);
@@ -231,15 +243,27 @@ test "parse connect and BEP 41 URLData announce" {
     announce_packet[105] = 4;
     @memcpy(announce_packet[106..110], "/def");
     announce_packet[110] = 0;
-    const request = try parse(announce_packet[0..111]);
-    try std.testing.expectEqualStrings("/abc/def", request.announce.url_data[0..request.announce.url_data_len]);
+    const request = try parse(announce_packet[0..111], &test_scratch);
+    try std.testing.expectEqualStrings("/abc/def", request.announce.url_data);
+}
+
+test "single BEP 41 option is a view into the datagram" {
+    var packet: [128]u8 = @splat(0);
+    std.mem.writeInt(u32, packet[8..12], 1, .big);
+    packet[98] = 2;
+    packet[99] = 9;
+    @memcpy(packet[100..109], "/announce");
+    var scratch: Scratch = undefined;
+    const parsed = try parse(packet[0..109], &scratch);
+    try std.testing.expectEqual(@as([*]const u8, packet[100..].ptr), parsed.announce.url_data.ptr);
+    try std.testing.expect(@sizeOf(Request) <= 160);
 }
 
 test "every truncated UDP announce is rejected" {
     var packet: [98]u8 = @splat(0);
     std.mem.writeInt(u32, packet[8..12], 1, .big);
     for (0..98) |len| {
-        try std.testing.expectError(error.Truncated, parse(packet[0..len]));
+        try std.testing.expectError(error.Truncated, parse(packet[0..len], &test_scratch));
     }
 }
 
@@ -256,16 +280,16 @@ test "BEP 41 handles NOP unknown end and malformed options" {
     @memcpy(packet[105..108], "abc");
     packet[108] = 0;
     packet[109] = 2; // ignored after EndOfOptions
-    const parsed = try parse(packet[0..110]);
+    const parsed = try parse(packet[0..110], &test_scratch);
     try std.testing.expectEqualStrings(
         "abc",
-        parsed.announce.url_data[0..parsed.announce.url_data_len],
+        parsed.announce.url_data,
     );
 
     packet[98] = 2;
-    try std.testing.expectError(error.Truncated, parse(packet[0..99]));
+    try std.testing.expectError(error.Truncated, parse(packet[0..99], &test_scratch));
     packet[99] = 4;
-    try std.testing.expectError(error.Truncated, parse(packet[0..102]));
+    try std.testing.expectError(error.Truncated, parse(packet[0..102], &test_scratch));
 }
 
 test "BEP 41 cumulative URLData and scrape count are bounded" {
@@ -277,14 +301,15 @@ test "BEP 41 cumulative URLData and scrape count are bounded" {
         packet[cursor + 1] = @intCast(length);
         cursor += 2 + length;
     }
-    try std.testing.expectError(error.OptionTooLarge, parse(packet[0..cursor]));
+    try std.testing.expectError(error.OptionTooLarge, parse(packet[0..cursor], &test_scratch));
 
     var scrape: [16 + (max_scrape_hashes + 1) * 20]u8 = @splat(0);
     std.mem.writeInt(u32, scrape[8..12], 2, .big);
     try std.testing.expect((try parse(
         scrape[0 .. 16 + max_scrape_hashes * 20],
-    )).scrape.hashes_len == max_scrape_hashes);
-    try std.testing.expectError(error.InvalidScrape, parse(&scrape));
+        &test_scratch,
+    )).scrape.hashes.len == max_scrape_hashes);
+    try std.testing.expectError(error.InvalidScrape, parse(&scrape, &test_scratch));
 }
 
 test "UDP scrape response is golden big endian and bounded" {
@@ -363,25 +388,25 @@ test "announce response peer counts remain within fixed datagram budgets" {
 test "connect and scrape packet length matrix is exact" {
     var connect: [17]u8 = @splat(0);
     std.mem.writeInt(u64, connect[0..8], protocol_id, .big);
-    try std.testing.expectError(error.Truncated, parse(connect[0..15]));
-    try std.testing.expect((try parse(connect[0..16])) == .connect);
-    try std.testing.expectError(error.InvalidAction, parse(&connect));
+    try std.testing.expectError(error.Truncated, parse(connect[0..15], &test_scratch));
+    try std.testing.expect((try parse(connect[0..16], &test_scratch)) == .connect);
+    try std.testing.expectError(error.InvalidAction, parse(&connect, &test_scratch));
 
     var scrape: [56]u8 = @splat(0);
     std.mem.writeInt(u32, scrape[8..12], 2, .big);
     for (0..36) |len| {
         const expected = if (len < 16) error.Truncated else error.InvalidScrape;
-        try std.testing.expectError(expected, parse(scrape[0..len]));
+        try std.testing.expectError(expected, parse(scrape[0..len], &test_scratch));
     }
     try std.testing.expectEqual(
-        @as(u8, 1),
-        (try parse(scrape[0..36])).scrape.hashes_len,
+        @as(usize, 1),
+        (try parse(scrape[0..36], &test_scratch)).scrape.hashes.len,
     );
     for (37..56) |len|
-        try std.testing.expectError(error.InvalidScrape, parse(scrape[0..len]));
+        try std.testing.expectError(error.InvalidScrape, parse(scrape[0..len], &test_scratch));
     try std.testing.expectEqual(
-        @as(u8, 2),
-        (try parse(&scrape)).scrape.hashes_len,
+        @as(usize, 2),
+        (try parse(&scrape, &test_scratch)).scrape.hashes.len,
     );
 }
 
@@ -393,5 +418,5 @@ fn fuzzOnePacket(_: void, smith: *std.testing.Smith) !void {
     var packet: [2048]u8 = undefined;
     const len: usize = smith.valueRangeAtMost(u16, 0, packet.len);
     smith.bytes(packet[0..len]);
-    _ = parse(packet[0..len]) catch return;
+    _ = parse(packet[0..len], &test_scratch) catch return;
 }

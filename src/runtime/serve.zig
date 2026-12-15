@@ -64,7 +64,8 @@ pub fn serveWith(
     defer policy.deinit();
     const now = zt.server.nowSeconds(io);
 
-    const tokens = try loadConnectionTokens(io, allocator, config);
+    var tokens = try loadConnectionTokens(io, allocator, config);
+    defer tokens.deinit();
     var control_store = try zt.control_store.ControlStore.open(
         allocator,
         config.data.database_file,
@@ -239,6 +240,7 @@ pub fn serveWith(
         h.attach(h.context, &server);
     } else try zt.runtime_shutdown.install();
     defer if (hooks) |h| h.attach(h.context, null);
+    defer server.connection_tokens.deinit();
     try server.run();
 }
 
