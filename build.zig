@@ -25,6 +25,11 @@ pub fn build(b: *std.Build) void {
         "profile",
         "standalone: zero-argument service executable with WebUI (default); embedded: static library + C header and Zig host API, no WebUI assets, no management listener unless configured",
     ) orelse .standalone;
+    const strip = b.option(
+        bool,
+        "strip",
+        "Strip debug information (default: true except in Debug builds)",
+    ) orelse (optimize != .debug);
     const webui = b.option(
         bool,
         "webui",
@@ -48,10 +53,14 @@ pub fn build(b: *std.Build) void {
     const example_step = b.step("example-embedded", "Run the socket-free tracker example");
     example_step.dependOn(&b.addRunArtifact(embedded).step);
 
+    // Stripped builds cannot print stack traces, so their unwind tables are
+    // dead weight (~200 KB on x86_64). Nothing in the service unwinds.
+    const unwind_tables: ?std.builtin.UnwindTables = if (strip and target.result.os.tag != .windows) .none else null;
     const mod = b.addModule("zopentracker", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .unwind_tables = unwind_tables,
     });
     addStorage(b, mod, target, optimize);
     addTls(b, mod, target, optimize, tls_backend);
@@ -66,7 +75,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize != .debug,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
             .imports = &.{
                 .{ .name = "zopentracker", .module = mod },
             },
@@ -74,7 +84,7 @@ pub fn build(b: *std.Build) void {
     });
     if (profile == .standalone) b.installArtifact(exe);
     addProfileBuildSteps(b, target, http3, tls_backend, webui);
-    const embedded_test = addEmbeddedSteps(b, target, optimize, http3, tls_backend, profile, exe, webui);
+    const embedded_test = addEmbeddedSteps(b, target, optimize, http3, tls_backend, profile, exe, webui, strip);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -736,7 +746,7 @@ fn addStorage(
     module.link_libc = true;
     module.addIncludePath(include);
     module.addIncludePath(shim);
-    const flags: []const []const u8 = &.{
+    const base_flags = [_][]const u8{
         "-std=gnu11",
         "-DNDEBUG=1",
         "-DMDBX_DEBUG=0",
@@ -750,6 +760,12 @@ fn addStorage(
         // architectures that allow them (MDBX_UNALIGNED_OK).
         "-fno-sanitize=alignment",
     };
+    // Per-function sections let the release linker drop unused entry
+    // points; Zig's self-hosted Debug linker drops the symbols instead.
+    const flags: []const []const u8 = if (optimize == .debug)
+        &base_flags
+    else
+        &(base_flags ++ [_][]const u8{ "-ffunction-sections", "-fdata-sections" });
     module.addCSourceFile(.{
         .file = b.path(mdbx_path ++ "/mdbx.c"),
         .flags = flags,
@@ -940,6 +956,10 @@ fn addMbedTls(
         "-DTF_PSA_CRYPTO_USER_CONFIG_FILE=\"zopentracker_psa_crypto_user_config.h\"",
         "-Wno-unused-function",
         "-Wno-unused-parameter",
+        // One section per function/object so the linker's section GC drops
+        // the many library entry points the tracker never calls.
+        "-ffunction-sections",
+        "-fdata-sections",
     };
     const flags: []const []const u8 = if (mbedtls_tls12)
         &base_flags
@@ -1094,7 +1114,7 @@ fn addHttp3(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_backend
             "nghttp3_vec.c",
             "nghttp3_version.c",
         },
-        .flags = &.{ "-std=c11", "-DNGHTTP3_STATICLIB", "-DHAVE_ARPA_INET_H", "-DNDEBUG" },
+        .flags = &.{ "-std=c11", "-DNGHTTP3_STATICLIB", "-DHAVE_ARPA_INET_H", "-DNDEBUG", "-ffunction-sections", "-fdata-sections" },
     });
 }
 
@@ -1121,6 +1141,7 @@ fn addEmbeddedSteps(
     profile: Profile,
     standalone: *std.Build.Step.Compile,
     webui: bool,
+    strip: bool,
 ) *std.Build.Step {
     const host_mod = b.addModule("zopentracker-embedded", .{
         .root_source_file = b.path("src/root.zig"),
@@ -1141,7 +1162,7 @@ fn addEmbeddedSteps(
             .root_source_file = b.path("src/capi.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize != .debug,
+            .strip = strip,
             .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
         }),
     });
@@ -1160,7 +1181,7 @@ fn addEmbeddedSteps(
             .root_source_file = b.path("examples/host.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize != .debug,
+            .strip = strip,
             .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
         }),
     });
