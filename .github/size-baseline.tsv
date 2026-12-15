@@ -14,7 +14,7 @@ riscv64-linux-gnu/embedded/lib/libzopentracker.a	5968334
 riscv64-linux-musl/minimal/bin/zopentracker	1398344
 riscv64-linux-musl/standard/bin/zopentracker	2452664
 x86_64-linux-gnu/embedded/lib/libzopentracker.a	4928094
-x86_64-linux-gnu/standard/bin/zopentracker	2547680
+x86_64-linux-gnu/standard/bin/zopentracker	2402144
 x86_64-linux-musl/minimal/bin/zopentracker	1468440
 x86_64-macos/embedded/lib/libzopentracker.a	3600656
 x86_64-macos/minimal/bin/zopentracker	1454006

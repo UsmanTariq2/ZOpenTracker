@@ -243,6 +243,9 @@ A native Linux build uses the system's OpenSSL if `pkg-config` finds version
 needs OpenSSL 4 at run time. Otherwise the build uses the bundled Mbed TLS.
 To choose it yourself, add `-Dtls-backend=mbedtls -Dhttp3=false`.
 
+A native build is tuned for the CPU it is built on. If you will run it on a
+different machine, add `-Dcpu=baseline`.
+
 On x86_64 Linux, `release-small` gives 1.46 MB with system OpenSSL (not
 counted). A fully static Mbed TLS build is 1.51 MB.
 [Binary size](docs/binary-size.md) breaks this down.

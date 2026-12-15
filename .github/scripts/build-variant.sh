@@ -23,7 +23,10 @@ variant=$2
 prefix=$3
 shift 3
 
-target_args=()
+# A native build would otherwise use every CPU feature of the build machine
+# (AVX-512 on some runners) and crash on older CPUs. Cross builds already
+# use the baseline CPU of their architecture.
+target_args=(-Dcpu=baseline)
 if [ "$target" != native ]; then
   target_args=("-Dtarget=$target")
 fi

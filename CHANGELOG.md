@@ -104,6 +104,9 @@ directory.
 - libmdbx compiles for aarch64 Windows (native SEH); the result has not been
   run.
 - The load generator's receive timeout.
+- The packaged Linux `standard` builds target the baseline CPU of their
+  architecture. Before, they could need features of the build machine, such
+  as AVX-512, and crash on older CPUs.
 
 ## [0.2.0] - 2026-07-27
 
