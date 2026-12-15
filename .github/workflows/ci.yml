@@ -173,6 +173,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
           cache-key: windows-${{ matrix.arch }}
       - run: zig build check
+      - run: zig build test
       - run: zig build example-embedded example-host
       - run: zig build integration -Doptimize=safe
       - run: zig build integration-tls -Doptimize=safe

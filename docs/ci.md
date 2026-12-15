@@ -114,7 +114,7 @@ report only.
 | x86_64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault, overload (Fedora 45, OpenSSL 4) | Build (musl), plus Mbed TLS unit tests, TLS and WebUI e2e on Ubuntu | Build (gnu) | PR | Primary platform |
 | aarch64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault (Fedora 45 on `ubuntu-24.04-arm`) | Build (musl); QEMU unit tests nightly | Build (gnu) | PR | Primary platform, native runner available |
 | riscv64 Linux | Build (musl, Mbed TLS) | Build (musl) | Build (gnu) | PR; QEMU unit tests nightly | No hosted runner; libmdbx supports riscv64 (`vendor/libmdbx-0.14.4/mdbx.h` detects it) and an earlier tree cross-compiled |
-| x86_64 Windows | Run: check, integration, TLS, storage-fault (`windows-2025`) | Build | Build | PR | Supported platform |
+| x86_64 Windows | Run: check, unit tests, integration, TLS, storage-fault (`windows-2025`) | Build | Build | PR | Supported platform |
 | aarch64 Windows | Build in PR; run nightly (`windows-11-arm`) | Build | Build | PR + nightly | Supported; arm runner kept out of PR CI for queue time |
 | aarch64 / x86_64 macOS | Build | Build | Build | Nightly | Not supported; cheap canary for POSIX portability |
 | Any 32-bit target (x86, x32, armv7, x86 Windows) | n/a | n/a | n/a | | Not supported, see below |
@@ -182,7 +182,7 @@ and the final code has not been rebuilt for Windows.
 - **linux-static**: Ubuntu, Mbed TLS: unit tests with and without TLS 1.2,
   `integration-tls`, and `webui-e2e` in the preinstalled Chrome
   (`ZOT_BROWSER`).
-- **windows** (x86_64): `check`, host examples, `integration`,
+- **windows** (x86_64): `check`, `test` (with the harness unit tests), host examples, `integration`,
   `integration-tls`, `storage-fault`.
 - **cross**: every remaining target and variant of the release matrix
   through `build-variant.sh`, `test-embedded` (compiles the library and
