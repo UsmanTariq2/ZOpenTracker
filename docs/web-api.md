@@ -26,10 +26,7 @@ and bundles Preact components into the embedded browser asset.
 ```sh
 (cd webui && bun install --frozen-lockfile --ignore-scripts && bun run test && bun run build)
 zig build
-python3 -B tests/web_ui.py --executable zig-out/bin/zopentracker
-zig build install-test-driver
-python3 -B tests/posix_remote_management.py --executable zig-out/bin/zopentracker-test-driver
-python3 -B tests/management_operations.py --executable zig-out/bin/zopentracker-test-driver
+zig build integration --summary all
 ```
 
 The [client unit tests](../webui/client.test.ts) run under Node with native
@@ -37,16 +34,17 @@ TypeScript support. They cover list envelopes, precision, malformed responses,
 authentication expiry, cancellation, retries, secret replay and form bounds.
 The build runs strict type checking before bundling.
 
-The first Python test creates a temporary deployment and checks static assets,
+The [WebUI test](../tests/integration/webui_flow.zig) creates a temporary deployment and checks static assets,
 local and TLS listener isolation, API access, IPv6 token login, all list resources,
 mutations, retries, and continuation across a large escaped response. It tests
-HTTP responses directly by default. The second Python test exercises the TLS management transport, including certificate validation,
-revocation, overload and shutdown. The third drives every management operation
+HTTP responses directly. The [remote management test](../tests/integration/remote_management.zig) exercises the TLS management transport, including certificate validation,
+revocation, overload and shutdown. The
+[operations test](../tests/integration/management.zig) drives every management operation
 (administrators and tokens, idempotency, users, passkeys, limits, torrents and
 their policies, accounting, bonus, ratio, client rules, bans, audit, reload,
 shutdown). The fixture harness only bootstraps data directories and writes
-test certificates; it never talks to a running tracker. The Windows scripts
-call the same routes through `tests/ManagementApi.ps1`.
+test certificates; it never talks to a running tracker. The same
+tests build for Linux and Windows. See the [testing guide](testing.md).
 
 To include a browser run, set `ZOT_BROWSER` to a Chromium-family executable.
 The harness launches [the TypeScript browser test](../webui/browser.test.ts)
@@ -54,8 +52,7 @@ with a Node runtime that can execute TypeScript directly. Playwright Core
 uses that executable and receives a temporary token through standard input.
 
 ```sh
-ZOT_BROWSER=/opt/brave.com/brave-origin/brave \
-  python3 -B tests/web_ui.py --executable zig-out/bin/zopentracker
+ZOT_BROWSER=/opt/brave.com/brave-origin/brave zig build webui-e2e
 ```
 
 The headless browser checks sign-in, every navigation link, confirmed user
@@ -66,10 +63,10 @@ fixture because the temporary deployment has no anomalies. All other views
 exercise the live server. The HTTP test compares the three assets over TLS
 and checks authenticated access separately.
 
-On 14 December 2026 a fresh frozen install under Bun 1.4.5 reproduced the
-27,128-byte asset byte for byte. Its SHA-256 was
-`2e9300dc2670e9600d16c390c06bb49bffbb95dd0c3bc6e2b452653adfb1297d`.
-The eight client tests and the Brave browser run passed under Node 26.8.2.
+On 15 December 2026 `bun run build` under Bun 1.4.5 reproduced the
+27,210-byte asset byte for byte. Its SHA-256 is
+`b4ab034f66eb6d4d68322b5a78185e36d8e62a27f1cae2fd3a7ae995ba8f417e`.
+The eight client tests and the Brave browser run passed.
 Recheck after any source, lockfile or compiler change.
 
 The browser entry point is [main.tsx](../webui/main.tsx). Maintain executable
@@ -198,7 +195,7 @@ from any in-process tracker instances.
 | Identity and queries | [Service](../src/management/service.zig), `authenticate` and `listPage` | Authenticate before dispatch. Bind query parameters, redact secrets and finish each bounded response before releasing the service gate. |
 | Mutations | [Server handlers](../src/server.zig) and [service transactions](../src/management/service.zig) | Check the body, idempotency key and authenticated principal. Persist the change, audit record and sanitized replay result together for transactional management writes. |
 | Runtime policy | [Control cache](../src/control/cache.zig), `Snapshot.build`, and `Server.publishControlState` | Publish a complete generation to the tracker. On publication failure mark the control plane unready and block private disclosure until recovery. |
-| Client presentation | [Browser](../webui/main.tsx) and [test client](../tests/management_api.py) | Keep credentials out of request paths. Do not let response rendering decide authorization or commit state. |
+| Client presentation | [Browser](../webui/main.tsx) and [test client](../tests/integration/harness.zig) | Keep credentials out of request paths. Do not let response rendering decide authorization or commit state. |
 
 The service mutex serializes control database work. Additional network workers
 can make concurrent progress on handshakes and sockets, while SQL and snapshot
@@ -281,7 +278,7 @@ service query with a deterministic indexed key and the same continuation
 contract. Register it in `Service.listPage` and test the loopback and TLS
 transports with invalid cursors, exact page boundaries and insertions between
 pages. Update the route table in this guide. Add the matching response key
-and view in the browser and cover the route in `tests/management_operations.py`.
+and view in the browser and cover the route in `tests/integration/management.zig`.
 
 For a new write, specify required body fields, units, bounds, replay behavior
 and errors before implementing the handler. Include a transaction rollback

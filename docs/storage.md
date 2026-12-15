@@ -224,7 +224,7 @@ The accounting pipeline sets
 with `DatabaseBusy`, the pipeline counts a commit failure and degrades
 admission, as it did with SQLite's busy timeout. The batch stays pending and
 commits once the slot is free. The state stays `degraded` until a commit
-succeeds. The Windows management integration test holds
+succeeds. The private-tracking integration test (`zig build integration`) holds
 the slot from a second process to prove this.
 
 The `wal_checkpoint_*` accounting options are accepted for compatibility.
@@ -236,9 +236,8 @@ default mode.
 ## Recovery
 
 - **Crash during any write.** The transaction is lost and the previous
-  commit is intact. No recovery runs at open. `posix-storage-fault` and
-  `windows-storage-fault` kill a helper inside a write and assert the row is
-  absent.
+  commit is intact. No recovery runs at open. `zig build storage-fault` kills a
+  helper inside a write and asserts the row is absent.
 - **Crash during initialisation.** The file exists with no keys. A normal open
   refuses it (`SchemaNotInitialized`). `database migrate` completes it with
   the current format and default policy rows, but no administrator. A file
@@ -296,7 +295,7 @@ Rules for changing the format:
 | Release signing key | `F48187AAF3D97BEF93EAB607518BD10B927E8686` (signature not yet verified) |
 | Vendored files | `mdbx.c`, `mdbx.h`, `mdbx-internals.h`, `LICENSE`, `NOTICE`, `COPYRIGHT`, `VERSION.json` in `vendor/libmdbx-0.14.4` |
 
-`tools/verify_vendor.py <archives-dir>` checks the archive digest, checks
+`zig build verify-vendor -- ARCHIVE_DIR` checks the archive digest, checks
 that `VERSION.json` names the reviewed commit, and compares every vendored
 file byte for byte. It also fails if the vendor directory contains any extra
 file. Run it on every update.
@@ -308,10 +307,10 @@ To update:
 2. Check that both trees match.
 3. Verify the signed tag with the key above.
 4. Review the upstream ChangeLog.
-5. Update the pinned values in `tools/verify_vendor.py` and this page.
-6. Run `verify_vendor.py --install` into an empty `vendor/libmdbx-<version>`.
-7. Run all storage suites (`test`, `posix-storage-fault`,
-   `posix-integration`, Windows fault tests) and the cross-builds.
+5. Update the pinned values in `tools/verify_vendor.zig` and this page.
+6. Run `zig build verify-vendor -- ARCHIVE_DIR --install` into an empty `vendor/libmdbx-<version>`.
+7. Run all storage suites (`test`, `storage-fault`, `integration`) on Linux
+   and Windows, and the cross-builds.
 
 GitHub tag archives are generated on demand. If the archive digest ever
 changes while the tag tree hash does not, verify the tree hash instead and

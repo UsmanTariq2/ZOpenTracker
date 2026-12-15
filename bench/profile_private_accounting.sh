@@ -1,46 +1,48 @@
 #!/usr/bin/env bash
+# Samples every tracker thread's stack with gdb during the live private
+# accounting benchmark. Run from the source root (ZIG names the compiler):
+#   bench/profile_private_accounting.sh <stack-output>
 set -euo pipefail
 
-if [[ $# -ne 4 ]]; then
-    echo "usage: $0 <tracker> <loadgen> <python-harness> <stack-output>" >&2
+if [[ $# -ne 1 ]]; then
+    echo "usage: $0 <stack-output>" >&2
     exit 2
 fi
 
-tracker=$(realpath "$1")
-loadgen=$(realpath "$2")
-harness=$(realpath "$3")
-stack_output=$(realpath -m "$4")
+zig=${ZIG:-zig}
+stack_output=$(realpath -m "$1")
 profile_dir=$(mktemp -d /tmp/zopentracker-private-profile.XXXXXX)
 pid_file="$profile_dir/tracker.pid"
-harness_output="$profile_dir/harness.log"
-harness_pid=""
+bench_output="$profile_dir/bench.log"
+bench_pid=""
 
 cleanup() {
-    if [[ -n "$harness_pid" ]] && kill -0 "$harness_pid" 2>/dev/null; then
-        kill -TERM "$harness_pid" 2>/dev/null || true
-        wait "$harness_pid" 2>/dev/null || true
+    if [[ -n "$bench_pid" ]] && kill -0 "$bench_pid" 2>/dev/null; then
+        kill -TERM "$bench_pid" 2>/dev/null || true
+        wait "$bench_pid" 2>/dev/null || true
     fi
-    rm -f "$pid_file" "$harness_output"
+    rm -f "$pid_file" "$bench_output"
     rmdir "$profile_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-: >"$stack_output"
-python3 "$harness" \
-    --tracker "$tracker" \
-    --loadgen "$loadgen" \
-    --requests 300000 \
-    --peers 32768 \
-    --window 2 \
-    --runs 1 \
-    --pid-file "$pid_file" \
-    >"$harness_output" 2>&1 &
-harness_pid=$!
+# Compile first, so the PID wait below only covers tracker startup.
+"$zig" build check -Doptimize=fast >/dev/null 2>&1
 
-for _ in $(seq 1 160); do
+: >"$stack_output"
+"$zig" build bench-private-accounting -Doptimize=fast -- \
+    --requests 100000 \
+    --peers 32768 \
+    --window 1 \
+    --runs 8 \
+    --pid-file "$pid_file" \
+    >"$bench_output" 2>&1 &
+bench_pid=$!
+
+for _ in $(seq 1 1200); do
     [[ -s "$pid_file" ]] && break
-    kill -0 "$harness_pid" 2>/dev/null || {
-        cat "$harness_output" >&2
+    kill -0 "$bench_pid" 2>/dev/null || {
+        cat "$bench_output" >&2
         exit 1
     }
     sleep 0.05
@@ -63,6 +65,9 @@ for sample in $(seq 1 5); do
     sleep 0.25
 done
 
-wait "$harness_pid"
-harness_pid=""
-cat "$harness_output"
+wait "$bench_pid" || {
+    cat "$bench_output" >&2
+    exit 1
+}
+bench_pid=""
+cat "$bench_output"

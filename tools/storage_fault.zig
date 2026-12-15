@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
         return; // tx.deinit aborts
     }
     if (args.len == 4 and std.mem.eql(u8, args[1], "seed-udp-benchmark")) {
-        // bench/private_accounting_udp.py: one user with a UDP passkey in a
+        // `zig build bench-private-accounting`: one user with a UDP passkey in a
         // hot-slot group that may access one private torrent.
         const digest = try zt.policy.decodeHex(32, args[3]);
         var store = try control_store.Store.open(allocator, args[2], false);

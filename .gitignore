@@ -5,10 +5,6 @@
 /zig-out/
 /zig-out-*/
 
-# Python test artifacts
-__pycache__/
-*.py[cod]
-
 # Runtime-generated state and local operator files
 *.state
 *.state.tmp
@@ -25,3 +21,4 @@ Thumbs.db
 # Local standalone state, including private bootstrap credentials
 /tracker-data/
 /.tracker-data.initializing/
+/.scratch/

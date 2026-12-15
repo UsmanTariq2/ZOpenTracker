@@ -286,6 +286,11 @@ p99 lock waits or packet loss. Those remain separate experiments.
 
 ## 9. Request path and scaling measurements (December 2026)
 
+The UDP transport work that followed these measurements (optional
+per-worker `SO_REUSEPORT` sockets, `sendmmsg`, io_uring, SipHash connection IDs,
+zero-copy parsing and the connect limiter) is described and measured in
+[UDP architecture](udp-architecture.md).
+
 **Setup.**
 - Host: Linux x86-64, Ryzen 7 9700X (8 cores, 16 threads; logical CPUs
   `n` and `n+8` are SMT siblings).
@@ -331,7 +336,7 @@ shards. Rates are in millions of renewals per second.
 
 ### UDP end to end
 
-Run `bench/udp_scaling.sh`. It starts the harness on pinned server CPUs and
+Run `zig build bench-udp-scaling -Doptimize=fast`. It starts the harness on pinned server CPUs and
 runs `zopentracker-loadgen` clients on other CPUs (window 16, rate limits
 off). The results below are aggregate announces per second.
 
@@ -380,7 +385,9 @@ request:
   - +14% at 1 worker: 482,179 (480,241–497,699) vs 423,702.
   - −9% at 4 workers sharing the socket: 1,303,633 (1,114,644–1,373,803)
     vs 1,425,911.
-  - The default stays at 1. Batching only helps single-worker deployments.
+  - The default stayed at 1 after this measurement. It is now automatic (16,
+    or 4 on 1–2 CPU hosts), because `sendmmsg` was added and measured later;
+    see [UDP architecture](udp-architecture.md).
 
 **Conclusions.**
 - The UDP path is bound by syscalls, and one socket is shared by every

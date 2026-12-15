@@ -269,21 +269,6 @@ pub fn build(b: *std.Build) void {
     );
     install_loadgen_step.dependOn(&install_loadgen.step);
 
-    const tls_probe = b.addExecutable(.{
-        .name = "zopentracker-tls-probe",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/tls_probe.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const install_tls_probe = b.addInstallArtifact(tls_probe, .{});
-    const install_tls_probe_step = b.step(
-        "install-tls-probe",
-        "Install the independent Zig TLS interoperability probe",
-    );
-    install_tls_probe_step.dependOn(&install_tls_probe.step);
-
     const storage_fault_helper = b.addExecutable(.{
         .name = "zopentracker-storage-fault",
         .root_module = b.createModule(.{
@@ -328,6 +313,7 @@ pub fn build(b: *std.Build) void {
             b.path("examples/host.zig"),
             b.path("examples/host_c_abi.zig"),
             b.path("tools"),
+            b.path("tests"),
         },
         .check = true,
     });
@@ -345,7 +331,6 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&sparse_family_benchmark.step);
     check_step.dependOn(&reachability_benchmark.step);
     check_step.dependOn(&loadgen.step);
-    check_step.dependOn(&tls_probe.step);
     check_step.dependOn(&storage_fault_helper.step);
 
     // Offline fixture harness (bootstrap, certificates, database maintenance)
@@ -361,287 +346,18 @@ pub fn build(b: *std.Build) void {
     });
     const install_driver = b.step("install-test-driver", "Install the offline integration fixture harness");
     install_driver.dependOn(&b.addInstallArtifact(test_driver, .{}).step);
-    const windows_integration = b.step(
-        "windows-integration",
-        "Run live Windows TCP/UDP/private/lifecycle integration tests",
-    );
-    const windows_remote_management = b.step(
-        "windows-remote-management",
-        "Run Windows TLS-only remote management integration tests",
-    );
-    if (builtin.os.tag == .windows and target.result.os.tag == .windows) {
-        const integration = b.addSystemCommand(&.{
-            "pwsh",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        });
-        integration.addFileArg(b.path("tests/windows_integration.ps1"));
-        integration.addArg("-Executable");
-        integration.addArtifactArg(test_driver);
-        windows_integration.dependOn(&integration.step);
-
-        const operations = b.addSystemCommand(&.{"python"});
-        operations.addFileArg(b.path("tests/management_operations.py"));
-        operations.addArg("--executable");
-        operations.addArtifactArg(test_driver);
-        windows_integration.dependOn(&operations.step);
-
-        const management_integration = b.addSystemCommand(&.{
-            "pwsh",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        });
-        management_integration.addFileArg(b.path(
-            "tests/windows_management_torrent_integration.ps1",
-        ));
-        management_integration.addArg("-Executable");
-        management_integration.addArtifactArg(test_driver);
-        management_integration.addArg("-StorageFaultHelper");
-        management_integration.addArtifactArg(storage_fault_helper);
-        const windows_management_integration = b.step(
-            "windows-management-integration",
-            "Run Windows authenticated torrent-policy management tests",
-        );
-        windows_management_integration.dependOn(&management_integration.step);
-        windows_integration.dependOn(&management_integration.step);
-
-        const remote_management_integration = b.addSystemCommand(&.{
-            "pwsh",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        });
-        remote_management_integration.addFileArg(b.path(
-            "tests/windows_remote_management_integration.ps1",
-        ));
-        remote_management_integration.addArg("-Executable");
-        remote_management_integration.addArtifactArg(test_driver);
-        remote_management_integration.addArg("-TlsProbe");
-        remote_management_integration.addArtifactArg(tls_probe);
-        windows_remote_management.dependOn(
-            &remote_management_integration.step,
-        );
-        windows_integration.dependOn(
-            &remote_management_integration.step,
-        );
-
-        const tls_reload_integration = b.addSystemCommand(&.{
-            "pwsh",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        });
-        tls_reload_integration.addFileArg(b.path(
-            "tests/windows_tls_reload_integration.ps1",
-        ));
-        tls_reload_integration.addArg("-Executable");
-        tls_reload_integration.addArtifactArg(test_driver);
-        tls_reload_integration.addArg("-TlsProbe");
-        tls_reload_integration.addArtifactArg(tls_probe);
-        const windows_tls_reload = b.step(
-            "windows-tls-reload",
-            "Run bounded Windows live TLS certificate reload tests",
-        );
-        windows_tls_reload.dependOn(&tls_reload_integration.step);
-        windows_integration.dependOn(&tls_reload_integration.step);
-
-        const storage_fault = b.addSystemCommand(&.{
-            "pwsh",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        });
-        storage_fault.addFileArg(b.path("tests/windows_storage_fault.ps1"));
-        storage_fault.addArg("-Executable");
-        storage_fault.addArtifactArg(test_driver);
-        storage_fault.addArg("-Helper");
-        storage_fault.addArtifactArg(storage_fault_helper);
-        const windows_storage_fault = b.step(
-            "windows-storage-fault",
-            "Run Windows storage migration/write interruption recovery tests",
-        );
-        windows_storage_fault.dependOn(&storage_fault.step);
-
-        const soak = b.addSystemCommand(&.{
-            "pwsh",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        });
-        soak.addFileArg(b.path("tests/windows_soak.ps1"));
-        soak.addArg("-Executable");
-        soak.addArtifactArg(test_driver);
-        soak.step.dependOn(&install_loadgen.step);
-        const windows_soak = b.step(
-            "windows-soak",
-            "Run bounded Windows UDP/RSS soak and renewal plateau test",
-        );
-        windows_soak.dependOn(&soak.step);
-    } else {
-        windows_integration.dependOn(&b.addFail(
-            "windows-integration requires a native Windows build host and target",
-        ).step);
-        windows_remote_management.dependOn(&b.addFail(
-            "windows-remote-management requires a native Windows build host and target",
-        ).step);
-        const windows_soak = b.step(
-            "windows-soak",
-            "Run bounded Windows UDP/RSS soak and renewal plateau test",
-        );
-        windows_soak.dependOn(&b.addFail(
-            "windows-soak requires a native Windows build host and target",
-        ).step);
-        const windows_storage_fault = b.step(
-            "windows-storage-fault",
-            "Run Windows storage migration/write interruption recovery tests",
-        );
-        windows_storage_fault.dependOn(&b.addFail(
-            "windows-storage-fault requires a native Windows build host and target",
-        ).step);
-        const windows_management_integration = b.step(
-            "windows-management-integration",
-            "Run Windows authenticated torrent-policy management tests",
-        );
-        windows_management_integration.dependOn(&b.addFail(
-            "windows-management-integration requires a native Windows build host and target",
-        ).step);
-    }
-
-    const posix_integration = b.step(
-        "posix-integration",
-        "Run live POSIX TCP/UDP/socket-mode/lifecycle integration tests",
-    );
-    const posix_overload = b.step(
-        "posix-overload",
-        "Run bounded POSIX slow-client/UDP/reload/shutdown overload stress",
-    );
-    const posix_http3 = b.step(
-        "posix-http3",
-        "Run HTTP/3 (QUIC) + post-quantum TLS integration tests (needs curl with HTTP3)",
-    );
-    const posix_tls = b.step(
-        "posix-tls",
-        "Run POSIX native TLS 1.2/1.3 interoperability tests",
-    );
-    const posix_remote_management = b.step(
-        "posix-remote-management",
-        "Run POSIX TLS-only remote management integration tests",
-    );
-    if (builtin.os.tag != .windows and target.result.os.tag == builtin.os.tag) {
-        const integration = b.addSystemCommand(&.{
-            "python3",
-        });
-        integration.addFileArg(b.path("tests/posix_integration.py"));
-        integration.addArg("--executable");
-        integration.addArtifactArg(test_driver);
-        posix_integration.dependOn(&integration.step);
-
-        const remote_management = b.addSystemCommand(&.{
-            "python3",
-        });
-        remote_management.addFileArg(b.path(
-            "tests/posix_remote_management.py",
-        ));
-        remote_management.addArg("--executable");
-        remote_management.addArtifactArg(test_driver);
-        posix_remote_management.dependOn(&remote_management.step);
-        posix_integration.dependOn(&remote_management.step);
-
-        const operations = b.addSystemCommand(&.{"python3"});
-        operations.addFileArg(b.path("tests/management_operations.py"));
-        operations.addArg("--executable");
-        operations.addArtifactArg(test_driver);
-        posix_integration.dependOn(&operations.step);
-
-        const overload = b.addSystemCommand(&.{
-            "python3",
-        });
-        overload.addFileArg(b.path("tests/posix_overload.py"));
-        overload.addArg("--executable");
-        overload.addArtifactArg(test_driver);
-        overload.addArg("--loadgen");
-        overload.addArtifactArg(loadgen);
-        posix_overload.dependOn(&overload.step);
-
-        const tls_integration = b.addSystemCommand(&.{
-            "python3",
-        });
-        tls_integration.addFileArg(b.path("tests/posix_tls_integration.py"));
-        tls_integration.addArg("--executable");
-        tls_integration.addArtifactArg(test_driver);
-        posix_tls.dependOn(&tls_integration.step);
-        const tls13_integration = b.addSystemCommand(&.{
-            "python3",
-        });
-        tls13_integration.addFileArg(b.path(
-            "tests/posix_tls_integration.py",
-        ));
-        tls13_integration.addArg("--executable");
-        tls13_integration.addArtifactArg(test_driver);
-        tls13_integration.addArgs(&.{
-            "--port",
-            "16970",
-            "--admin-port",
-            "19091",
-            "--minimum-version",
-            "tls1_3",
-        });
-        posix_tls.dependOn(&tls13_integration.step);
-        if (http3) {
-            const http3_integration = b.addSystemCommand(&.{"python3"});
-            http3_integration.addFileArg(b.path("tests/posix_http3.py"));
-            http3_integration.addArg("--executable");
-            http3_integration.addArtifactArg(test_driver);
-            posix_http3.dependOn(&http3_integration.step);
-        } else {
-            posix_http3.dependOn(&b.addFail("posix-http3 requires -Dhttp3=true").step);
-        }
-
-        const storage_fault = b.addSystemCommand(&.{
-            "python3",
-        });
-        storage_fault.addFileArg(b.path("tests/posix_storage_fault.py"));
-        storage_fault.addArg("--executable");
-        storage_fault.addArtifactArg(test_driver);
-        storage_fault.addArg("--helper");
-        storage_fault.addArtifactArg(storage_fault_helper);
-        const posix_storage_fault = b.step(
-            "posix-storage-fault",
-            "Run POSIX storage migration/write interruption recovery tests",
-        );
-        posix_storage_fault.dependOn(&storage_fault.step);
-    } else {
-        posix_integration.dependOn(&b.addFail(
-            "posix-integration requires a native POSIX build host and target",
-        ).step);
-        posix_overload.dependOn(&b.addFail(
-            "posix-overload requires a native POSIX build host and target",
-        ).step);
-        posix_http3.dependOn(&b.addFail(
-            "posix-http3 requires a native POSIX build host and target",
-        ).step);
-        posix_tls.dependOn(&b.addFail(
-            "posix-tls requires a native POSIX build host and target",
-        ).step);
-        posix_remote_management.dependOn(&b.addFail(
-            "posix-remote-management requires a native POSIX build host and target",
-        ).step);
-        const posix_storage_fault = b.step(
-            "posix-storage-fault",
-            "Run POSIX storage migration/write interruption recovery tests",
-        );
-        posix_storage_fault.dependOn(&b.addFail(
-            "posix-storage-fault requires a native POSIX build host and target",
-        ).step);
-    }
+    addIntegrationSteps(b, .{
+        .target = target,
+        .optimize = optimize,
+        .http3 = http3,
+        .webui = webui and profile == .standalone,
+        .driver = test_driver,
+        .tracker = exe,
+        .loadgen = loadgen,
+        .storage_fault = storage_fault_helper,
+        .check = check_step,
+        .unit_tests = test_step,
+    });
 }
 
 fn addProfileBuildSteps(
@@ -723,7 +439,7 @@ fn addProfileBuildSteps(
 }
 
 /// libmdbx 0.14.4 (Apache-2.0), the embedded control-plane store.
-/// See docs/storage.md and tools/verify_vendor.py for provenance.
+/// See docs/storage.md and tools/verify_vendor.zig for provenance.
 fn addStorage(
     b: *std.Build,
     module: *std.Build.Module,
@@ -1380,4 +1096,167 @@ fn addAssetArgs(b: *std.Build, run: *std.Build.Step.Run) void {
     run.addFileArg(b.path("src/admin/index.html"));
     run.addFileArg(b.path("src/admin/app.css"));
     run.addFileArg(b.path("src/admin/app.bundle"));
+}
+
+// ---------------------------------------------------------------------------
+// Integration suites, live benchmarks and vendor verification
+// (docs/testing.md). The harnesses are Zig; optional external programs
+// (curl, openssl, transmission, node) are probed at run time and the tests
+// that need them skip cleanly when they are absent.
+
+const IntegrationInputs = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    http3: bool,
+    webui: bool,
+    driver: *std.Build.Step.Compile,
+    tracker: *std.Build.Step.Compile,
+    loadgen: *std.Build.Step.Compile,
+    storage_fault: *std.Build.Step.Compile,
+    check: *std.Build.Step,
+    unit_tests: *std.Build.Step,
+};
+
+fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
+    const options = b.addOptions();
+    options.addOptionPath("driver", in.driver.getEmittedBin());
+    options.addOptionPath("tracker", in.tracker.getEmittedBin());
+    options.addOptionPath("loadgen", in.loadgen.getEmittedBin());
+    options.addOptionPath("storage_fault", in.storage_fault.getEmittedBin());
+    options.addOptionPathUntracked("source_root", b.path("."));
+    options.addOption(bool, "http3", in.http3);
+    options.addOption(bool, "webui", in.webui);
+    // Force the UDP receive path for every tracker the harness starts, so CI
+    // can run the UDP cases once per backend (ZOT_UDP_IO_BACKEND and
+    // ZOT_UDP_SOCKET_MODE override these at run time).
+    options.addOption([]const u8, "udp_io_backend", b.option([]const u8, "udp-io-backend", "Integration tests: udp.io_backend for every tracker (auto, uring, mmsg, ...)") orelse "");
+    options.addOption([]const u8, "udp_socket_mode", b.option([]const u8, "udp-socket-mode", "Integration tests: udp.socket_mode for every tracker (auto, shared, reuseport)") orelse "");
+    const harness = b.createModule(.{
+        .root_source_file = b.path("tests/integration/harness.zig"),
+        .target = in.target,
+        .optimize = in.optimize,
+        .imports = &.{.{ .name = "integration_options", .module = options.createModule() }},
+    });
+
+    // The suites spawn the tracker, so they only run on a native target;
+    // `check` still compiles them for any target.
+    const native = in.target.query.isNative();
+    const suites = [_]struct { step: []const u8, root: []const u8, description: []const u8 }{
+        .{
+            .step = "integration",
+            .root = "tests/integration/integration.zig",
+            .description = "Run the end-to-end tracker, management API, remote management and shutdown suite",
+        },
+        .{
+            .step = "integration-tls",
+            .root = "tests/integration/tls.zig",
+            .description = "Run the TLS tracker listener suite (version floors, ALPN, reload)",
+        },
+        .{
+            .step = "integration-http3",
+            .root = "tests/integration/http3.zig",
+            .description = "Run the HTTP/3 suite (skips without curl HTTP/3 support or a -Dhttp3 build)",
+        },
+        .{
+            .step = "storage-fault",
+            .root = "tests/integration/storage_fault.zig",
+            .description = "Run storage migration/write interruption recovery tests",
+        },
+        .{
+            .step = "overload",
+            .root = "tests/integration/overload.zig",
+            .description = "Run the bounded overload, soak, RSS and shutdown stress suite",
+        },
+        .{
+            .step = "webui-e2e",
+            .root = "tests/integration/webui_e2e.zig",
+            .description = "Run the Playwright browser test against a live tracker (skips without ZOT_BROWSER)",
+        },
+        .{
+            .step = "interop-transmission",
+            .root = "tests/integration/transmission.zig",
+            .description = "Run the Transmission HTTP/UDP interoperability test (skips without transmission)",
+        },
+    };
+    const filters = b.option([]const []const u8, "test-filter", "Run only integration tests whose names contain this text") orelse &.{};
+    for (suites) |suite| {
+        const tests = b.addTest(.{
+            .name = b.fmt("{s}-tests", .{suite.step}),
+            .filters = filters,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(suite.root),
+                .target = in.target,
+                .optimize = in.optimize,
+                .imports = &.{.{ .name = "harness", .module = harness }},
+            }),
+        });
+        in.check.dependOn(&tests.step);
+        const step = b.step(suite.step, suite.description);
+        if (native) {
+            const run = b.addRunArtifact(tests);
+            run.has_side_effects = true;
+            step.dependOn(&run.step);
+        } else {
+            step.dependOn(&b.addFail(b.fmt("{s} spawns the tracker and needs a native target", .{suite.step})).step);
+        }
+    }
+
+    // Live benchmarks against spawned processes (bench/README.md). Build
+    // with -Doptimize=fast for meaningful numbers.
+    const live_bench = b.addExecutable(.{
+        .name = "zopentracker-live-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/live.zig"),
+            .target = in.target,
+            .optimize = in.optimize,
+            .imports = &.{.{ .name = "harness", .module = harness }},
+        }),
+    });
+    in.check.dependOn(&live_bench.step);
+    const live_benches = [_]struct { step: []const u8, command: []const u8, description: []const u8 }{
+        .{ .step = "bench-compare-udp", .command = "compare-udp", .description = "Compare UDP announce throughput with C opentracker (-- --c PATH)" },
+        .{ .step = "bench-compare-http", .command = "compare-http", .description = "Compare HTTP announce throughput with C opentracker using wrk (-- --c PATH)" },
+        .{ .step = "bench-private-accounting", .command = "private-accounting", .description = "Measure live private UDP announce and durable accounting throughput" },
+        .{ .step = "bench-remote-management", .command = "remote-management", .description = "Measure remote-management TLS latency and connection RSS" },
+        .{ .step = "bench-udp-batch", .command = "udp-batch", .description = "Compare UDP receive batch sizes 1 and 8 in alternating runs" },
+        .{ .step = "bench-udp-scaling", .command = "udp-scaling", .description = "Measure aggregate UDP announce rate over N clients and W workers" },
+    };
+    for (live_benches) |bench| {
+        const run = b.addRunArtifact(live_bench);
+        run.has_side_effects = true;
+        run.addArg(bench.command);
+        run.addPassthruArgs();
+        const step = b.step(bench.step, bench.description);
+        if (native) {
+            step.dependOn(&run.step);
+        } else {
+            step.dependOn(&b.addFail(b.fmt("{s} needs a native target", .{bench.step})).step);
+        }
+    }
+
+    // Offline provenance check of vendor/ against pinned upstream archives:
+    // `zig build verify-vendor -- ARCHIVE_DIR [--install]`.
+    const verify_vendor = b.addExecutable(.{
+        .name = "zopentracker-verify-vendor",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/verify_vendor.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    in.check.dependOn(&verify_vendor.step);
+    const verify_run = b.addRunArtifact(verify_vendor);
+    verify_run.has_side_effects = true;
+    verify_run.addArg("--vendor");
+    verify_run.addDirectoryArg2(b.path("vendor"), .{ .make_absolute = true });
+    verify_run.addPassthruArgs();
+
+    // The harness's own unit tests (pattern matcher, parsers, bzip2).
+    for ([_]*std.Build.Module{ harness, live_bench.root_module, verify_vendor.root_module }) |module| {
+        const unit = b.addTest(.{ .root_module = module });
+        in.check.dependOn(&unit.step);
+        if (native or module == verify_vendor.root_module) in.unit_tests.dependOn(&b.addRunArtifact(unit).step);
+    }
+    b.step("verify-vendor", "Verify vendor/ against pinned upstream archives (-- ARCHIVE_DIR [--install])")
+        .dependOn(&verify_run.step);
 }

@@ -48,16 +48,12 @@ admission cost when the canonical source-prefix gate or an announce worker's
 SPSC queue is saturated. It does not open sockets and is not evidence of
 end-to-end announce latency, probe latency, or process RSS.
 
-For a complete live private UDP request path, build the fixture harness
-(`zig build install-test-driver install-loadgen install-storage-fault-helper -Doptimize=fast`; it serves
-the same tracker and also bootstraps data directories) and load generator in
-`ReleaseFast`, then run:
+The live benchmarks in `bench/live.zig` build the tracker, the fixture driver
+and the load generator, then start them in a temporary directory. Use
+`-Doptimize=fast`. For the complete private UDP request path, run:
 
 ```text
-python bench/private_accounting_udp.py \
-  --tracker zig-out/bin/zopentracker-test-driver \
-  --loadgen zig-out/bin/zopentracker-loadgen \
-  --storage-helper zig-out/bin/zopentracker-storage-fault
+zig build bench-private-accounting -Doptimize=fast
 ```
 
 The harness creates an isolated database, private user/passkey/group
@@ -65,14 +61,10 @@ and torrent, performs a stable-peer warm-up, then reports accepted and
 durably-drained rates plus announce latency buckets. It fails if any tracker
 error, timeout, accounting loss incident, or incomplete durable drain occurs.
 
-For remote-management TLS and memory qualification on Linux, use a native
-`ReleaseFast` executable:
+For remote-management TLS and memory qualification on Linux:
 
 ```text
-python3 bench/remote_management.py \
-  --tracker zig-out/bin/zopentracker-test-driver \
-  --requests 500 \
-  --connections 32
+zig build bench-remote-management -Doptimize=fast -- --requests 500 --connections 32
 ```
 
 This harness measures TLS handshake and authenticated health-request latency
@@ -81,3 +73,23 @@ median idle RSS and the process-level upper-bound RSS increase while every
 configured remote-management connection slot is occupied by a fully
 negotiated TLS session. The local authenticated management listener must
 remain responsive during saturation.
+
+The other live benchmarks are:
+
+```text
+zig build bench-udp-batch -Doptimize=fast
+zig build bench-udp-scaling -Doptimize=fast -- \
+  --server-cpus 0-3 --client-cpus 8-15 --clients 8 --workers 4
+zig build bench-compare-udp -Doptimize=fast -- --c /path/to/opentracker
+zig build bench-compare-http -Doptimize=fast -- --c /path/to/opentracker
+```
+
+`bench-udp-scaling` pins the server and the clients to the given CPUs (Linux)
+and reports the summed announce rate. `--mode`, `--backend`, `--batch`,
+`--sockets` and `--sources` select the UDP path and the number of flows. The
+comparisons need a C opentracker you built yourself; the HTTP one also needs
+`wrk`.
+
+Reports under `results/` before 2026-12 name the Python and PowerShell scripts
+they were made with. [docs/testing.md](../docs/testing.md) maps each one to its
+replacement.

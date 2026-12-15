@@ -354,14 +354,15 @@ equivalents), so dual-stack and IPv6-only modes behave as they do on TCP.
 
 ## Verification
 
-* `zig build posix-http3` runs [tests/posix_http3.py](../tests/posix_http3.py).
+* `zig build integration-http3` runs
+  [tests/integration/http3.zig](../tests/integration/http3.zig).
   It checks HTTP/3 announce, scrape and 404 parity with HTTPS, takes the
   peer address from the UDP path, checks Alt-Svc on HTTPS, checks the
   X25519MLKEM768 group on QUIC (curl) and TCP (`openssl s_client`) plus the
   X25519 and TLS 1.2 fallbacks, and runs the busy-port start-up fallback and
   the configuration disable. It uses the system `curl` (HTTP3 feature
   required) and `openssl`. Nothing is downloaded.
-* `zig build posix-tls` still covers TLS 1.2/1.3 interoperability, ALPN,
+* `zig build integration-tls` covers TLS 1.2/1.3 interoperability, ALPN,
   concurrent handshakes and saturation isolation on the chosen backend.
 
 ## Post-quantum on portable builds

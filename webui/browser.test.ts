@@ -1,4 +1,4 @@
-// Run through tests/web_ui.py with ZOT_BROWSER pointing to a Chromium executable.
+// Run through `zig build webui-e2e` with ZOT_BROWSER pointing to a Chromium executable.
 import { chromium } from "playwright-core";
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
