@@ -210,11 +210,11 @@ jobs:
         include:
           # Linux x86_64/aarch64 "standard" is the native OpenSSL build above.
           - target: x86_64-linux-musl
-            variants: minimal
+            variants: standard minimal
           - target: x86_64-linux-gnu
             variants: embedded
           - target: aarch64-linux-musl
-            variants: minimal
+            variants: standard minimal
           - target: aarch64-linux-gnu
             variants: embedded
           - target: riscv64-linux-musl

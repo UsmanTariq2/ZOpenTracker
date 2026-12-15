@@ -70,8 +70,13 @@ It is made for:
 
 ## Quick start
 
-You need [Zig](https://ziglang.org/download/) 0.17.1. These commands are for
-Linux x86_64:
+**Download** a build from the
+[latest release](https://github.com/UsmanTariq2/ZOpenTracker/releases/latest),
+unpack it and run `bin/zopentracker`. The release notes say which file suits
+your system; the `linux-musl-standard` files run on most Linux distributions.
+
+**Or build it yourself** with [Zig](https://ziglang.org/download/) 0.17.1.
+These commands are for Linux x86_64:
 
 ```sh
 git clone https://github.com/UsmanTariq2/ZOpenTracker.git
@@ -127,7 +132,9 @@ certificates and remote administration.
 ## Performance
 
 All figures are from one desktop machine: AMD Ryzen 7 9700X (8 cores, 16
-threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1.
+threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1. They come from builds optimized
+for speed on that CPU. The release downloads run on any CPU of their type and
+keep extra safety checks on, so they may be slower.
 
 **UDP announces, end to end over loopback**, default I/O settings, median of
 six runs:
@@ -255,9 +262,10 @@ counted). A fully static Mbed TLS build is 1.51 MB.
 | Platform | TLS and HTTP/3 | Status |
 | --- | --- | --- |
 | Linux x86_64 | OpenSSL 4 with HTTP/3, or Mbed TLS | Developed, tested and measured here |
-| Linux aarch64 | OpenSSL 4 with HTTP/3, or Mbed TLS | Build target |
+| Linux aarch64 | OpenSSL 4 with HTTP/3, or Mbed TLS | Automated tests pass with OpenSSL 4 |
 | Linux riscv64 | Mbed TLS, no HTTP/3 | Build target |
-| Windows x86_64, aarch64 | Mbed TLS, no HTTP/3 | Build target: Windows 11 24H2 or Server 2025 |
+| Windows x86_64 | Mbed TLS, no HTTP/3 | Automated tests pass on Server 2025. Needs Windows 11 24H2 or Server 2025 |
+| Windows aarch64 | Mbed TLS, no HTTP/3 | Build target |
 | macOS, FreeBSD, 32-bit systems | – | Not supported |
 
 "Build target" means the project builds for that platform. Test it yourself
@@ -319,9 +327,8 @@ Run the complete examples with `zig build example-host` and
 
 ## Status and limits
 
-- The current version is 0.3.0. It has no tagged release yet, so build from
-  source. Until 1.0, minor versions may contain breaking changes. See the
-  [changelog](CHANGELOG.md).
+- The current version is 0.3.0, the first published release. Until 1.0, minor
+  versions may contain breaking changes. See the [changelog](CHANGELOG.md).
 - Databases from older SQLite builds are refused and cannot be imported. Start
   with a new data directory.
 - Live peers are not saved. After a restart, clients reappear as they

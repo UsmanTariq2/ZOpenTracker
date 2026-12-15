@@ -12,9 +12,57 @@ release version.
 
 ## [Unreleased]
 
-The next release is 0.3.0. It contains breaking changes (storage engine,
-removed CLI), so existing 0.2 deployments must re-initialise their data
-directory.
+## [0.3.0] - 2026-12-16
+
+The first published release of ZOpenTracker, a modern, lightweight BitTorrent
+tracker for public trackers, private communities and programs that embed one.
+It is one small program with a browser console and no database server.
+
+### Highlights
+
+- **Fast.** 1.89 million UDP announces per second with 8 workers on an 8-core
+  desktop. That is over loopback, with no peer lists in the replies.
+- **Small.** 327 bytes of memory per peer, measured with 1 million peers. One
+  server is estimated to hold 20 million peers in about 6.5 GB.
+- **Modern protocols.** HTTPS with TLS 1.3, UDP, IPv4 and IPv6. The Linux
+  builds for OpenSSL 4 add HTTP/3 and post-quantum key exchange.
+- **Private tracking.** Passkeys, upload and download accounting, ratio and
+  hit-and-run rules.
+- **Easy to run.** A browser console, a JSON API and Prometheus metrics.
+- **Embeddable.** Run the full service inside a Zig or C program.
+
+The [README](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.3.0/README.md)
+explains how these numbers were obtained. They come from the speed-optimized
+build (`zig build release-fast`). The downloads below keep extra safety checks
+on and may be slower; their speed has not been measured.
+
+### Which file to download
+
+| System | File |
+| --- | --- |
+| Linux, most distributions | `x86_64-linux-musl-standard` or `aarch64-linux-musl-standard` |
+| Linux with OpenSSL 4, such as Fedora 45 (adds HTTP/3 and post-quantum TLS) | `x86_64-linux-gnu-standard` or `aarch64-linux-gnu-standard` |
+| Linux on RISC-V | `riscv64-linux-musl-standard` |
+| Windows 11 24H2 or Server 2025 | `x86_64-windows-gnu-standard` or `aarch64-windows-gnu-standard` |
+| Smallest build, without the console, TLS 1.3 only | the `minimal` file for your system |
+| Library and C header for embedding | the `embedded` file for your system |
+
+Unpack it and run `bin/zopentracker` from the directory where it should keep
+its data. [Getting started](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.3.0/docs/getting-started.md)
+covers the rest.
+
+### Before you use it
+
+- **Databases from 0.2 cannot be imported.** SQLite files are refused and left
+  untouched. Start with a new data directory.
+- **Large public trackers** must raise `rate_limits.max_prefixes`. The default
+  allows 100,000 source networks at a time.
+- **Keep disk space free and make backups.** libmdbx 0.14.5, not yet released,
+  lists a fix for failed disk writes being reported as success. The code in
+  question appears to be in the bundled 0.14.4 as well.
+- **Not tested yet:** real network cards, Docker and Kubernetes, and the
+  Transmission client. The RISC-V and Windows ARM64 builds compile, but their
+  test results are not recorded yet.
 
 ### Added
 
@@ -42,9 +90,7 @@ directory.
   (C).
 - GitHub Actions workflows: CI for x86_64, aarch64 and riscv64 Linux and
   x86_64 and aarch64 Windows, a nightly run, and a tag-driven release with
-  SHA-256 checksums and build provenance. CI has run on GitHub since
-  2026-12-15; see the [Actions page](https://github.com/UsmanTariq2/ZOpenTracker/actions)
-  for results.
+  SHA-256 checksums and build provenance.
 - Workload, store, UDP and accounting benchmarks.
 - UDP settings: `udp.io_backend` (`auto`, `uring`, `mmsg`, `blocking`),
   `udp.socket_mode` (`auto`, `shared`, `reuseport`), a connect limit per
@@ -146,6 +192,7 @@ directory.
 
 - Public BEP 41 UDP announces using the canonical `/announce` URLData.
 
-[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.1.0
+[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.3.0
+[0.2.0]: https://github.com/UsmanTariq2/ZOpenTracker/compare/88772c3...d9ff63d
+[0.1.0]: https://github.com/UsmanTariq2/ZOpenTracker/tree/88772c3

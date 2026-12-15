@@ -30,8 +30,8 @@ branch's own. [Variants](#variants) lists what the variants contain.
 | --- | --- |
 | `x86_64-linux-gnu` | `standard` (OpenSSL 4, HTTP/3), `embedded` |
 | `aarch64-linux-gnu` | `standard` (OpenSSL 4, HTTP/3), `embedded` |
-| `x86_64-linux-musl` | `minimal` |
-| `aarch64-linux-musl` | `minimal` |
+| `x86_64-linux-musl` | `standard`, `minimal` |
+| `aarch64-linux-musl` | `standard`, `minimal` |
 | `riscv64-linux-musl` | `standard`, `minimal` |
 | `riscv64-linux-gnu` | `embedded` |
 | `x86_64-windows-gnu` | `standard`, `minimal`, `embedded` |
@@ -245,7 +245,8 @@ In the first CI runs, from 2026-12-15:
 - **Passed:** lint, all 8 platform builds in the `cross` job (Linux and
   Windows), and the native Linux x86_64 job.
 - **Failed on the first runs:** the static Linux, Windows x86_64 and Linux
-  ARM64 jobs. Fixes were pushed afterwards.
+  ARM64 jobs.
+- **All 13 jobs passed** at commit 1b7eb7f, the last code change before 0.3.0.
 
 This is a record of those runs, not the current state. See the
 [Actions page](https://github.com/UsmanTariq2/ZOpenTracker/actions) for that.
