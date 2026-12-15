@@ -134,3 +134,13 @@ notices come from its pthread header and mutex implementation.
  * OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 ```
+
+## nghttp3 1.19.0 and system OpenSSL
+
+The optional HTTP/3 transport builds the library sources and public headers
+from [nghttp3 1.19.0](https://github.com/ngtcp2/nghttp3/releases/tag/v1.19.0)
+under the [MIT license](vendor/nghttp3-1.19.0/COPYING).
+The upstream archive `nghttp3-1.19.0.tar.xz` has SHA-256
+`228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155`.
+The transport links the system [OpenSSL](https://openssl-library.org/)
+libraries under [Apache 2.0](https://github.com/openssl/openssl/blob/master/LICENSE.txt).
