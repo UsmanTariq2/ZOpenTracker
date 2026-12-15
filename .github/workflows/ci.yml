@@ -43,7 +43,7 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$archive"
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
-          # shellcheck is preinstalled on Ubuntu runners and checks run: blocks.
+          # actionlint runs the runner's preinstalled shellcheck on run: blocks.
           "$RUNNER_TEMP/actionlint" -color
       - name: zig fmt
         run: zig fmt --check build.zig build.zig.zon src bench examples tools tests
