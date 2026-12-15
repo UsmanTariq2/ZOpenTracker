@@ -83,6 +83,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    allowSystemOpenSsl(exe, tls_backend);
     if (profile == .standalone) b.installArtifact(exe);
     addProfileBuildSteps(b, target, http3, tls_backend, webui);
     const embedded_test = addEmbeddedSteps(b, target, optimize, http3, tls_backend, profile, exe, webui, strip);
@@ -280,6 +281,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    allowSystemOpenSsl(storage_fault_helper, tls_backend);
     const install_storage_fault_helper = b.addInstallArtifact(
         storage_fault_helper,
         .{},
@@ -291,6 +293,7 @@ pub fn build(b: *std.Build) void {
     install_storage_fault_step.dependOn(&install_storage_fault_helper.step);
 
     const mod_tests = b.addTest(.{ .root_module = mod });
+    allowSystemOpenSsl(mod_tests, tls_backend);
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const test_step = b.step("test", "Run all unit and property tests");
     test_step.dependOn(&run_mod_tests.step);
@@ -344,6 +347,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zopentracker", .module = mod }},
         }),
     });
+    allowSystemOpenSsl(test_driver, tls_backend);
     const install_driver = b.step("install-test-driver", "Install the offline integration fixture harness");
     install_driver.dependOn(&b.addInstallArtifact(test_driver, .{}).step);
     addIntegrationSteps(b, .{
@@ -418,6 +422,7 @@ fn addProfileBuildSteps(
                 },
             }),
         });
+        allowSystemOpenSsl(profile_exe, tls_backend);
         const destination = if (profile.optimize == .debug)
             b.fmt("debug/{s}/bin", .{target_directory})
         else
@@ -577,6 +582,16 @@ fn addOpenSslTls(
     module.linkSystemLibrary("pthread", .{});
     module.linkSystemLibrary("ssl", .{});
     module.linkSystemLibrary("crypto", .{});
+}
+
+/// Every executable and test that links system OpenSSL needs this. Zig links
+/// against glibc stubs for the version it detects. On Fedora ARM64 it finds no
+/// libc.so.6 next to /lib/ld-linux-aarch64.so.1 and assumes 2.31, so libssl's
+/// references to newer glibc symbols look undefined. The real glibc resolves
+/// them at run time. Undefined symbols in our own objects stay errors.
+fn allowSystemOpenSsl(artifact: *std.Build.Step.Compile, backend: TlsBackend) void {
+    if (backend == .openssl and artifact.rootModuleTarget().os.tag == .linux)
+        artifact.linker_allow_shlib_undefined = true;
 }
 
 fn addMbedTls(
@@ -1033,6 +1048,7 @@ fn addEmbeddedSteps(
             .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
         }),
     });
+    allowSystemOpenSsl(host_example, tls_backend);
     const run_host = b.addRunArtifact(host_example);
     const host_step = b.step(
         "example-host",
@@ -1059,6 +1075,7 @@ fn addEmbeddedSteps(
         }),
     });
     c_example.root_module.linkLibrary(library);
+    allowSystemOpenSsl(c_example, tls_backend);
 
     // Prove the embedded artifacts carry no WebUI bytes while the standalone
     // executable (built with -Dwebui, the default) still does.

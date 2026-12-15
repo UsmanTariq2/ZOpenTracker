@@ -25,7 +25,7 @@ the user-facing summary.
 | Zig | 0.17.1, exactly | Pinned in every workflow (`ZIG_VERSION`) and in build.zig.zon `minimum_zig_version` |
 | Linux kernel | 7.3+ recommended (the target), not a hard minimum | UDP defaults to `recvmmsg`/`sendmmsg`. The opt-in io_uring backend probes features, not the kernel version, and refuses to start when io_uring is missing or blocked (seccomp in Docker/Kubernetes, `kernel.io_uring_disabled`). 6.x kernels are expected to work, but are untested and not the support target. Releases target x86_64, aarch64, riscv64 |
 | OpenSSL (native Linux `standard`) | 4.0 | Server-side QUIC for HTTP/3 and the X25519MLKEM768 hybrid group. `hasQuicTls` in build.zig requires `pkg-config --atleast-version=4.0.0 openssl` |
-| glibc (native Linux `standard`) | 2.38 | Highest symbol version the binary imports; in practice any distribution with OpenSSL 4 |
+| glibc (native Linux `standard`) | 2.38 | Highest symbol version the binary imports; in practice any distribution with OpenSSL 4. On Fedora arm64 Zig does not find the system glibc and links as for 2.31, so build.zig lets system OpenSSL's newer glibc symbols resolve at run time |
 | Mbed TLS | 4.3.0, vendored | Static builds; classical key exchange only |
 | Windows | Windows 11 24H2 / Server 2025 | x86_64 and aarch64 (`windows-2025`, `windows-11-arm` runners) |
 | macOS | Not supported | Compile-only canary in nightly |
