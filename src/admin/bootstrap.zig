@@ -1,7 +1,6 @@
 const std = @import("std");
 const policy = @import("../core/policy.zig");
 const control_store = @import("../storage/control_store.zig");
-const schema = @import("../storage/schema.zig");
 
 pub const Options = struct {
     data_dir: []const u8,
@@ -57,6 +56,7 @@ pub fn initialize(
     var store = try control_store.ControlStore.initialize(
         allocator,
         database_path,
+        now,
     );
     defer store.close();
     const admin_id = try store.createFirstAdmin(
@@ -106,9 +106,12 @@ pub fn migrate(
         &.{ data_dir, "zopentracker.db" },
     );
     defer allocator.free(database_path);
-    var store = try control_store.ControlStore.migrateExisting(
+    // Writable opens migrate on open; `migrate` additionally completes an
+    // initialization that crashed before its first commit (docs/storage.md).
+    var store = try control_store.ControlStore.migrate(
         allocator,
         database_path,
+        0,
     );
     defer store.close();
     try store.integrityCheck(allocator);
@@ -261,7 +264,7 @@ test "initialization creates TLS-default database and rejects reuse" {
         1234,
     );
     try std.testing.expectEqual(@as(i64, 1), result.admin_id);
-    try std.testing.expectEqual(schema.current_version, try check(
+    try std.testing.expectEqual(@as(i64, control_store.current_format), try check(
         std.testing.allocator,
         path,
     ));

@@ -4,11 +4,14 @@ const reachability = @import("../reachability.zig");
 const policy = @import("../core/policy.zig");
 const control_store = @import("../storage/control_store.zig");
 const accounting_arithmetic = @import("../accounting/arithmetic.zig");
+const model = control_store.model;
+const Tx = control_store.Tx;
 
 const paging = @import("page.zig");
 
-/// Step one extra row before returning a continuation. Never retain a pointer
-/// to SQLite text after the next step, and reserve space for a full final row.
+/// Keyset pagination over a typed scan. Rows are admitted one at a time;
+/// one extra row is examined before a continuation is emitted, and space
+/// is reserved for a full final row.
 const PageRows = struct {
     left: u8,
     last_id: i64 = 0,
@@ -16,29 +19,43 @@ const PageRows = struct {
     key_len: usize = 0,
     more: bool = false,
 
-    fn init(query: *control_store.Statement, page: paging.Page, order: enum { ascending, descending, settings }) !PageRows {
-        switch (order) {
-            .ascending => try query.bindInt(1, page.id orelse 0),
-            .descending => try query.bindInt(1, if (page.id) |id| id - 1 else std.math.maxInt(i64)),
-            .settings => try query.bindText(1, page.key),
-        }
-        try query.bindInt(2, @as(i64, page.limit) + 1);
+    fn init(page: paging.Page) PageRows {
         return .{ .left = page.limit };
     }
 
-    fn next(self: *PageRows, query: *control_store.Statement, writer: *std.Io.Writer, comptime settings: bool) !bool {
-        if (try query.step() != .row) return false;
-        if (self.left == 0 or ((self.last_id != 0 or self.key_len != 0) and writer.unusedCapacityLen() < 4096)) {
+    /// First id (inclusive) of an ascending scan.
+    fn ascendingStart(page: paging.Page) i64 {
+        return (page.id orelse 0) +| 1;
+    }
+
+    /// First id (inclusive) of a descending scan.
+    fn descendingStart(page: paging.Page) i64 {
+        return if (page.id) |id| id - 1 else std.math.maxInt(i64);
+    }
+
+    fn admitted(self: *PageRows, writer: *std.Io.Writer) bool {
+        if (self.left == 0 or ((self.last_id != 0 or self.key_len != 0) and
+            writer.unusedCapacityLen() < 4096))
+        {
             self.more = true;
             return false;
         }
         self.left -= 1;
-        if (settings) {
-            const key = try query.columnText(0);
-            if (key.len > self.last_key.len) return error.InvalidSetting;
-            @memcpy(self.last_key[0..key.len], key);
-            self.key_len = key.len;
-        } else self.last_id = query.columnInt(0);
+        return true;
+    }
+
+    /// Returns false (and marks a continuation) when the page is full.
+    fn admit(self: *PageRows, writer: *std.Io.Writer, id: i64) bool {
+        if (!self.admitted(writer)) return false;
+        self.last_id = id;
+        return true;
+    }
+
+    fn admitKey(self: *PageRows, writer: *std.Io.Writer, key: []const u8) !bool {
+        if (!self.admitted(writer)) return false;
+        if (key.len > self.last_key.len) return error.InvalidSetting;
+        @memcpy(self.last_key[0..key.len], key);
+        self.key_len = key.len;
         return true;
     }
 
@@ -55,6 +72,28 @@ const PageRows = struct {
     }
 };
 
+fn writeOptionalInt(writer: *std.Io.Writer, value: ?i64) !void {
+    if (value) |inner| try writer.print("{d}", .{inner}) else try writer.writeAll("null");
+}
+
+fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
+    if (value) |inner|
+        try std.json.Stringify.value(inner, .{}, writer)
+    else
+        try writer.writeAll("null");
+}
+
+fn writeString(writer: *std.Io.Writer, value: []const u8) !void {
+    try std.json.Stringify.value(value, .{}, writer);
+}
+
+fn nonNegative(value: i64) !u64 {
+    return std.math.cast(u64, value) orelse error.InvalidStoredValue;
+}
+
+fn toStored(value: u64) !i64 {
+    return std.math.cast(i64, value) orelse error.ValueOutOfRange;
+}
 pub const AdminPrincipal = struct {
     admin_id: i64,
     token_id: i64,
@@ -123,10 +162,10 @@ pub const CredentialChannel = enum {
     http,
     udp,
 
-    fn scope(self: CredentialChannel) []const u8 {
+    fn scope(self: CredentialChannel) model.CredentialScope {
         return switch (self) {
-            .http => "http_tracker",
-            .udp => "udp_tracker",
+            .http => .http_tracker,
+            .udp => .udp_tracker,
         };
     }
 };
@@ -202,14 +241,7 @@ pub const HeuristicEvaluation = struct {
     generation: ?u64,
 };
 
-const HeuristicLevel = enum {
-    observe,
-    warn,
-    throttle,
-    hold_credit,
-    quarantine,
-    restrict_leech,
-};
+const HeuristicLevel = model.HeuristicLevel;
 
 pub const HeuristicResponsePolicy = struct {
     enabled: bool,
@@ -287,26 +319,19 @@ pub const Service = struct {
 
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT a.id, t.id, a.name " ++
-                "FROM admin_tokens t JOIN admins a ON a.id=t.admin_id " ++
-                "WHERE t.digest=?1 AND a.enabled=1 " ++
-                "AND t.revoked_at IS NULL " ++
-                "AND (t.expires_at IS NULL OR t.expires_at>?2);",
-        );
-        defer query.finalize();
-        try query.bindBlob(1, &digest);
-        try query.bindInt(2, now);
-        if (try query.step() != .row) return null;
-        const name = try query.columnText(2);
-        if (name.len == 0 or name.len > 128) return error.InvalidAdminRecord;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const token = try model.AdminTokens.getUnique(&tx, 0, .{digest}) orelse return null;
+        if (!liveToken(token, now)) return null;
+        const admin = try model.Admins.get(&tx, .{token.admin_id}) orelse return null;
+        if (!admin.enabled) return null;
+        if (admin.name.len == 0 or admin.name.len > 128) return error.InvalidAdminRecord;
         var result: AdminPrincipal = .{
-            .admin_id = query.columnInt(0),
-            .token_id = query.columnInt(1),
-            .name_length = @intCast(name.len),
+            .admin_id = admin.id,
+            .token_id = token.id,
+            .name_length = @intCast(admin.name.len),
         };
-        @memcpy(result.name_buffer[0..name.len], name);
+        @memcpy(result.name_buffer[0..admin.name.len], admin.name);
         return result;
     }
 
@@ -320,32 +345,14 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT request_digest, response_code, response_json " ++
-                "FROM idempotency_results " ++
-                "WHERE admin_id=?1 AND request_id=?2 AND expires_at>?3;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, admin_id);
-        try query.bindText(2, request_id);
-        try query.bindInt(3, now);
-        if (try query.step() != .row) return .miss;
-        const stored_digest = try query.columnBlob(0);
-        if (stored_digest.len != 32) return error.InvalidIdempotencyRecord;
-        if (!std.crypto.timing_safe.eql(
-            [32]u8,
-            stored_digest[0..32].*,
-            request_digest,
-        )) return .conflict;
-        const code = query.columnInt(1);
-        if (code < 100 or code > 599) return error.InvalidIdempotencyRecord;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const stored = try findIdempotencyLocked(self, &tx, admin_id, request_id, request_digest, now) orelse
+            return .miss;
+        if (stored.conflict) return .conflict;
         return .{ .replay = .{
-            .response_code = @intCast(code),
-            .response_json = try self.allocator.dupe(
-                u8,
-                try query.columnText(2),
-            ),
+            .response_code = stored.response_code,
+            .response_json = stored.response_json,
         } };
     }
 
@@ -364,36 +371,12 @@ pub const Service = struct {
             return error.InvalidOperationalMutation;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            operation,
-            "service",
-            0,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, operation, "service", 0, now);
         const response_json = try std.json.Stringify.valueAlloc(
             self.allocator,
             .{
@@ -404,16 +387,8 @@ pub const Service = struct {
             .{},
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -452,39 +427,26 @@ pub const Service = struct {
     fn listAdminsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id,name,enabled,created_at,last_seen_at " ++
-                "FROM admins WHERE id>?1 ORDER BY id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Admins.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"admins\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |admin| {
+            if (!rows.admit(&writer, admin.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.print(
-                "{{\"id\":{d},\"name\":",
-                .{query.columnInt(0)},
-            );
-            try std.json.Stringify.value(
-                try query.columnText(1),
-                .{},
-                &writer,
-            );
+            try writer.print("{{\"id\":{d},\"name\":", .{admin.id});
+            try writeString(&writer, admin.name);
             try writer.print(
                 ",\"state\":\"{s}\",\"created_at\":{d},\"last_seen_at\":",
-                .{
-                    if (query.columnInt(2) == 1) "enabled" else "disabled",
-                    query.columnInt(3),
-                },
+                .{ if (admin.enabled) "enabled" else "disabled", admin.created_at },
             );
-            if (query.columnIsNull(4))
-                try writer.writeAll("null}")
-            else
-                try writer.print("{d}}}", .{query.columnInt(4)});
+            try writeOptionalInt(&writer, admin.last_seen_at);
+            try writer.writeByte('}');
         }
         try rows.finish(&writer);
         return writer.buffered();
@@ -497,51 +459,27 @@ pub const Service = struct {
     fn listAdminTokensPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT t.id,a.id,a.name,t.created_at,t.expires_at," ++
-                "t.revoked_at,t.label FROM admin_tokens t " ++
-                "JOIN admins a ON a.id=t.admin_id WHERE t.id>?1 ORDER BY t.id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.AdminTokens.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"tokens\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |token| {
+            const admin = try model.Admins.get(&tx, .{token.admin_id}) orelse continue;
+            if (!rows.admit(&writer, token.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.print(
-                "{{\"id\":{d},\"admin\":{{\"id\":{d},\"name\":",
-                .{ query.columnInt(0), query.columnInt(1) },
-            );
-            try std.json.Stringify.value(
-                try query.columnText(2),
-                .{},
-                &writer,
-            );
-            try writer.print(
-                "}},\"created_at\":{d},\"expires_at\":",
-                .{query.columnInt(3)},
-            );
-            if (query.columnIsNull(4))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(4)});
+            try writer.print("{{\"id\":{d},\"admin\":{{\"id\":{d},\"name\":", .{ token.id, admin.id });
+            try writeString(&writer, admin.name);
+            try writer.print("}},\"created_at\":{d},\"expires_at\":", .{token.created_at});
+            try writeOptionalInt(&writer, token.expires_at);
             try writer.writeAll(",\"revoked_at\":");
-            if (query.columnIsNull(5))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(5)});
+            try writeOptionalInt(&writer, token.revoked_at);
             try writer.writeAll(",\"label\":");
-            if (query.columnIsNull(6))
-                try writer.writeAll("null")
-            else
-                try std.json.Stringify.value(
-                    try query.columnText(6),
-                    .{},
-                    &writer,
-                );
+            try writeOptionalString(&writer, token.label);
             try writer.writeByte('}');
         }
         try rows.finish(&writer);
@@ -562,87 +500,38 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
         var generated = try policy.generatePasskey(self.io);
         defer {
             @memset(&generated.token, 0);
             @memset(&generated.digest, 0);
         }
         const token_digest = try policy.decodeHex(32, &generated.digest);
-        var insert_admin = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO admins(name,created_at) VALUES(?1,?2);",
-        );
-        defer insert_admin.finalize();
-        try insert_admin.bindText(1, name);
-        try insert_admin.bindInt(2, now);
-        try insert_admin.stepDone();
-        const admin_id = self.store.database.lastInsertRowId();
-        var insert_token = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO admin_tokens(" ++
-                "admin_id,digest,created_at,expires_at,label" ++
-                ") VALUES(?1,?2,?3,?4,'initial');",
-        );
-        defer insert_token.finalize();
-        try insert_token.bindInt(1, admin_id);
-        try insert_token.bindBlob(2, &token_digest);
-        try insert_token.bindInt(3, now);
-        if (expires_at) |value|
-            try insert_token.bindInt(4, value)
-        else
-            try insert_token.bindNull(4);
-        try insert_token.stepDone();
-        const token_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "admin.add",
-            "admin",
-            admin_id,
-            now,
-        );
+        const admin = try insertRow(model.Admins, &tx, .{ .name = name, .created_at = now });
+        const token = try insertRow(model.AdminTokens, &tx, .{
+            .admin_id = admin.id,
+            .digest = token_digest,
+            .created_at = now,
+            .expires_at = expires_at,
+            .label = "initial",
+        });
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "admin.add", "admin", admin.id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"admin\":{{\"id\":{d}}},\"token\":{{\"id\":{d}}},\"secret_replay\":false}}",
-            .{ generation, admin_id, token_id },
+            .{ generation, admin.id, token.id },
         );
         defer allocatorFreeAndWipe(self.allocator, stored_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            stored_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 201, stored_json, now);
+        try tx.commit();
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"admin\":{{\"id\":{d}}},\"token\":{{\"id\":{d},\"value\":\"{s}\"}},\"secret_replay\":false}}",
-            .{ generation, admin_id, token_id, &generated.token },
+            .{ generation, admin.id, token.id, &generated.token },
         );
         return .{
             .allocator = self.allocator,
@@ -665,74 +554,41 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const admin_id = try findNamedId(
-            self,
-            "SELECT id FROM admins WHERE name=?1;",
-            name,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var admin = try model.Admins.getUnique(&tx, 0, .{name}) orelse
+            return error.NamedObjectNotFound;
         if (state == .disabled) {
-            var count = try self.store.database.prepare(
-                self.allocator,
-                "SELECT count(*) FROM admins WHERE enabled=1;",
-            );
-            defer count.finalize();
-            try count.stepRow();
-            if (count.columnInt(0) <= 1) return error.LastEnabledAdmin;
+            var enabled: usize = 0;
+            var it = try model.Admins.scan(&tx, .{}, .{});
+            defer it.deinit();
+            while (try it.next()) |row| {
+                if (row.enabled) enabled += 1;
+            }
+            if (enabled <= 1) return error.LastEnabledAdmin;
         }
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE admins SET enabled=?2 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, admin_id);
-        try update.bindInt(2, if (state == .enabled) 1 else 0);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        admin.enabled = state == .enabled;
+        try updateRow(model.Admins, &tx, admin);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             if (state == .enabled) "admin.enable" else "admin.disable",
             "admin",
-            admin_id,
+            admin.id,
             now,
         );
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"admin\":{{\"id\":{d},\"state\":\"{s}\"}}}}",
-            .{ generation, admin_id, @tagName(state) },
+            .{ generation, admin.id, @tagName(state) },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -757,98 +613,49 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const admin = try model.Admins.getUnique(&tx, 0, .{admin_name}) orelse
+            return error.NamedObjectNotFound;
+        if (!admin.enabled) return error.NamedObjectNotFound;
+        var live: usize = 0;
+        {
+            var it = try model.AdminTokens.scanIndex(&tx, 1, .{admin.id}, .{});
+            defer it.deinit();
+            while (try it.next()) |token| {
+                if (liveToken(token, now)) live += 1;
+            }
         }
-        const admin_id = try findNamedId(
-            self,
-            "SELECT id FROM admins WHERE name=?1 AND enabled=1;",
-            admin_name,
-        );
-        var count = try self.store.database.prepare(
-            self.allocator,
-            "SELECT count(*) FROM admin_tokens WHERE admin_id=?1 " ++
-                "AND revoked_at IS NULL " ++
-                "AND (expires_at IS NULL OR expires_at>?2);",
-        );
-        defer count.finalize();
-        try count.bindInt(1, admin_id);
-        try count.bindInt(2, now);
-        try count.stepRow();
-        if (count.columnInt(0) >= 8) return error.LiveAdminTokenLimitReached;
+        if (live >= 8) return error.LiveAdminTokenLimitReached;
         var generated = try policy.generatePasskey(self.io);
         defer {
             @memset(&generated.token, 0);
             @memset(&generated.digest, 0);
         }
         const token_digest = try policy.decodeHex(32, &generated.digest);
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO admin_tokens(" ++
-                "admin_id,digest,created_at,expires_at,label" ++
-                ") VALUES(?1,?2,?3,?4,?5);",
-        );
-        defer insert.finalize();
-        try insert.bindInt(1, admin_id);
-        try insert.bindBlob(2, &token_digest);
-        try insert.bindInt(3, now);
-        if (expires_at) |value|
-            try insert.bindInt(4, value)
-        else
-            try insert.bindNull(4);
-        if (label) |value|
-            try insert.bindText(5, value)
-        else
-            try insert.bindNull(5);
-        try insert.stepDone();
-        const token_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "admin.token.issue",
-            "admin_token",
-            token_id,
-            now,
-        );
+        const token = try insertRow(model.AdminTokens, &tx, .{
+            .admin_id = admin.id,
+            .digest = token_digest,
+            .created_at = now,
+            .expires_at = expires_at,
+            .label = label,
+        });
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "admin.token.issue", "admin_token", token.id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"token\":{{\"id\":{d},\"admin_id\":{d}}},\"secret_replay\":false}}",
-            .{ generation, token_id, admin_id },
+            .{ generation, token.id, admin.id },
         );
         defer allocatorFreeAndWipe(self.allocator, stored_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            stored_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 201, stored_json, now);
+        try tx.commit();
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"token\":{{\"id\":{d},\"admin_id\":{d},\"value\":\"{s}\"}},\"secret_replay\":false}}",
-            .{ generation, token_id, admin_id, &generated.token },
+            .{ generation, token.id, admin.id, &generated.token },
         );
         return .{
             .allocator = self.allocator,
@@ -870,81 +677,26 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var existing = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM admin_tokens WHERE id=?1 AND revoked_at IS NULL " ++
-                "AND (expires_at IS NULL OR expires_at>?2);",
-        );
-        defer existing.finalize();
-        try existing.bindInt(1, @intCast(token_id));
-        try existing.bindInt(2, now);
-        if (try existing.step() != .row) return error.AdminTokenNotFound;
-        var remaining = try self.store.database.prepare(
-            self.allocator,
-            "SELECT count(*) FROM admin_tokens t " ++
-                "JOIN admins a ON a.id=t.admin_id " ++
-                "WHERE a.enabled=1 AND t.id<>?1 AND t.revoked_at IS NULL " ++
-                "AND (t.expires_at IS NULL OR t.expires_at>?2);",
-        );
-        defer remaining.finalize();
-        try remaining.bindInt(1, @intCast(token_id));
-        try remaining.bindInt(2, now);
-        try remaining.stepRow();
-        if (remaining.columnInt(0) == 0) return error.LastLiveAdminToken;
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE admin_tokens SET revoked_at=?2 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, @intCast(token_id));
-        try update.bindInt(2, now);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "admin.token.revoke",
-            "admin_token",
-            @intCast(token_id),
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var token = try model.AdminTokens.get(&tx, .{@as(i64, @intCast(token_id))}) orelse
+            return error.AdminTokenNotFound;
+        if (!liveToken(token, now)) return error.AdminTokenNotFound;
+        if (try countLiveEnabledTokens(&tx, token.id, now) == 0) return error.LastLiveAdminToken;
+        token.revoked_at = now;
+        try updateRow(model.AdminTokens, &tx, token);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "admin.token.revoke", "admin_token", token.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"token\":{{\"id\":{d},\"revoked_at\":{d}}}}}",
             .{ generation, token_id, now },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -966,103 +718,48 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var old = try self.store.database.prepare(
-            self.allocator,
-            "SELECT t.admin_id FROM admin_tokens t " ++
-                "JOIN admins a ON a.id=t.admin_id " ++
-                "WHERE t.id=?1 AND a.enabled=1 AND t.revoked_at IS NULL " ++
-                "AND (t.expires_at IS NULL OR t.expires_at>?2);",
-        );
-        defer old.finalize();
-        try old.bindInt(1, @intCast(old_token_id));
-        try old.bindInt(2, now);
-        if (try old.step() != .row) return error.AdminTokenNotFound;
-        const admin_id = old.columnInt(0);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var old = try model.AdminTokens.get(&tx, .{@as(i64, @intCast(old_token_id))}) orelse
+            return error.AdminTokenNotFound;
+        if (!liveToken(old, now)) return error.AdminTokenNotFound;
+        const owner = try model.Admins.get(&tx, .{old.admin_id}) orelse
+            return error.AdminTokenNotFound;
+        if (!owner.enabled) return error.AdminTokenNotFound;
+        const admin_id = old.admin_id;
         var generated = try policy.generatePasskey(self.io);
         defer {
             @memset(&generated.token, 0);
             @memset(&generated.digest, 0);
         }
         const token_digest = try policy.decodeHex(32, &generated.digest);
-        const label = try std.fmt.allocPrint(
-            self.allocator,
-            "rotation-of-{d}",
-            .{old_token_id},
-        );
-        defer self.allocator.free(label);
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO admin_tokens(" ++
-                "admin_id,digest,created_at,label" ++
-                ") VALUES(?1,?2,?3,?4);",
-        );
-        defer insert.finalize();
-        try insert.bindInt(1, admin_id);
-        try insert.bindBlob(2, &token_digest);
-        try insert.bindInt(3, now);
-        try insert.bindText(4, label);
-        try insert.stepDone();
-        const new_token_id = self.store.database.lastInsertRowId();
-        var revoke = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE admin_tokens SET revoked_at=?2 WHERE id=?1;",
-        );
-        defer revoke.finalize();
-        try revoke.bindInt(1, @intCast(old_token_id));
-        try revoke.bindInt(2, now);
-        try revoke.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "admin.token.rotate",
-            "admin_token",
-            new_token_id,
-            now,
-        );
+        const label = try std.fmt.allocPrint(tx.allocator(), "rotation-of-{d}", .{old_token_id});
+        const new_token = try insertRow(model.AdminTokens, &tx, .{
+            .admin_id = admin_id,
+            .digest = token_digest,
+            .created_at = now,
+            .label = label,
+        });
+        old.revoked_at = now;
+        try updateRow(model.AdminTokens, &tx, old);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "admin.token.rotate", "admin_token", new_token.id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"token\":{{\"id\":{d},\"admin_id\":{d},\"rotation_parent_id\":{d}}},\"secret_replay\":false}}",
-            .{ generation, new_token_id, admin_id, old_token_id },
+            .{ generation, new_token.id, admin_id, old_token_id },
         );
         defer allocatorFreeAndWipe(self.allocator, stored_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            stored_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 201, stored_json, now);
+        try tx.commit();
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"token\":{{\"id\":{d},\"admin_id\":{d},\"rotation_parent_id\":{d},\"value\":\"{s}\"}},\"secret_replay\":false}}",
             .{
                 generation,
-                new_token_id,
+                new_token.id,
                 admin_id,
                 old_token_id,
                 &generated.token,
@@ -1089,37 +786,13 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-
-        var insert_user = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO users(name, created_at) VALUES(?1, ?2);",
-        );
-        defer insert_user.finalize();
-        try insert_user.bindText(1, name);
-        try insert_user.bindInt(2, now);
-        try insert_user.stepDone();
-        const user_id = self.store.database.lastInsertRowId();
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user = model.createUser(&tx, .{ .name = name, .created_at = now }) catch |err|
+            return mapConstraint(err);
+        const user_id = user.id;
 
         var generated: ?policy.GeneratedPasskey = null;
         defer if (generated) |*credential| {
@@ -1128,48 +801,26 @@ pub const Service = struct {
         };
         if (issue_http_passkey) {
             generated = try policy.generatePasskey(self.io);
-            const credential_digest = try policy.decodeHex(
-                32,
-                &generated.?.digest,
-            );
-            var insert_credential = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO tracker_credentials(" ++
-                    "user_id,scope,digest,created_at,not_before,label" ++
-                    ") VALUES(?1,'http_tracker',?2,?3,?3,'initial');",
-            );
-            defer insert_credential.finalize();
-            try insert_credential.bindInt(1, user_id);
-            try insert_credential.bindBlob(2, &credential_digest);
-            try insert_credential.bindInt(3, now);
-            try insert_credential.stepDone();
+            const credential_digest = try policy.decodeHex(32, &generated.?.digest);
+            _ = try insertRow(model.Credentials, &tx, .{
+                .user_id = user_id,
+                .scope = .http_tracker,
+                .digest = credential_digest,
+                .created_at = now,
+                .not_before = now,
+                .label = "initial",
+            });
         }
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "user.add",
-            "user",
-            user_id,
-            now,
-        );
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "user.add", "user", user_id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"user\":{{\"id\":{d}}},\"secret_replay\":false}}",
             .{ generation, user_id },
         );
         defer allocatorFreeAndWipe(self.allocator, stored_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            stored_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 201, stored_json, now);
+        try tx.commit();
 
         const response_json = if (generated) |credential|
             try std.fmt.allocPrint(
@@ -1200,47 +851,15 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var user_query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM users WHERE name=?1 AND state='enabled';",
-        );
-        defer user_query.finalize();
-        try user_query.bindText(1, user_name);
-        if (try user_query.step() != .row) return error.UserNotFoundOrDisabled;
-        const user_id = user_query.columnInt(0);
-
-        var count_query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT count(*) FROM tracker_credentials " ++
-                "WHERE user_id=?1 AND scope=?2 AND revoked_at IS NULL " ++
-                "AND not_before<=?3 AND (expires_at IS NULL OR expires_at>?3);",
-        );
-        defer count_query.finalize();
-        try count_query.bindInt(1, user_id);
-        try count_query.bindText(2, channel.scope());
-        try count_query.bindInt(3, now);
-        try count_query.stepRow();
-        if (count_query.columnInt(0) >= 2)
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user = try model.Users.getUnique(&tx, 0, .{user_name}) orelse
+            return error.UserNotFoundOrDisabled;
+        if (user.state != .enabled) return error.UserNotFoundOrDisabled;
+        const user_id = user.id;
+        if (try countLiveCredentials(&tx, user_id, channel.scope(), now) >= 2)
             return error.LiveCredentialLimitReached;
 
         var generated = try policy.generatePasskey(self.io);
@@ -1249,45 +868,25 @@ pub const Service = struct {
             @memset(&generated.digest, 0);
         }
         const credential_digest = try policy.decodeHex(32, &generated.digest);
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO tracker_credentials(" ++
-                "user_id,scope,digest,created_at,not_before,label" ++
-                ") VALUES(?1,?2,?3,?4,?4,'issued');",
-        );
-        defer insert.finalize();
-        try insert.bindInt(1, user_id);
-        try insert.bindText(2, channel.scope());
-        try insert.bindBlob(3, &credential_digest);
-        try insert.bindInt(4, now);
-        try insert.stepDone();
-        const credential_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "credential.issue",
-            "credential",
-            credential_id,
-            now,
-        );
+        const credential = try insertRow(model.Credentials, &tx, .{
+            .user_id = user_id,
+            .scope = channel.scope(),
+            .digest = credential_digest,
+            .created_at = now,
+            .not_before = now,
+            .label = "issued",
+        });
+        const credential_id = credential.id;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "credential.issue", "credential", credential_id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"user_id\":{d},\"channel\":\"{s}\"}},\"secret_replay\":false}}",
             .{ generation, credential_id, user_id, @tagName(channel) },
         );
         defer allocatorFreeAndWipe(self.allocator, stored_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            stored_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 201, stored_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 201,
@@ -1313,57 +912,31 @@ pub const Service = struct {
     fn listPasskeysPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT c.id,u.id,u.name,c.scope,c.created_at,c.not_before," ++
-                "c.expires_at,c.revoked_at,c.label " ++
-                "FROM tracker_credentials c JOIN users u ON u.id=c.user_id " ++
-                "WHERE c.id>?1 ORDER BY c.id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Credentials.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"credentials\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |credential| {
+            const user = try model.Users.get(&tx, .{credential.user_id}) orelse continue;
+            if (!rows.admit(&writer, credential.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.print(
-                "{{\"id\":{d},\"user\":{{\"id\":{d},\"name\":",
-                .{ query.columnInt(0), query.columnInt(1) },
-            );
-            try std.json.Stringify.value(
-                try query.columnText(2),
-                .{},
-                &writer,
-            );
+            try writer.print("{{\"id\":{d},\"user\":{{\"id\":{d},\"name\":", .{ credential.id, user.id });
+            try writeString(&writer, user.name);
             try writer.print(
                 "}},\"scope\":\"{s}\",\"created_at\":{d}," ++
                     "\"not_before\":{d},\"expires_at\":",
-                .{
-                    try query.columnText(3),
-                    query.columnInt(4),
-                    query.columnInt(5),
-                },
+                .{ @tagName(credential.scope), credential.created_at, credential.not_before },
             );
-            if (query.columnIsNull(6))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(6)});
+            try writeOptionalInt(&writer, credential.expires_at);
             try writer.writeAll(",\"revoked_at\":");
-            if (query.columnIsNull(7))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(7)});
+            try writeOptionalInt(&writer, credential.revoked_at);
             try writer.writeAll(",\"label\":");
-            if (query.columnIsNull(8))
-                try writer.writeAll("null")
-            else
-                try std.json.Stringify.value(
-                    try query.columnText(8),
-                    .{},
-                    &writer,
-                );
+            try writeOptionalString(&writer, credential.label);
             try writer.writeByte('}');
         }
         try rows.finish(&writer);
@@ -1391,73 +964,41 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var user_query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM users WHERE name=?1 AND state='enabled';",
-        );
-        defer user_query.finalize();
-        try user_query.bindText(1, user_name);
-        if (try user_query.step() != .row)
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user = try model.Users.getUnique(&tx, 0, .{user_name}) orelse
             return error.UserNotFoundOrDisabled;
-        const user_id = user_query.columnInt(0);
-        var current_ids: [2]i64 = undefined;
+        if (user.state != .enabled) return error.UserNotFoundOrDisabled;
+        const user_id = user.id;
+        // The two newest live credentials (created_at DESC, id DESC).
+        var current: [2]model.TrackerCredential = undefined;
         var current_count: usize = 0;
-        var current = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM tracker_credentials " ++
-                "WHERE user_id=?1 AND scope=?2 AND revoked_at IS NULL " ++
-                "AND not_before<=?3 AND (expires_at IS NULL OR expires_at>?3) " ++
-                "ORDER BY created_at DESC,id DESC LIMIT 2;",
-        );
-        defer current.finalize();
-        try current.bindInt(1, user_id);
-        try current.bindText(2, channel.scope());
-        try current.bindInt(3, now);
-        while (try current.step() == .row) {
-            current_ids[current_count] = current.columnInt(0);
-            current_count += 1;
+        {
+            var it = try model.Credentials.scanIndex(&tx, 1, .{ user_id, channel.scope() }, .{});
+            defer it.deinit();
+            while (try it.next()) |credential| {
+                if (!liveCredential(credential, now)) continue;
+                var slot: usize = current_count;
+                while (slot > 0 and newerCredential(credential, current[slot - 1])) : (slot -= 1) {
+                    if (slot < 2) current[slot] = current[slot - 1];
+                }
+                if (slot < 2) current[slot] = credential;
+                if (current_count < 2) current_count += 1;
+            }
         }
         if (current_count == 2) {
-            var revoke_oldest = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE tracker_credentials SET revoked_at=?2 WHERE id=?1;",
-            );
-            defer revoke_oldest.finalize();
-            try revoke_oldest.bindInt(1, current_ids[1]);
-            try revoke_oldest.bindInt(2, now);
-            try revoke_oldest.stepDone();
+            var oldest = current[1];
+            oldest.revoked_at = now;
+            try updateRow(model.Credentials, &tx, oldest);
         }
         if (current_count != 0) {
-            var expire_current = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE tracker_credentials SET expires_at=" ++
-                    "CASE WHEN expires_at IS NULL OR expires_at>?2 " ++
-                    "THEN ?2 ELSE expires_at END WHERE id=?1;",
-            );
-            defer expire_current.finalize();
-            try expire_current.bindInt(1, current_ids[0]);
-            try expire_current.bindInt(2, grace_deadline);
-            try expire_current.stepDone();
+            var newest = current[0];
+            if (newest.expires_at == null or newest.expires_at.? > grace_deadline) {
+                newest.expires_at = grace_deadline;
+                try updateRow(model.Credentials, &tx, newest);
+            }
         }
         var generated = try policy.generatePasskey(self.io);
         defer {
@@ -1465,34 +1006,18 @@ pub const Service = struct {
             @memset(&generated.digest, 0);
         }
         const digest = try policy.decodeHex(32, &generated.digest);
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO tracker_credentials(" ++
-                "user_id,scope,digest,created_at,not_before," ++
-                "rotation_parent_id,label" ++
-                ") VALUES(?1,?2,?3,?4,?4,?5,'rotated');",
-        );
-        defer insert.finalize();
-        try insert.bindInt(1, user_id);
-        try insert.bindText(2, channel.scope());
-        try insert.bindBlob(3, &digest);
-        try insert.bindInt(4, now);
-        if (current_count == 0)
-            try insert.bindNull(5)
-        else
-            try insert.bindInt(5, current_ids[0]);
-        try insert.stepDone();
-        const credential_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "credential.rotate",
-            "credential",
-            credential_id,
-            now,
-        );
+        const credential = try insertRow(model.Credentials, &tx, .{
+            .user_id = user_id,
+            .scope = channel.scope(),
+            .digest = digest,
+            .created_at = now,
+            .not_before = now,
+            .rotation_parent_id = if (current_count == 0) null else current[0].id,
+            .label = "rotated",
+        });
+        const credential_id = credential.id;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "credential.rotate", "credential", credential_id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"user_id\":{d},\"channel\":\"{s}\"}},\"grace_deadline\":{d},\"secret_replay\":false}}",
@@ -1505,16 +1030,8 @@ pub const Service = struct {
             },
         );
         defer allocatorFreeAndWipe(self.allocator, stored_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            stored_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 201, stored_json, now);
+        try tx.commit();
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"user_id\":{d},\"channel\":\"{s}\"}},\"passkey\":\"{s}\",\"grace_deadline\":{d},\"secret_replay\":false}}",
@@ -1548,68 +1065,25 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var existing = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM tracker_credentials " ++
-                "WHERE id=?1 AND revoked_at IS NULL;",
-        );
-        defer existing.finalize();
-        try existing.bindInt(1, @intCast(credential_id));
-        if (try existing.step() != .row) return error.CredentialNotFound;
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE tracker_credentials SET revoked_at=?2 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, @intCast(credential_id));
-        try update.bindInt(2, now);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "credential.revoke",
-            "credential",
-            @intCast(credential_id),
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var credential = try model.Credentials.get(&tx, .{@as(i64, @intCast(credential_id))}) orelse
+            return error.CredentialNotFound;
+        if (credential.revoked_at != null) return error.CredentialNotFound;
+        credential.revoked_at = now;
+        try updateRow(model.Credentials, &tx, credential);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "credential.revoke", "credential", credential.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"revoked_at\":{d}}}}}",
             .{ generation, credential_id, now },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -1636,70 +1110,27 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var existing = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM tracker_credentials " ++
-                "WHERE id=?1 AND revoked_at IS NULL " ++
-                "AND (expires_at IS NULL OR expires_at>?2);",
-        );
-        defer existing.finalize();
-        try existing.bindInt(1, @intCast(credential_id));
-        try existing.bindInt(2, now);
-        if (try existing.step() != .row) return error.CredentialNotFound;
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE tracker_credentials SET expires_at=?2 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, @intCast(credential_id));
-        try update.bindInt(2, expires_at);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "credential.expire",
-            "credential",
-            @intCast(credential_id),
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var credential = try model.Credentials.get(&tx, .{@as(i64, @intCast(credential_id))}) orelse
+            return error.CredentialNotFound;
+        if (credential.revoked_at != null or
+            (credential.expires_at != null and credential.expires_at.? <= now))
+            return error.CredentialNotFound;
+        credential.expires_at = expires_at;
+        try updateRow(model.Credentials, &tx, credential);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "credential.expire", "credential", credential.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"expires_at\":{d}}}}}",
             .{ generation, credential_id, expires_at },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -1715,31 +1146,23 @@ pub const Service = struct {
     fn listUsersPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id,name,state,created_at FROM users " ++
-                "WHERE id>?1 ORDER BY id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Users.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"users\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |user| {
+            if (!rows.admit(&writer, user.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.print(
-                "{{\"id\":{d},\"name\":",
-                .{query.columnInt(0)},
-            );
-            try std.json.Stringify.value(
-                try query.columnText(1),
-                .{},
-                &writer,
-            );
+            try writer.print("{{\"id\":{d},\"name\":", .{user.id});
+            try writeString(&writer, user.name);
             try writer.print(
                 ",\"state\":\"{s}\",\"created_at\":{d}}}",
-                .{ try query.columnText(2), query.columnInt(3) },
+                .{ @tagName(user.state), user.created_at },
             );
         }
         try rows.finish(&writer);
@@ -1753,21 +1176,13 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const user_id = try resolveUserIdentifier(self, identifier);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT u.id,u.name,u.state," ++
-                "x.raw_uploaded,x.raw_downloaded,x.credited_uploaded," ++
-                "x.charged_downloaded,x.seed_seconds,x.snatches," ++
-                "x.bonus_micropoints,x.updated_at," ++
-                "(SELECT count(*) FROM accounting_sessions s " ++
-                " WHERE s.user_id=u.id AND s.state IN ('leecher','seeder')) " ++
-                "FROM users u JOIN user_totals x ON x.user_id=u.id " ++
-                "WHERE u.id=?1;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, user_id);
-        if (try query.step() != .row) return error.NamedObjectNotFound;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const user_id = try resolveUserIdentifier(&tx, identifier);
+        const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
+        const totals = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
+            return error.NamedObjectNotFound;
+        const active_sessions = try countActiveSessions(&tx, user_id);
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"user\":{{\"id\":{d},\"name\":{f}," ++
@@ -1778,25 +1193,21 @@ pub const Service = struct {
                 "\"bonus_micropoints\":{d},\"updated_at\":{d}," ++
                 "\"active_sessions\":{d},",
             .{
-                query.columnInt(0),
-                std.json.fmt(try query.columnText(1), .{}),
-                try query.columnText(2),
-                query.columnInt(3),
-                query.columnInt(4),
-                query.columnInt(5),
-                query.columnInt(6),
-                query.columnInt(7),
-                query.columnInt(8),
-                query.columnInt(9),
-                query.columnInt(10),
-                query.columnInt(11),
+                user.id,
+                std.json.fmt(user.name, .{}),
+                @tagName(user.state),
+                totals.raw_uploaded,
+                totals.raw_downloaded,
+                totals.credited_uploaded,
+                totals.charged_downloaded,
+                totals.seed_seconds,
+                totals.snatches,
+                totals.bonus_micropoints,
+                totals.updated_at,
+                active_sessions,
             },
         );
-        try writeRatio(
-            &writer,
-            query.columnInt(5),
-            query.columnInt(6),
-        );
+        try writeRatio(&writer, totals.credited_uploaded, totals.charged_downloaded);
         try writer.writeAll("}}");
         return writer.buffered();
     }
@@ -1821,113 +1232,52 @@ pub const Service = struct {
         );
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const user_id = try resolveUserIdentifier(self, user_identifier);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user_id = try resolveUserIdentifier(&tx, user_identifier);
         const torrent_id = if (torrent_identifier) |identifier|
-            try resolveTorrentIdentifier(self, identifier)
+            try resolveTorrentIdentifier(&tx, identifier)
         else
             null;
 
-        // SQLite evaluates the CHECK constraints as part of the same
-        // transaction. A deduction that would make either aggregate negative
-        // therefore rolls the immutable adjustment record back as well.
-        var global = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE user_totals SET " ++
-                "credited_uploaded=credited_uploaded+?2," ++
-                "charged_downloaded=charged_downloaded+?3," ++
-                "updated_at=?4 WHERE user_id=?1;",
-        );
-        defer global.finalize();
-        try global.bindInt(1, user_id);
-        try global.bindInt(2, upload_credit_delta);
-        try global.bindInt(3, download_charge_delta);
-        try global.bindInt(4, now);
-        try global.stepDone();
-        if (self.store.database.changes() != 1)
+        // Every change below belongs to one write transaction: a deduction
+        // that would make an aggregate negative fails its CHECK and rolls
+        // the immutable adjustment record back as well.
+        var global = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
             return error.NamedObjectNotFound;
+        global.credited_uploaded = std.math.add(i64, global.credited_uploaded, upload_credit_delta) catch
+            return error.DatabaseConstraintOrWriteFailed;
+        global.charged_downloaded = std.math.add(i64, global.charged_downloaded, download_charge_delta) catch
+            return error.DatabaseConstraintOrWriteFailed;
+        global.updated_at = now;
+        try updateRow(model.UserTotalsTable, &tx, global);
 
         if (torrent_id) |id| {
-            var ensure_per_torrent = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO user_torrent_totals(" ++
-                    "user_id,torrent_id,last_activity_at" ++
-                    ") VALUES(?1,?2,?3) " ++
-                    "ON CONFLICT(user_id,torrent_id) DO NOTHING;",
-            );
-            defer ensure_per_torrent.finalize();
-            try ensure_per_torrent.bindInt(1, user_id);
-            try ensure_per_torrent.bindInt(2, id);
-            try ensure_per_torrent.bindInt(3, now);
-            try ensure_per_torrent.stepDone();
-
-            var per_torrent = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE user_torrent_totals SET " ++
-                    "credited_uploaded=credited_uploaded+?3," ++
-                    "charged_downloaded=charged_downloaded+?4," ++
-                    "last_activity_at=max(last_activity_at,?5) " ++
-                    "WHERE user_id=?1 AND torrent_id=?2;",
-            );
-            defer per_torrent.finalize();
-            try per_torrent.bindInt(1, user_id);
-            try per_torrent.bindInt(2, id);
-            try per_torrent.bindInt(3, upload_credit_delta);
-            try per_torrent.bindInt(4, download_charge_delta);
-            try per_torrent.bindInt(5, now);
-            try per_torrent.stepDone();
+            var per_torrent = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, id }) orelse
+                model.UserTorrentTotals{ .user_id = user_id, .torrent_id = id, .last_activity_at = now };
+            per_torrent.credited_uploaded = std.math.add(i64, per_torrent.credited_uploaded, upload_credit_delta) catch
+                return error.DatabaseConstraintOrWriteFailed;
+            per_torrent.charged_downloaded = std.math.add(i64, per_torrent.charged_downloaded, download_charge_delta) catch
+                return error.DatabaseConstraintOrWriteFailed;
+            per_torrent.last_activity_at = @max(per_torrent.last_activity_at, now);
+            upsert(model.UserTorrentTotalsTable, &tx, per_torrent) catch |err| return mapConstraint(err);
         }
 
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO manual_adjustments(" ++
-                "user_id,torrent_id,upload_credit_delta," ++
-                "download_charge_delta,admin_id,reason,created_at" ++
-                ") VALUES(?1,?2,?3,?4,?5,?6,?7);",
-        );
-        defer insert.finalize();
-        try insert.bindInt(1, user_id);
-        if (torrent_id) |id|
-            try insert.bindInt(2, id)
-        else
-            try insert.bindNull(2);
-        try insert.bindInt(3, upload_credit_delta);
-        try insert.bindInt(4, download_charge_delta);
-        try insert.bindInt(5, principal.admin_id);
-        try insert.bindText(6, reason);
-        try insert.bindInt(7, now);
-        try insert.stepDone();
-        const adjustment_id = self.store.database.lastInsertRowId();
+        const adjustment = try insertRow(model.ManualAdjustments, &tx, .{
+            .user_id = user_id,
+            .torrent_id = torrent_id,
+            .upload_credit_delta = upload_credit_delta,
+            .download_charge_delta = download_charge_delta,
+            .admin_id = principal.admin_id,
+            .reason = reason,
+            .created_at = now,
+        });
+        const adjustment_id = adjustment.id;
 
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "accounting.adjust",
-            "manual_adjustment",
-            adjustment_id,
-            now,
-        );
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "accounting.adjust", "manual_adjustment", adjustment_id, now);
         var response_writer: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer response_writer.deinit();
         try response_writer.writer.print(
@@ -1936,10 +1286,7 @@ pub const Service = struct {
                 "\"torrent_id\":",
             .{ generation, adjustment_id, user_id },
         );
-        if (torrent_id) |id|
-            try response_writer.writer.print("{d}", .{id})
-        else
-            try response_writer.writer.writeAll("null");
+        try writeOptionalInt(&response_writer.writer, torrent_id);
         try response_writer.writer.print(
             ",\"upload_credit_delta\":{d}," ++
                 "\"download_charge_delta\":{d}}}}}",
@@ -1947,16 +1294,8 @@ pub const Service = struct {
         );
         const final_response = try response_writer.toOwnedSlice();
         errdefer allocatorFreeAndWipe(self.allocator, final_response);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            final_response,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, final_response, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -1972,69 +1311,47 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
+        var tx = try self.store.read();
+        defer tx.deinit();
         const user_id = if (user_identifier) |identifier|
-            try resolveUserIdentifier(self, identifier)
+            try resolveUserIdentifier(&tx, identifier)
         else
             null;
-        var query = if (user_id) |id| blk: {
-            var statement = try self.store.database.prepare(
-                self.allocator,
-                "SELECT COALESCE(p.id,d.id),COALESCE(p.name,d.name)," ++
-                    "COALESCE(p.minimum_ratio_bp,d.minimum_ratio_bp)," ++
-                    "COALESCE(p.grace_download_bytes,d.grace_download_bytes)," ++
-                    "COALESCE(p.grace_seconds,d.grace_seconds)," ++
-                    "COALESCE(p.maximum_hit_and_runs,d.maximum_hit_and_runs)," ++
-                    "COALESCE(p.restriction_seconds,d.restriction_seconds)," ++
-                    "COALESCE(p.seed_only_recovery,d.seed_only_recovery)," ++
-                    "CASE WHEN p.id IS NULL THEN 'default' ELSE 'user' END " ++
-                    "FROM ratio_policies d LEFT JOIN user_limit_overrides o " ++
-                    "ON o.user_id=?1 LEFT JOIN ratio_policies p " ++
-                    "ON p.id=o.ratio_policy_id AND p.enabled=1 " ++
-                    "WHERE d.name='default' AND d.enabled=1;",
-            );
-            try statement.bindInt(1, id);
-            break :blk statement;
-        } else try self.store.database.prepare(
-            self.allocator,
-            "SELECT id,name,minimum_ratio_bp,grace_download_bytes," ++
-                "grace_seconds,maximum_hit_and_runs,restriction_seconds," ++
-                "seed_only_recovery,'default' FROM ratio_policies " ++
-                "WHERE name='default' AND enabled=1;",
-        );
-        defer query.finalize();
-        if (try query.step() != .row) return error.RatioPolicyNotFound;
+        const default_policy = try model.RatioPolicies.getUnique(&tx, 0, .{"default"}) orelse
+            return error.RatioPolicyNotFound;
+        if (!default_policy.enabled) return error.RatioPolicyNotFound;
+        var effective = default_policy;
+        var scope: []const u8 = "default";
+        if (user_id) |id| {
+            if (try userRatioPolicy(&tx, id)) |assigned| {
+                effective = assigned;
+                if (effective.restriction_seconds == null)
+                    effective.restriction_seconds = default_policy.restriction_seconds;
+                scope = "user";
+            }
+        }
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"policy\":{{\"id\":{d},\"name\":{f}," ++
                 "\"scope\":\"{s}\",\"user_id\":",
-            .{
-                query.columnInt(0),
-                std.json.fmt(try query.columnText(1), .{}),
-                try query.columnText(8),
-            },
+            .{ effective.id, std.json.fmt(effective.name, .{}), scope },
         );
-        if (user_id) |id|
-            try writer.print("{d}", .{id})
-        else
-            try writer.writeAll("null");
+        try writeOptionalInt(&writer, user_id);
         try writer.print(
             ",\"minimum_ratio_bp\":{d},\"download_grace_bytes\":{d}," ++
                 "\"account_age_grace_seconds\":{d}," ++
                 "\"maximum_hit_and_runs\":{d},\"restriction_seconds\":",
             .{
-                query.columnInt(2),
-                query.columnInt(3),
-                query.columnInt(4),
-                query.columnInt(5),
+                effective.minimum_ratio_bp,
+                effective.grace_download_bytes,
+                effective.grace_seconds,
+                effective.maximum_hit_and_runs,
             },
         );
-        if (query.columnIsNull(6))
-            try writer.writeAll("null")
-        else
-            try writer.print("{d}", .{query.columnInt(6)});
+        try writeOptionalInt(&writer, effective.restriction_seconds);
         try writer.print(
             ",\"seed_only_recovery\":{s}}}}}",
-            .{if (query.columnInt(7) != 0) "true" else "false"},
+            .{if (effective.seed_only_recovery) "true" else "false"},
         );
         return writer.buffered();
     }
@@ -2046,60 +1363,35 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
+        var tx = try self.store.read();
+        defer tx.deinit();
         const user_id = if (user_identifier) |identifier|
-            try resolveUserIdentifier(self, identifier)
+            try resolveUserIdentifier(&tx, identifier)
         else
             null;
-        var query = if (user_id) |id| blk: {
-            var statement = try self.store.database.prepare(
-                self.allocator,
-                "SELECT COALESCE(o.max_sessions,d.max_sessions)," ++
-                    "COALESCE(o.max_leech_torrents,d.max_leech_torrents)," ++
-                    "COALESCE(o.max_seed_torrents,d.max_seed_torrents)," ++
-                    "COALESCE(o.max_sessions_per_torrent," ++
-                    "d.max_sessions_per_torrent)," ++
-                    "COALESCE(o.max_source_prefixes," ++
-                    "d.max_source_prefixes)," ++
-                    "COALESCE(o.requests_per_second," ++
-                    "d.requests_per_second)," ++
-                    "COALESCE(o.request_burst,d.request_burst)," ++
-                    "COALESCE(o.minimum_announce_interval_seconds," ++
-                    "d.minimum_announce_interval_seconds)," ++
-                    "CASE WHEN o.max_sessions IS NULL AND " ++
-                    "o.max_leech_torrents IS NULL AND " ++
-                    "o.max_seed_torrents IS NULL AND " ++
-                    "o.max_sessions_per_torrent IS NULL AND " ++
-                    "o.max_source_prefixes IS NULL AND " ++
-                    "o.requests_per_second IS NULL AND " ++
-                    "o.request_burst IS NULL AND " ++
-                    "o.minimum_announce_interval_seconds IS NULL " ++
-                    "THEN 'default' ELSE 'user' END " ++
-                    "FROM limit_policies d LEFT JOIN " ++
-                    "user_limit_overrides o ON o.user_id=?1 " ++
-                    "WHERE d.id=1;",
-            );
-            try statement.bindInt(1, id);
-            break :blk statement;
-        } else try self.store.database.prepare(
-            self.allocator,
-            "SELECT max_sessions,max_leech_torrents,max_seed_torrents," ++
-                "max_sessions_per_torrent,max_source_prefixes," ++
-                "requests_per_second,request_burst," ++
-                "minimum_announce_interval_seconds,'default' " ++
-                "FROM limit_policies WHERE id=1;",
-        );
-        defer query.finalize();
-        if (try query.step() != .row) return error.LimitPolicyNotFound;
+        const defaults = try model.LimitPolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.LimitPolicyNotFound;
+        var effective = defaults;
+        var scope: []const u8 = "default";
+        if (user_id) |id| {
+            if (try model.UserLimitOverrides.get(&tx, .{id})) |override| {
+                var any = false;
+                inline for (limit_fields) |name| {
+                    if (@field(override, name)) |value| {
+                        @field(effective, name) = value;
+                        any = true;
+                    }
+                }
+                if (any) scope = "user";
+            }
+        }
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"limits\":{{\"scope\":\"{s}\"," ++
                 "\"user_id\":",
-            .{try query.columnText(8)},
+            .{scope},
         );
-        if (user_id) |id|
-            try writer.print("{d}", .{id})
-        else
-            try writer.writeAll("null");
+        try writeOptionalInt(&writer, user_id);
         try writer.print(
             ",\"max_sessions\":{d},\"max_leech_torrents\":{d}," ++
                 "\"max_seed_torrents\":{d}," ++
@@ -2108,14 +1400,14 @@ pub const Service = struct {
                 "\"requests_per_second\":{d},\"request_burst\":{d}," ++
                 "\"minimum_announce_interval_seconds\":{d}}}}}",
             .{
-                query.columnInt(0),
-                query.columnInt(1),
-                query.columnInt(2),
-                query.columnInt(3),
-                query.columnInt(4),
-                query.columnInt(5),
-                query.columnInt(6),
-                query.columnInt(7),
+                effective.max_sessions,
+                effective.max_leech_torrents,
+                effective.max_seed_torrents,
+                effective.max_sessions_per_torrent,
+                effective.max_source_prefixes,
+                effective.requests_per_second,
+                effective.request_burst,
+                effective.minimum_announce_interval_seconds,
             },
         );
         return writer.buffered();
@@ -2127,16 +1419,10 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT maximum_upload_bytes_per_second," ++
-                "maximum_download_bytes_per_second,large_baseline_bytes," ++
-                "identity_window_seconds,maximum_keys_per_peer," ++
-                "maximum_sources_per_credential,retention_seconds," ++
-                "generation,updated_at FROM anomaly_policies WHERE id=1;",
-        );
-        defer query.finalize();
-        if (try query.step() != .row) return error.AnomalyPolicyNotFound;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const row = try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.AnomalyPolicyNotFound;
         return std.fmt.bufPrint(
             output,
             "{{\"ok\":true,\"policy\":{{" ++
@@ -2149,15 +1435,15 @@ pub const Service = struct {
                 "\"retention_seconds\":{d},\"generation\":{d}," ++
                 "\"updated_at\":{d}}}}}",
             .{
-                query.columnInt(0),
-                query.columnInt(1),
-                query.columnInt(2),
-                query.columnInt(3),
-                query.columnInt(4),
-                query.columnInt(5),
-                query.columnInt(6),
-                query.columnInt(7),
-                query.columnInt(8),
+                row.maximum_upload_bytes_per_second,
+                row.maximum_download_bytes_per_second,
+                row.large_baseline_bytes,
+                row.identity_window_seconds,
+                row.maximum_keys_per_peer,
+                row.maximum_sources_per_credential,
+                row.retention_seconds,
+                row.generation,
+                row.updated_at,
             },
         );
     }
@@ -2168,14 +1454,11 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const policy_value = try loadHeuristicPolicy(self);
-        var metadata = try self.store.database.prepare(
-            self.allocator,
-            "SELECT generation,updated_at FROM anomaly_response_policies " ++
-                "WHERE id=1;",
-        );
-        defer metadata.finalize();
-        try metadata.stepRow();
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const policy_value = try loadHeuristicPolicy(&tx);
+        const metadata = try model.ResponsePolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.HeuristicPolicyNotFound;
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"policy\":{{\"enabled\":{s}," ++
@@ -2204,18 +1487,14 @@ pub const Service = struct {
                 policy_value.throttle_requests_per_second,
                 policy_value.throttle_request_burst,
                 policy_value.throttle_minimum_interval_seconds,
-                metadata.columnInt(0),
-                metadata.columnInt(1),
+                metadata.generation,
+                metadata.updated_at,
             },
         );
-        var kinds = try self.store.database.prepare(
-            self.allocator,
-            "SELECT kind,enabled,points,contribution_cap,generation," ++
-                "updated_at FROM anomaly_kind_policies ORDER BY kind;",
-        );
-        defer kinds.finalize();
+        var kinds = try model.KindPolicies.scan(&tx, .{}, .{});
+        defer kinds.deinit();
         var first = true;
-        while (try kinds.step() == .row) {
+        while (try kinds.next()) |kind| {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -2223,12 +1502,12 @@ pub const Service = struct {
                     "\"contribution_cap\":{d},\"generation\":{d}," ++
                     "\"updated_at\":{d}}}",
                 .{
-                    std.json.fmt(try kinds.columnText(0), .{}),
-                    if (kinds.columnInt(1) != 0) "true" else "false",
-                    kinds.columnInt(2),
-                    kinds.columnInt(3),
-                    kinds.columnInt(4),
-                    kinds.columnInt(5),
+                    std.json.fmt(kind.kind, .{}),
+                    if (kind.enabled) "true" else "false",
+                    kind.points,
+                    kind.contribution_cap,
+                    kind.generation,
+                    kind.updated_at,
                 },
             );
         }
@@ -2243,51 +1522,40 @@ pub const Service = struct {
     fn listAnomaliesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT a.id,a.user_id,u.name,a.torrent_id,a.kind,a.severity," ++
-                "a.count,a.state,a.first_seen_at,a.last_seen_at," ++
-                "COALESCE(c.score,0),COALESCE(s.score,0) " ++
-                "FROM anomalies a JOIN users u ON u.id=a.user_id " ++
-                "LEFT JOIN anomaly_score_contributions c " ++
-                "ON c.anomaly_id=a.id LEFT JOIN user_anomaly_scores s " ++
-                "ON s.user_id=a.user_id WHERE a.id<=?1 ORDER BY a.id DESC LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .descending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Anomalies.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"anomalies\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |anomaly| {
+            const user = try model.Users.get(&tx, .{anomaly.user_id}) orelse continue;
+            if (!rows.admit(&writer, anomaly.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
+            const contribution = try model.ScoreContributions.get(&tx, .{anomaly.id});
             try writer.print(
                 "{{\"id\":{d},\"user\":{{\"id\":{d},\"name\":{f}}}," ++
                     "\"torrent_id\":",
-                .{
-                    query.columnInt(0),
-                    query.columnInt(1),
-                    std.json.fmt(try query.columnText(2), .{}),
-                },
+                .{ anomaly.id, user.id, std.json.fmt(user.name, .{}) },
             );
-            if (query.columnIsNull(3))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(3)});
+            try writeOptionalInt(&writer, anomaly.torrent_id);
             try writer.print(
                 ",\"kind\":{f},\"severity\":{d},\"count\":{d}," ++
                     "\"state\":\"{s}\",\"first_seen_at\":{d}," ++
                     "\"last_seen_at\":{d},\"contribution_score\":{d}," ++
                     "\"user_score\":{d}}}",
                 .{
-                    std.json.fmt(try query.columnText(4), .{}),
-                    query.columnInt(5),
-                    query.columnInt(6),
-                    try query.columnText(7),
-                    query.columnInt(8),
-                    query.columnInt(9),
-                    query.columnInt(10),
-                    query.columnInt(11),
+                    std.json.fmt(anomaly.kind, .{}),
+                    anomaly.severity,
+                    anomaly.count,
+                    @tagName(anomaly.state),
+                    anomaly.first_seen_at,
+                    anomaly.last_seen_at,
+                    if (contribution) |value| value.score else 0,
+                    try loadUserAnomalyScore(&tx, anomaly.user_id),
                 },
             );
         }
@@ -2303,77 +1571,46 @@ pub const Service = struct {
         if (anomaly_id <= 0) return error.InvalidAnomalyIdentifier;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT a.id,a.user_id,u.name,a.torrent_id,a.session_id," ++
-                "a.kind,a.severity,a.evidence_json,a.first_seen_at," ++
-                "a.last_seen_at,a.count,a.state,a.resolution," ++
-                "a.reviewed_at,a.resolved_at,COALESCE(c.score,0)," ++
-                "COALESCE(c.scored_count,0),COALESCE(s.score,0) " ++
-                "FROM anomalies a JOIN users u ON u.id=a.user_id " ++
-                "LEFT JOIN anomaly_score_contributions c " ++
-                "ON c.anomaly_id=a.id LEFT JOIN user_anomaly_scores s " ++
-                "ON s.user_id=a.user_id WHERE a.id=?1;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, anomaly_id);
-        if (try query.step() != .row) return error.AnomalyNotFound;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const anomaly = try model.Anomalies.get(&tx, .{anomaly_id}) orelse return error.AnomalyNotFound;
+        const user = try model.Users.get(&tx, .{anomaly.user_id}) orelse return error.AnomalyNotFound;
+        const contribution = try model.ScoreContributions.get(&tx, .{anomaly.id});
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"anomaly\":{{\"id\":{d}," ++
                 "\"user\":{{\"id\":{d},\"name\":{f}}},\"torrent_id\":",
-            .{
-                query.columnInt(0),
-                query.columnInt(1),
-                std.json.fmt(try query.columnText(2), .{}),
-            },
+            .{ anomaly.id, user.id, std.json.fmt(user.name, .{}) },
         );
-        if (query.columnIsNull(3))
-            try writer.writeAll("null")
-        else
-            try writer.print("{d}", .{query.columnInt(3)});
+        try writeOptionalInt(&writer, anomaly.torrent_id);
         try writer.writeAll(",\"session_id\":");
-        if (query.columnIsNull(4))
-            try writer.writeAll("null")
-        else
-            try writer.print("{d}", .{query.columnInt(4)});
+        try writeOptionalInt(&writer, anomaly.session_id);
         try writer.print(
             ",\"kind\":{f},\"severity\":{d},\"evidence\":{s}," ++
                 "\"first_seen_at\":{d},\"last_seen_at\":{d}," ++
                 "\"count\":{d},\"state\":\"{s}\",\"resolution\":",
             .{
-                std.json.fmt(try query.columnText(5), .{}),
-                query.columnInt(6),
-                try query.columnText(7),
-                query.columnInt(8),
-                query.columnInt(9),
-                query.columnInt(10),
-                try query.columnText(11),
+                std.json.fmt(anomaly.kind, .{}),
+                anomaly.severity,
+                anomaly.evidence_json,
+                anomaly.first_seen_at,
+                anomaly.last_seen_at,
+                anomaly.count,
+                @tagName(anomaly.state),
             },
         );
-        if (query.columnIsNull(12))
-            try writer.writeAll("null")
-        else
-            try writer.print("{f}", .{
-                std.json.fmt(try query.columnText(12), .{}),
-            });
+        try writeOptionalString(&writer, anomaly.resolution);
         try writer.writeAll(",\"reviewed_at\":");
-        if (query.columnIsNull(13))
-            try writer.writeAll("null")
-        else
-            try writer.print("{d}", .{query.columnInt(13)});
+        try writeOptionalInt(&writer, anomaly.reviewed_at);
         try writer.writeAll(",\"resolved_at\":");
-        if (query.columnIsNull(14))
-            try writer.writeAll("null")
-        else
-            try writer.print("{d}", .{query.columnInt(14)});
+        try writeOptionalInt(&writer, anomaly.resolved_at);
         try writer.print(
             ",\"contribution_score\":{d},\"scored_count\":{d}," ++
                 "\"user_score\":{d}}}}}",
             .{
-                query.columnInt(15),
-                query.columnInt(16),
-                query.columnInt(17),
+                if (contribution) |value| value.score else 0,
+                if (contribution) |value| value.scored_count else 0,
+                try loadUserAnomalyScore(&tx, anomaly.user_id),
             },
         );
         return writer.buffered();
@@ -2386,61 +1623,35 @@ pub const Service = struct {
     fn listHeldCreditsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT h.id,h.user_id,u.name,h.torrent_id,h.amount," ++
-                "h.policy_generation,h.held_at,h.state,h.restored_at," ++
-                "h.restoration_adjustment_id,h.reason " ++
-                "FROM held_credits h JOIN users u ON u.id=h.user_id " ++
-                "WHERE h.id<=?1 ORDER BY h.id DESC LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .descending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.HeldCredits.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"held_credits\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |held| {
+            const user = try model.Users.get(&tx, .{held.user_id}) orelse continue;
+            if (!rows.admit(&writer, held.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
                 "{{\"id\":{d},\"user\":{{\"id\":{d},\"name\":{f}}}," ++
                     "\"torrent_id\":",
-                .{
-                    query.columnInt(0),
-                    query.columnInt(1),
-                    std.json.fmt(try query.columnText(2), .{}),
-                },
+                .{ held.id, user.id, std.json.fmt(user.name, .{}) },
             );
-            if (query.columnIsNull(3))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(3)});
+            try writeOptionalInt(&writer, held.torrent_id);
             try writer.print(
                 ",\"amount\":{d},\"policy_generation\":{d}," ++
                     "\"held_at\":{d},\"state\":\"{s}\",\"restored_at\":",
-                .{
-                    query.columnInt(4),
-                    query.columnInt(5),
-                    query.columnInt(6),
-                    try query.columnText(7),
-                },
+                .{ held.amount, held.policy_generation, held.held_at, @tagName(held.state) },
             );
-            if (query.columnIsNull(8))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(8)});
+            try writeOptionalInt(&writer, held.restored_at);
             try writer.writeAll(",\"adjustment_id\":");
-            if (query.columnIsNull(9))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(9)});
+            try writeOptionalInt(&writer, held.restoration_adjustment_id);
             try writer.writeAll(",\"reason\":");
-            if (query.columnIsNull(10))
-                try writer.writeAll("null")
-            else
-                try writer.print("{f}", .{
-                    std.json.fmt(try query.columnText(10), .{}),
-                });
+            try writeOptionalString(&writer, held.reason);
             try writer.writeByte('}');
         }
         try rows.finish(&writer);
@@ -2454,59 +1665,48 @@ pub const Service = struct {
     ) !void {
         if (target.user_id == 0 or target.torrent_id == 0)
             return error.InvalidPrivateIdentity;
+        const user_id = std.math.cast(i64, target.user_id) orelse
+            return error.InvalidPrivateIdentity;
+        const torrent_id = std.math.cast(i64, target.torrent_id) orelse
+            return error.InvalidPrivateIdentity;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE anomalies SET severity=max(severity,10)," ++
-                "evidence_json='{\"detail\":\"tcp_connect_failed\"}'," ++
-                "last_seen_at=max(last_seen_at,?3)," ++
-                "count=CASE WHEN count=9223372036854775807 THEN count " ++
-                "ELSE count+1 END,score_dirty=1 " ++
-                "WHERE id=(SELECT id FROM anomalies WHERE user_id=?1 " ++
-                "AND torrent_id=?2 AND session_id IS NULL " ++
-                "AND kind='unreachable_endpoint' AND state='open' " ++
-                "ORDER BY id DESC LIMIT 1);",
-        );
-        defer update.finalize();
-        try update.bindInt(1, std.math.cast(i64, target.user_id) orelse
-            return error.InvalidPrivateIdentity);
-        try update.bindInt(
-            2,
-            std.math.cast(i64, target.torrent_id) orelse
-                return error.InvalidPrivateIdentity,
-        );
-        try update.bindInt(3, now);
-        try update.stepDone();
-        if (self.store.database.changes() == 0) {
-            var insert = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO anomalies(" ++
-                    "user_id,torrent_id,session_id,kind,severity," ++
-                    "evidence_json,first_seen_at,last_seen_at,count,state" ++
-                    ") VALUES(?1,?2,NULL,'unreachable_endpoint',10," ++
-                    "'{\"detail\":\"tcp_connect_failed\"}',?3,?3,1,'open');",
-            );
-            defer insert.finalize();
-            try insert.bindInt(
-                1,
-                std.math.cast(i64, target.user_id) orelse
-                    return error.InvalidPrivateIdentity,
-            );
-            try insert.bindInt(
-                2,
-                std.math.cast(i64, target.torrent_id) orelse
-                    return error.InvalidPrivateIdentity,
-            );
-            try insert.bindInt(3, now);
-            try insert.stepDone();
+        var tx = try self.store.write();
+        defer tx.deinit();
+        const evidence = "{\"detail\":\"tcp_connect_failed\"}";
+        var latest: ?model.Anomaly = null;
+        {
+            var it = try model.Anomalies.scanIndex(&tx, 2, .{
+                user_id,
+                @as(?i64, torrent_id),
+                @as(?i64, null),
+                "unreachable_endpoint",
+                model.AnomalyState.open,
+            }, .{ .reverse = true });
+            defer it.deinit();
+            latest = try it.next();
         }
-        try transaction.commit();
+        if (latest) |found| {
+            var anomaly = found;
+            anomaly.severity = @max(anomaly.severity, 10);
+            anomaly.evidence_json = evidence;
+            anomaly.last_seen_at = @max(anomaly.last_seen_at, now);
+            if (anomaly.count != std.math.maxInt(i64)) anomaly.count += 1;
+            anomaly.score_dirty = true;
+            try updateRow(model.Anomalies, &tx, anomaly);
+        } else {
+            _ = try insertRow(model.Anomalies, &tx, .{
+                .user_id = user_id,
+                .torrent_id = torrent_id,
+                .kind = "unreachable_endpoint",
+                .severity = 10,
+                .evidence_json = evidence,
+                .first_seen_at = now,
+                .last_seen_at = now,
+                .state = .open,
+            });
+        }
+        try tx.commit();
     }
 
     pub fn showBonus(
@@ -2516,25 +1716,30 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const user_id = try resolveUserIdentifier(self, user_identifier);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT u.id,u.name,x.bonus_micropoints," ++
-                "COALESCE(sum(CASE WHEN b.kind='accrual' " ++
-                "THEN b.micropoints_delta ELSE 0 END),0)," ++
-                "COALESCE(sum(CASE WHEN b.kind IN ('grant','deduct') " ++
-                "THEN b.micropoints_delta ELSE 0 END),0)," ++
-                "COALESCE(-sum(CASE WHEN b.kind IN (" ++
-                "'redemption','automatic_redemption') " ++
-                "THEN b.micropoints_delta ELSE 0 END),0)," ++
-                "COALESCE(sum(b.upload_credit_delta),0) " ++
-                "FROM users u JOIN user_totals x ON x.user_id=u.id " ++
-                "LEFT JOIN bonus_ledger b ON b.user_id=u.id " ++
-                "WHERE u.id=?1 GROUP BY u.id;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, user_id);
-        if (try query.step() != .row) return error.NamedObjectNotFound;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const user_id = try resolveUserIdentifier(&tx, user_identifier);
+        const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
+        const totals = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
+            return error.NamedObjectNotFound;
+        var earned: i64 = 0;
+        var adjusted: i64 = 0;
+        var spent: i64 = 0;
+        var upload_credit: i64 = 0;
+        var it = try model.BonusLedger.scanIndex(&tx, 1, .{user_id}, .{});
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (std.mem.eql(u8, entry.kind, "accrual")) {
+                earned += entry.micropoints_delta;
+            } else if (std.mem.eql(u8, entry.kind, "grant") or std.mem.eql(u8, entry.kind, "deduct")) {
+                adjusted += entry.micropoints_delta;
+            } else if (std.mem.eql(u8, entry.kind, "redemption") or
+                std.mem.eql(u8, entry.kind, "automatic_redemption"))
+            {
+                spent -= entry.micropoints_delta;
+            }
+            upload_credit += entry.upload_credit_delta;
+        }
         return std.fmt.bufPrint(
             output,
             "{{\"ok\":true,\"user\":{{\"id\":{d},\"name\":{f}}}," ++
@@ -2544,13 +1749,13 @@ pub const Service = struct {
                 "\"spent_micropoints\":{d}," ++
                 "\"upload_credit_bytes\":{d}}}}}",
             .{
-                query.columnInt(0),
-                std.json.fmt(try query.columnText(1), .{}),
-                query.columnInt(2),
-                query.columnInt(3),
-                query.columnInt(4),
-                query.columnInt(5),
-                query.columnInt(6),
+                user.id,
+                std.json.fmt(user.name, .{}),
+                totals.bonus_micropoints,
+                earned,
+                adjusted,
+                spent,
+                upload_credit,
             },
         );
     }
@@ -2558,18 +1763,10 @@ pub const Service = struct {
     pub fn showBonusPolicy(self: *Service, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT enabled,micropoints_per_seed_hour," ++
-                "maximum_credited_torrents,minimum_seed_seconds," ++
-                "balance_cap_micropoints," ++
-                "automatic_redemption_threshold_micropoints," ++
-                "automatic_redemption_micropoints," ++
-                "automatic_upload_credit_bytes,accrue_after_ledger_id," ++
-                "generation,updated_at FROM bonus_policies WHERE id=1;",
-        );
-        defer query.finalize();
-        if (try query.step() != .row) return error.BonusPolicyMissing;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const row = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.BonusPolicyMissing;
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"policy\":{{\"enabled\":{s}," ++
@@ -2579,35 +1776,31 @@ pub const Service = struct {
                 "\"balance_cap_micropoints\":{d}," ++
                 "\"automatic_redemption\":",
             .{
-                if (query.columnInt(0) != 0) "true" else "false",
-                query.columnInt(1),
-                query.columnInt(2),
-                query.columnInt(3),
-                query.columnInt(4),
+                if (row.enabled) "true" else "false",
+                row.micropoints_per_seed_hour,
+                row.maximum_credited_torrents,
+                row.minimum_seed_seconds,
+                row.balance_cap_micropoints,
             },
         );
-        if (query.columnIsNull(5)) {
-            try writer.writeAll("null");
-        } else {
+        if (row.automatic_redemption_threshold_micropoints) |threshold| {
             try writer.print(
                 "{{\"threshold_micropoints\":{d}," ++
                     "\"redeem_micropoints\":{d}," ++
                     "\"upload_credit_bytes\":{d}}}",
                 .{
-                    query.columnInt(5),
-                    query.columnInt(6),
-                    query.columnInt(7),
+                    threshold,
+                    row.automatic_redemption_micropoints orelse 0,
+                    row.automatic_upload_credit_bytes orelse 0,
                 },
             );
+        } else {
+            try writer.writeAll("null");
         }
         try writer.print(
             ",\"accrue_after_ledger_id\":{d},\"generation\":{d}," ++
                 "\"updated_at\":{d}}}}}",
-            .{
-                query.columnInt(8),
-                query.columnInt(9),
-                query.columnInt(10),
-            },
+            .{ row.accrue_after_ledger_id, row.generation, row.updated_at },
         );
         return writer.buffered();
     }
@@ -2658,78 +1851,29 @@ pub const Service = struct {
 
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const watermark = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT COALESCE(max(id),0) FROM accounting_ledger;",
-        );
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE bonus_policies SET enabled=?1," ++
-                "micropoints_per_seed_hour=?2," ++
-                "maximum_credited_torrents=?3,minimum_seed_seconds=?4," ++
-                "balance_cap_micropoints=?5," ++
-                "automatic_redemption_threshold_micropoints=?6," ++
-                "automatic_redemption_micropoints=?7," ++
-                "automatic_upload_credit_bytes=?8," ++
-                "accrue_after_ledger_id=?9,generation=generation+1," ++
-                "updated_at=?10,updated_by=?11 WHERE id=1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, if (enabled) 1 else 0);
-        try update.bindInt(2, micropoints_per_seed_hour);
-        try update.bindInt(3, maximum_credited_torrents);
-        try update.bindInt(4, minimum_seconds);
-        try update.bindInt(5, balance_cap_micropoints);
-        if (automatic_threshold_micropoints) |value|
-            try update.bindInt(6, value)
-        else
-            try update.bindNull(6);
-        if (automatic_redemption_micropoints) |value|
-            try update.bindInt(7, value)
-        else
-            try update.bindNull(7);
-        if (automatic_upload_credit_bytes) |value|
-            try update.bindInt(8, value)
-        else
-            try update.bindNull(8);
-        try update.bindInt(9, watermark);
-        try update.bindInt(10, now);
-        try update.bindInt(11, principal.admin_id);
-        try update.stepDone();
-        try self.store.database.exec(
-            self.allocator,
-            "DELETE FROM bonus_accrual_state;",
-        );
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "bonus.policy.set",
-            "bonus_policy",
-            1,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const watermark = try maxLedgerId(&tx);
+        var row = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.BonusPolicyMissing;
+        row.enabled = enabled;
+        row.micropoints_per_seed_hour = micropoints_per_seed_hour;
+        row.maximum_credited_torrents = maximum_credited_torrents;
+        row.minimum_seed_seconds = minimum_seconds;
+        row.balance_cap_micropoints = balance_cap_micropoints;
+        row.automatic_redemption_threshold_micropoints = automatic_threshold_micropoints;
+        row.automatic_redemption_micropoints = automatic_redemption_micropoints;
+        row.automatic_upload_credit_bytes = automatic_upload_credit_bytes;
+        row.accrue_after_ledger_id = watermark;
+        row.generation += 1;
+        row.updated_at = now;
+        row.updated_by = principal.admin_id;
+        try updateRow(model.BonusPolicies, &tx, row);
+        try clearTable(model.BonusAccrualStates, &tx);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "bonus.policy.set", "bonus_policy", 1, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"policy\":{{" ++
@@ -2749,16 +1893,8 @@ pub const Service = struct {
             },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -2835,80 +1971,42 @@ pub const Service = struct {
     ) !MutationResponse {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const user_id = try resolveUserIdentifier(self, user_identifier);
-        var totals = try self.store.database.prepare(
-            self.allocator,
-            "SELECT bonus_micropoints,credited_uploaded FROM user_totals " ++
-                "WHERE user_id=?1;",
-        );
-        defer totals.finalize();
-        try totals.bindInt(1, user_id);
-        if (try totals.step() != .row) return error.NamedObjectNotFound;
-        const current_bonus = totals.columnInt(0);
-        const current_upload = totals.columnInt(1);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user_id = try resolveUserIdentifier(&tx, user_identifier);
+        var totals = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
+            return error.NamedObjectNotFound;
         const next_bonus = std.math.add(
             i64,
-            current_bonus,
+            totals.bonus_micropoints,
             micropoints_delta,
         ) catch return error.BonusBalanceOverflow;
         const next_upload = std.math.add(
             i64,
-            current_upload,
+            totals.credited_uploaded,
             upload_credit_delta,
         ) catch return error.AccountingOverflow;
         if (next_bonus < 0) return error.InsufficientBonusBalance;
         if (next_upload < 0) return error.AccountingOverflow;
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE user_totals SET bonus_micropoints=?2," ++
-                "credited_uploaded=?3,updated_at=?4 WHERE user_id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, user_id);
-        try update.bindInt(2, next_bonus);
-        try update.bindInt(3, next_upload);
-        try update.bindInt(4, now);
-        try update.stepDone();
-        var ledger = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO bonus_ledger(" ++
-                "user_id,occurred_at,kind,micropoints_delta," ++
-                "upload_credit_delta,admin_id,reason" ++
-                ") VALUES(?1,?2,?3,?4,?5,?6,?7);",
-        );
-        defer ledger.finalize();
-        try ledger.bindInt(1, user_id);
-        try ledger.bindInt(2, now);
-        try ledger.bindText(3, kind);
-        try ledger.bindInt(4, micropoints_delta);
-        try ledger.bindInt(5, upload_credit_delta);
-        try ledger.bindInt(6, principal.admin_id);
-        try ledger.bindText(7, reason);
-        try ledger.stepDone();
-        const ledger_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        totals.bonus_micropoints = next_bonus;
+        totals.credited_uploaded = next_upload;
+        totals.updated_at = now;
+        try updateRow(model.UserTotalsTable, &tx, totals);
+        const ledger = try insertRow(model.BonusLedger, &tx, .{
+            .user_id = user_id,
+            .occurred_at = now,
+            .kind = kind,
+            .micropoints_delta = micropoints_delta,
+            .upload_credit_delta = upload_credit_delta,
+            .admin_id = principal.admin_id,
+            .reason = reason,
+        });
+        const ledger_id = ledger.id;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             if (std.mem.eql(u8, kind, "redemption"))
@@ -2937,16 +2035,8 @@ pub const Service = struct {
             },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -2968,77 +2058,30 @@ pub const Service = struct {
         try validateManagedLimits(limits);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
         const user_id = if (user_identifier) |identifier|
-            try resolveUserIdentifier(self, identifier)
+            try resolveUserIdentifier(&tx, identifier)
         else
             null;
         if (user_id) |id| {
-            var update = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO user_limit_overrides(" ++
-                    "user_id,max_sessions,max_leech_torrents," ++
-                    "max_seed_torrents,max_sessions_per_torrent," ++
-                    "max_source_prefixes,requests_per_second," ++
-                    "request_burst,minimum_announce_interval_seconds" ++
-                    ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) " ++
-                    "ON CONFLICT(user_id) DO UPDATE SET " ++
-                    "max_sessions=excluded.max_sessions," ++
-                    "max_leech_torrents=excluded.max_leech_torrents," ++
-                    "max_seed_torrents=excluded.max_seed_torrents," ++
-                    "max_sessions_per_torrent=" ++
-                    "excluded.max_sessions_per_torrent," ++
-                    "max_source_prefixes=excluded.max_source_prefixes," ++
-                    "requests_per_second=excluded.requests_per_second," ++
-                    "request_burst=excluded.request_burst," ++
-                    "minimum_announce_interval_seconds=" ++
-                    "excluded.minimum_announce_interval_seconds;",
-            );
-            defer update.finalize();
-            try bindPrincipalLimits(&update, 1, id, limits);
-            try update.stepDone();
+            var row = limitOverride(id, limits);
+            if (try model.UserLimitOverrides.get(&tx, .{id})) |existing|
+                row.ratio_policy_id = existing.ratio_policy_id;
+            upsert(model.UserLimitOverrides, &tx, row) catch |err| return mapConstraint(err);
         } else {
-            var update = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE limit_policies SET max_sessions=?1," ++
-                    "max_leech_torrents=?2,max_seed_torrents=?3," ++
-                    "max_sessions_per_torrent=?4,max_source_prefixes=?5," ++
-                    "requests_per_second=?6,request_burst=?7," ++
-                    "minimum_announce_interval_seconds=?8," ++
-                    "updated_at=?9,updated_by=?10 WHERE id=1;",
-            );
-            defer update.finalize();
-            try bindLimitFields(&update, 1, limits);
-            try update.bindInt(9, now);
-            try update.bindInt(10, principal.admin_id);
-            try update.stepDone();
+            var row = try model.LimitPolicies.get(&tx, .{@as(i64, 1)}) orelse
+                return error.LimitPolicyNotFound;
+            inline for (limit_fields) |name| @field(row, name) = @field(limits, name);
+            row.updated_at = now;
+            row.updated_by = principal.admin_id;
+            try updateRow(model.LimitPolicies, &tx, row);
         }
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             "user.limits.set",
@@ -3061,16 +2104,8 @@ pub const Service = struct {
                 .{generation},
             );
         errdefer allocatorFreeAndWipe(self.allocator, final_response);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            final_response,
-            now,
-        );
-        try transaction.commit();
+        try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, final_response, now);
+        try tx.commit();
         return .{
             .allocator = self.allocator,
             .status = 200,
@@ -3090,83 +2125,30 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user_id = try resolveUserIdentifier(&tx, user_identifier);
+        if (try model.UserLimitOverrides.get(&tx, .{user_id})) |existing| {
+            if (existing.ratio_policy_id == null) {
+                try model.UserLimitOverrides.deleteRow(&tx, existing);
+            } else {
+                try updateRow(model.UserLimitOverrides, &tx, .{
+                    .user_id = user_id,
+                    .ratio_policy_id = existing.ratio_policy_id,
+                });
+            }
         }
-        const user_id = try resolveUserIdentifier(self, user_identifier);
-        var clear = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE user_limit_overrides SET max_sessions=NULL," ++
-                "max_leech_torrents=NULL,max_seed_torrents=NULL," ++
-                "max_sessions_per_torrent=NULL,max_source_prefixes=NULL," ++
-                "requests_per_second=NULL,request_burst=NULL," ++
-                "minimum_announce_interval_seconds=NULL WHERE user_id=?1;",
-        );
-        defer clear.finalize();
-        try clear.bindInt(1, user_id);
-        try clear.stepDone();
-        var prune = try self.store.database.prepare(
-            self.allocator,
-            "DELETE FROM user_limit_overrides WHERE user_id=?1 " ++
-                "AND ratio_policy_id IS NULL;",
-        );
-        defer prune.finalize();
-        try prune.bindInt(1, user_id);
-        try prune.stepDone();
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "user.limits.clear",
-            "user",
-            user_id,
-            now,
-        );
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "user.limits.clear", "user", user_id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d}," ++
                 "\"scope\":\"default\",\"user_id\":{d}}}",
             .{ generation, user_id },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setAnomalyPolicy(
@@ -3181,95 +2163,32 @@ pub const Service = struct {
         try validateAnomalyPolicy(anomaly_policy);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE anomaly_policies SET " ++
-                "maximum_upload_bytes_per_second=?1," ++
-                "maximum_download_bytes_per_second=?2," ++
-                "large_baseline_bytes=?3,identity_window_seconds=?4," ++
-                "maximum_keys_per_peer=?5," ++
-                "maximum_sources_per_credential=?6," ++
-                "retention_seconds=?7,generation=?8,updated_at=?9," ++
-                "updated_by=?10 WHERE id=1;",
-        );
-        defer update.finalize();
-        try update.bindInt(
-            1,
-            @intCast(anomaly_policy.maximum_upload_bytes_per_second),
-        );
-        try update.bindInt(
-            2,
-            @intCast(anomaly_policy.maximum_download_bytes_per_second),
-        );
-        try update.bindInt(3, @intCast(anomaly_policy.large_baseline_bytes));
-        try update.bindInt(4, anomaly_policy.identity_window_seconds);
-        try update.bindInt(5, anomaly_policy.maximum_keys_per_peer);
-        try update.bindInt(
-            6,
-            anomaly_policy.maximum_sources_per_credential,
-        );
-        try update.bindInt(7, anomaly_policy.retention_seconds);
-        try update.bindInt(8, @intCast(generation));
-        try update.bindInt(9, now);
-        try update.bindInt(10, principal.admin_id);
-        try update.stepDone();
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "anomaly.policy.set",
-            "anomaly_policy",
-            1,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        var row = try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.AnomalyPolicyNotFound;
+        row.maximum_upload_bytes_per_second = @intCast(anomaly_policy.maximum_upload_bytes_per_second);
+        row.maximum_download_bytes_per_second = @intCast(anomaly_policy.maximum_download_bytes_per_second);
+        row.large_baseline_bytes = @intCast(anomaly_policy.large_baseline_bytes);
+        row.identity_window_seconds = anomaly_policy.identity_window_seconds;
+        row.maximum_keys_per_peer = anomaly_policy.maximum_keys_per_peer;
+        row.maximum_sources_per_credential = anomaly_policy.maximum_sources_per_credential;
+        row.retention_seconds = anomaly_policy.retention_seconds;
+        row.generation = @intCast(generation);
+        row.updated_at = now;
+        row.updated_by = principal.admin_id;
+        try updateRow(model.AnomalyPolicies, &tx, row);
+        try appendAudit(&tx, principal, request_id, "anomaly.policy.set", "anomaly_policy", 1, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d}," ++
                 "\"anomaly_policy\":{{\"id\":1}}}}",
             .{generation},
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setHeuristicPolicy(
@@ -3284,118 +2203,46 @@ pub const Service = struct {
         try validateHeuristicPolicy(policy_value);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        var row = try model.ResponsePolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.HeuristicPolicyNotFound;
+        row.enabled = policy_value.enabled;
+        row.decay_interval_seconds = @intCast(policy_value.decay_interval_seconds);
+        row.decay_points = @intCast(policy_value.decay_points);
+        row.maximum_score = @intCast(policy_value.maximum_score);
+        row.warn_threshold = @intCast(policy_value.warn_threshold);
+        row.throttle_threshold = @intCast(policy_value.throttle_threshold);
+        row.hold_credit_threshold = @intCast(policy_value.hold_credit_threshold);
+        row.quarantine_threshold = @intCast(policy_value.quarantine_threshold);
+        row.restrict_leech_threshold = @intCast(policy_value.restrict_leech_threshold);
+        row.response_duration_seconds = @intCast(policy_value.response_duration_seconds);
+        row.throttle_requests_per_second = policy_value.throttle_requests_per_second;
+        row.throttle_request_burst = policy_value.throttle_request_burst;
+        row.throttle_minimum_interval_seconds = policy_value.throttle_minimum_interval_seconds;
+        row.generation = @intCast(generation);
+        row.updated_at = now;
+        row.updated_by = principal.admin_id;
+        try updateRow(model.ResponsePolicies, &tx, row);
+        try markAllAnomaliesDirty(&tx, null);
+        for (try model.HeuristicResponses.collect(&tx, .{})) |response| {
+            var cleared = response;
+            cleared.level = .observe;
+            cleared.expires_at = null;
+            cleared.updated_at = now;
+            try model.HeuristicResponses.update(&tx, cleared);
         }
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE anomaly_response_policies SET enabled=?1," ++
-                "decay_interval_seconds=?2,decay_points=?3," ++
-                "maximum_score=?4,warn_threshold=?5," ++
-                "throttle_threshold=?6,hold_credit_threshold=?7," ++
-                "quarantine_threshold=?8,restrict_leech_threshold=?9," ++
-                "response_duration_seconds=?10," ++
-                "throttle_requests_per_second=?11," ++
-                "throttle_request_burst=?12," ++
-                "throttle_minimum_interval_seconds=?13,generation=?14," ++
-                "updated_at=?15,updated_by=?16 WHERE id=1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, @intFromBool(policy_value.enabled));
-        try update.bindInt(
-            2,
-            @intCast(policy_value.decay_interval_seconds),
-        );
-        try update.bindInt(3, @intCast(policy_value.decay_points));
-        try update.bindInt(4, @intCast(policy_value.maximum_score));
-        try update.bindInt(5, @intCast(policy_value.warn_threshold));
-        try update.bindInt(6, @intCast(policy_value.throttle_threshold));
-        try update.bindInt(7, @intCast(policy_value.hold_credit_threshold));
-        try update.bindInt(8, @intCast(policy_value.quarantine_threshold));
-        try update.bindInt(
-            9,
-            @intCast(policy_value.restrict_leech_threshold),
-        );
-        try update.bindInt(
-            10,
-            @intCast(policy_value.response_duration_seconds),
-        );
-        try update.bindInt(11, policy_value.throttle_requests_per_second);
-        try update.bindInt(12, policy_value.throttle_request_burst);
-        try update.bindInt(
-            13,
-            policy_value.throttle_minimum_interval_seconds,
-        );
-        try update.bindInt(14, @intCast(generation));
-        try update.bindInt(15, now);
-        try update.bindInt(16, principal.admin_id);
-        try update.stepDone();
-        try self.store.database.exec(
-            self.allocator,
-            "UPDATE anomalies SET score_dirty=1;",
-        );
-        var clear_responses = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE heuristic_responses SET level='observe'," ++
-                "expires_at=NULL,updated_at=?1;",
-        );
-        defer clear_responses.finalize();
-        try clear_responses.bindInt(1, now);
-        try clear_responses.stepDone();
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "heuristic.policy.set",
-            "heuristic_policy",
-            1,
-            now,
-        );
+        try appendAudit(&tx, principal, request_id, "heuristic.policy.set", "heuristic_policy", 1, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d}," ++
                 "\"heuristic_policy\":{{\"id\":1}}}}",
             .{generation},
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setAnomalyKindPolicy(
@@ -3417,91 +2264,27 @@ pub const Service = struct {
             return error.InvalidAnomalyKindPolicy;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var exists = try self.store.database.prepare(
-            self.allocator,
-            "SELECT 1 FROM anomaly_kind_policies WHERE kind=?1;",
-        );
-        defer exists.finalize();
-        try exists.bindText(1, kind);
-        if (try exists.step() != .row) return error.UnknownAnomalyKind;
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE anomaly_kind_policies SET enabled=?1,points=?2," ++
-                "contribution_cap=?3,generation=?4,updated_at=?5," ++
-                "updated_by=?6 WHERE kind=?7;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, @intFromBool(enabled));
-        try update.bindInt(2, points);
-        try update.bindInt(3, contribution_cap);
-        try update.bindInt(4, @intCast(generation));
-        try update.bindInt(5, now);
-        try update.bindInt(6, principal.admin_id);
-        try update.bindText(7, kind);
-        try update.stepDone();
-        var dirty = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE anomalies SET score_dirty=1 WHERE kind=?1;",
-        );
-        defer dirty.finalize();
-        try dirty.bindText(1, kind);
-        try dirty.stepDone();
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "anomaly.kind-policy.set",
-            "anomaly_kind_policy",
-            1,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var row = try model.KindPolicies.get(&tx, .{kind}) orelse return error.UnknownAnomalyKind;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        row.enabled = enabled;
+        row.points = points;
+        row.contribution_cap = contribution_cap;
+        row.generation = @intCast(generation);
+        row.updated_at = now;
+        row.updated_by = principal.admin_id;
+        try updateRow(model.KindPolicies, &tx, row);
+        try markAllAnomaliesDirty(&tx, kind);
+        try appendAudit(&tx, principal, request_id, "anomaly.kind-policy.set", "anomaly_kind_policy", 1, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"kind\":{f}}}",
             .{ generation, std.json.fmt(kind, .{}) },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn transitionAnomaly(
@@ -3519,80 +2302,32 @@ pub const Service = struct {
         try validateReason(reason);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var find = try self.store.database.prepare(
-            self.allocator,
-            "SELECT state FROM anomalies WHERE id=?1;",
-        );
-        defer find.finalize();
-        try find.bindInt(1, anomaly_id);
-        if (try find.step() != .row) return error.AnomalyNotFound;
-        const current = try find.columnText(0);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var anomaly = try model.Anomalies.get(&tx, .{anomaly_id}) orelse return error.AnomalyNotFound;
         switch (action) {
             .review => {
-                if (!std.mem.eql(u8, current, "open"))
-                    return error.InvalidAnomalyTransition;
-                var update = try self.store.database.prepare(
-                    self.allocator,
-                    "UPDATE anomalies SET state='reviewing',reviewed_at=?2," ++
-                        "reviewed_by=?3 WHERE id=?1 AND state='open';",
-                );
-                defer update.finalize();
-                try update.bindInt(1, anomaly_id);
-                try update.bindInt(2, now);
-                try update.bindInt(3, principal.admin_id);
-                try update.stepDone();
+                if (anomaly.state != .open) return error.InvalidAnomalyTransition;
+                anomaly.state = .reviewing;
+                anomaly.reviewed_at = now;
+                anomaly.reviewed_by = principal.admin_id;
             },
             .resolve, .dismiss => {
-                if (!std.mem.eql(u8, current, "open") and
-                    !std.mem.eql(u8, current, "reviewing"))
+                if (anomaly.state != .open and anomaly.state != .reviewing)
                     return error.InvalidAnomalyTransition;
-                var update = try self.store.database.prepare(
-                    self.allocator,
-                    "UPDATE anomalies SET state=?2,resolution=?3," ++
-                        "resolved_at=?4,resolved_by=?5,score_dirty=1 " ++
-                        "WHERE id=?1 AND state IN ('open','reviewing');",
-                );
-                defer update.finalize();
-                try update.bindInt(1, anomaly_id);
-                try update.bindText(
-                    2,
-                    if (action == .resolve) "resolved" else "dismissed",
-                );
-                try update.bindText(3, reason);
-                try update.bindInt(4, now);
-                try update.bindInt(5, principal.admin_id);
-                try update.stepDone();
+                anomaly.state = if (action == .resolve) .resolved else .dismissed;
+                anomaly.resolution = reason;
+                anomaly.resolved_at = now;
+                anomaly.resolved_by = principal.admin_id;
+                anomaly.score_dirty = true;
             },
         }
-        if (self.store.database.changes() != 1)
-            return error.InvalidAnomalyTransition;
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
+        try updateRow(model.Anomalies, &tx, anomaly);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAuditWithReason(
-            self,
+            &tx,
             principal,
             request_id,
             switch (action) {
@@ -3609,33 +2344,9 @@ pub const Service = struct {
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"anomaly\":{{" ++
                 "\"id\":{d},\"state\":\"{s}\"}}}}",
-            .{
-                generation,
-                anomaly_id,
-                switch (action) {
-                    .review => "reviewing",
-                    .resolve => "resolved",
-                    .dismiss => "dismissed",
-                },
-            },
+            .{ generation, anomaly_id, @tagName(anomaly.state) },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn restoreHeldCredit(
@@ -3652,147 +2363,58 @@ pub const Service = struct {
         try validateReason(reason);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var find = try self.store.database.prepare(
-            self.allocator,
-            "SELECT user_id,torrent_id,amount,state FROM held_credits " ++
-                "WHERE id=?1;",
-        );
-        defer find.finalize();
-        try find.bindInt(1, held_credit_id);
-        if (try find.step() != .row) return error.HeldCreditNotFound;
-        if (!std.mem.eql(u8, try find.columnText(3), "held"))
-            return error.HeldCreditAlreadyDecided;
-        const user_id = find.columnInt(0);
-        const torrent_id: ?i64 = if (find.columnIsNull(1))
-            null
-        else
-            find.columnInt(1);
-        const amount = find.columnInt(2);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var held = try model.HeldCredits.get(&tx, .{held_credit_id}) orelse
+            return error.HeldCreditNotFound;
+        if (held.state != .held) return error.HeldCreditAlreadyDecided;
+        const user_id = held.user_id;
+        const torrent_id = held.torrent_id;
+        const amount = held.amount;
         if (user_id <= 0 or amount <= 0)
             return error.InvalidHeldCreditRecord;
 
-        var global = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE user_totals SET credited_uploaded=" ++
-                "credited_uploaded+?2,updated_at=?3 WHERE user_id=?1;",
-        );
-        defer global.finalize();
-        try global.bindInt(1, user_id);
-        try global.bindInt(2, amount);
-        try global.bindInt(3, now);
-        try global.stepDone();
-        if (self.store.database.changes() != 1)
+        var global = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
             return error.InvalidHeldCreditRecord;
+        global.credited_uploaded = std.math.add(i64, global.credited_uploaded, amount) catch
+            return error.DatabaseConstraintOrWriteFailed;
+        global.updated_at = now;
+        try updateRow(model.UserTotalsTable, &tx, global);
         if (torrent_id) |id| {
-            var torrent = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE user_torrent_totals SET credited_uploaded=" ++
-                    "credited_uploaded+?3,last_activity_at=" ++
-                    "max(last_activity_at,?4) WHERE user_id=?1 " ++
-                    "AND torrent_id=?2;",
-            );
-            defer torrent.finalize();
-            try torrent.bindInt(1, user_id);
-            try torrent.bindInt(2, id);
-            try torrent.bindInt(3, amount);
-            try torrent.bindInt(4, now);
-            try torrent.stepDone();
-            if (self.store.database.changes() != 1)
+            var torrent = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, id }) orelse
                 return error.InvalidHeldCreditRecord;
+            torrent.credited_uploaded = std.math.add(i64, torrent.credited_uploaded, amount) catch
+                return error.DatabaseConstraintOrWriteFailed;
+            torrent.last_activity_at = @max(torrent.last_activity_at, now);
+            try updateRow(model.UserTorrentTotalsTable, &tx, torrent);
         }
-        var adjustment = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO manual_adjustments(" ++
-                "user_id,torrent_id,upload_credit_delta," ++
-                "download_charge_delta,admin_id,reason,created_at" ++
-                ") VALUES(?1,?2,?3,0,?4,?5,?6);",
-        );
-        defer adjustment.finalize();
-        try adjustment.bindInt(1, user_id);
-        if (torrent_id) |id|
-            try adjustment.bindInt(2, id)
-        else
-            try adjustment.bindNull(2);
-        try adjustment.bindInt(3, amount);
-        try adjustment.bindInt(4, principal.admin_id);
-        try adjustment.bindText(5, reason);
-        try adjustment.bindInt(6, now);
-        try adjustment.stepDone();
-        const adjustment_id = self.store.database.lastInsertRowId();
-        var restore = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE held_credits SET state='restored',restored_at=?2," ++
-                "restored_by=?3,restoration_adjustment_id=?4,reason=?5 " ++
-                "WHERE id=?1 AND state='held';",
-        );
-        defer restore.finalize();
-        try restore.bindInt(1, held_credit_id);
-        try restore.bindInt(2, now);
-        try restore.bindInt(3, principal.admin_id);
-        try restore.bindInt(4, adjustment_id);
-        try restore.bindText(5, reason);
-        try restore.stepDone();
-        if (self.store.database.changes() != 1)
-            return error.HeldCreditAlreadyDecided;
-        const generation = try bumpGeneration(
-            self,
-            principal.admin_id,
-            now,
-        );
-        try appendAuditWithReason(
-            self,
-            principal,
-            request_id,
-            "held-credit.restore",
-            "held_credit",
-            held_credit_id,
-            reason,
-            now,
-        );
+        const adjustment = try insertRow(model.ManualAdjustments, &tx, .{
+            .user_id = user_id,
+            .torrent_id = torrent_id,
+            .upload_credit_delta = amount,
+            .download_charge_delta = 0,
+            .admin_id = principal.admin_id,
+            .reason = reason,
+            .created_at = now,
+        });
+        held.state = .restored;
+        held.restored_at = now;
+        held.restored_by = principal.admin_id;
+        held.restoration_adjustment_id = adjustment.id;
+        held.reason = reason;
+        try updateRow(model.HeldCredits, &tx, held);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAuditWithReason(&tx, principal, request_id, "held-credit.restore", "held_credit", held_credit_id, reason, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"held_credit\":{{" ++
                 "\"id\":{d},\"state\":\"restored\",\"amount\":{d}," ++
                 "\"adjustment_id\":{d}}}}}",
-            .{ generation, held_credit_id, amount, adjustment_id },
+            .{ generation, held_credit_id, amount, adjustment.id },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn evaluateHeuristicResponses(
@@ -3806,62 +2428,42 @@ pub const Service = struct {
             return error.InvalidHeuristicEvaluation;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        const response_policy = try loadHeuristicPolicy(self);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        const response_policy = try loadHeuristicPolicy(&tx);
         try validateHeuristicPolicy(response_policy);
 
         var dirty: [256]DirtyScoreCandidate = undefined;
         var dirty_count: usize = 0;
-        var dirty_query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT a.id,a.user_id,a.count,a.state,k.enabled,k.points," ++
-                "k.contribution_cap,COALESCE(c.score,0)," ++
-                "COALESCE(c.scored_count,0),COALESCE(c.decayed_at,?2) " ++
-                "FROM anomalies a LEFT JOIN anomaly_kind_policies k " ++
-                "ON k.kind=a.kind LEFT JOIN anomaly_score_contributions c " ++
-                "ON c.anomaly_id=a.id WHERE a.score_dirty=1 " ++
-                "ORDER BY a.id LIMIT ?1;",
-        );
-        defer dirty_query.finalize();
-        try dirty_query.bindInt(1, @intCast(maximum_anomalies));
-        try dirty_query.bindInt(2, now);
-        while (try dirty_query.step() == .row) {
-            if (dirty_query.columnIsNull(4))
-                return error.UnknownAnomalyKind;
-            const count = dirty_query.columnInt(2);
-            const points = dirty_query.columnInt(5);
-            const cap = dirty_query.columnInt(6);
-            const contribution = dirty_query.columnInt(7);
-            const scored_count = dirty_query.columnInt(8);
-            const decayed_at = dirty_query.columnInt(9);
-            if (count < 0 or points < 0 or cap < 0 or contribution < 0 or
-                scored_count < 0 or scored_count > count or
-                decayed_at < 0 or decayed_at > now)
-                return error.InvalidAnomalyScoreRecord;
-            const state = try dirty_query.columnText(3);
-            const active = std.mem.eql(u8, state, "open") or
-                std.mem.eql(u8, state, "reviewing");
-            if (!active and
-                !std.mem.eql(u8, state, "resolved") and
-                !std.mem.eql(u8, state, "dismissed"))
-                return error.InvalidAnomalyState;
-            dirty[dirty_count] = .{
-                .anomaly_id = dirty_query.columnInt(0),
-                .user_id = dirty_query.columnInt(1),
-                .count = @intCast(count),
-                .active = active,
-                .kind_enabled = dirty_query.columnInt(4) != 0,
-                .points = @intCast(points),
-                .cap = @intCast(cap),
-                .contribution = @intCast(contribution),
-                .scored_count = @intCast(scored_count),
-                .decayed_at = decayed_at,
-            };
-            dirty_count += 1;
+        {
+            var it = try model.Anomalies.scanIndex(&tx, 1, .{true}, .{});
+            defer it.deinit();
+            while (dirty_count < maximum_anomalies) {
+                const anomaly = try it.next() orelse break;
+                const kind = try model.KindPolicies.get(&tx, .{anomaly.kind}) orelse
+                    return error.UnknownAnomalyKind;
+                const stored = try model.ScoreContributions.get(&tx, .{anomaly.id});
+                const contribution = if (stored) |value| value.score else 0;
+                const scored_count = if (stored) |value| value.scored_count else 0;
+                const decayed_at = if (stored) |value| value.decayed_at else now;
+                if (anomaly.count < 0 or kind.points < 0 or kind.contribution_cap < 0 or
+                    contribution < 0 or scored_count < 0 or scored_count > anomaly.count or
+                    decayed_at < 0 or decayed_at > now)
+                    return error.InvalidAnomalyScoreRecord;
+                dirty[dirty_count] = .{
+                    .anomaly_id = anomaly.id,
+                    .user_id = anomaly.user_id,
+                    .count = @intCast(anomaly.count),
+                    .active = anomaly.state == .open or anomaly.state == .reviewing,
+                    .kind_enabled = kind.enabled,
+                    .points = @intCast(kind.points),
+                    .cap = @intCast(kind.contribution_cap),
+                    .contribution = @intCast(contribution),
+                    .scored_count = @intCast(scored_count),
+                    .decayed_at = decayed_at,
+                };
+                dirty_count += 1;
+            }
         }
 
         var touched: [512]TouchedScore = undefined;
@@ -3891,10 +2493,7 @@ pub const Service = struct {
                 ) catch std.math.maxInt(u64);
                 const kind_headroom = candidate.cap -|
                     @min(next_contribution, candidate.cap);
-                const current_user = try loadUserAnomalyScore(
-                    self,
-                    candidate.user_id,
-                );
+                const current_user = try loadUserAnomalyScore(&tx, candidate.user_id);
                 const user_after_decay = current_user -|
                     (candidate.contribution - decayed.score);
                 const user_headroom = response_policy.maximum_score -|
@@ -3903,121 +2502,67 @@ pub const Service = struct {
                 next_contribution += added;
                 increased = added != 0;
             }
-            try updateContribution(
-                self,
-                candidate,
-                next_contribution,
-                decayed.decayed_at,
-                now,
-            );
-            const delta = signedScoreDelta(
-                candidate.contribution,
-                next_contribution,
-            );
+            try updateContribution(&tx, candidate, next_contribution, decayed.decayed_at, now);
+            const delta = signedScoreDelta(candidate.contribution, next_contribution);
             if (delta != 0)
-                try applyUserScoreDelta(
-                    self,
-                    candidate.user_id,
-                    delta,
-                    response_policy.maximum_score,
-                    now,
-                );
-            try noteTouched(
-                &touched,
-                &touched_count,
-                candidate.user_id,
-                increased,
-            );
+                try applyUserScoreDelta(&tx, candidate.user_id, delta, response_policy.maximum_score, now);
+            try noteTouched(&touched, &touched_count, candidate.user_id, increased);
         }
 
-        const Due = struct {
-            anomaly_id: i64,
-            user_id: i64,
-            score: u64,
-            decayed_at: i64,
-        };
-        var due: [256]Due = undefined;
+        // Contributions due for decay, oldest first (decayed_at, anomaly_id).
+        var due: [256]model.ScoreContribution = undefined;
         var due_count: usize = 0;
-        var due_query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT anomaly_id,user_id,score,decayed_at " ++
-                "FROM anomaly_score_contributions WHERE score>0 " ++
-                "AND decayed_at+?1<=?2 ORDER BY decayed_at,anomaly_id " ++
-                "LIMIT ?3;",
-        );
-        defer due_query.finalize();
-        try due_query.bindInt(
-            1,
-            @intCast(response_policy.decay_interval_seconds),
-        );
-        try due_query.bindInt(2, now);
-        try due_query.bindInt(3, @intCast(maximum_decay));
-        while (try due_query.step() == .row) {
-            const score = due_query.columnInt(2);
-            const decayed_at = due_query.columnInt(3);
-            if (score < 0 or decayed_at < 0 or decayed_at > now)
-                return error.InvalidAnomalyScoreRecord;
-            due[due_count] = .{
-                .anomaly_id = due_query.columnInt(0),
-                .user_id = due_query.columnInt(1),
-                .score = @intCast(score),
-                .decayed_at = decayed_at,
-            };
-            due_count += 1;
+        {
+            const interval: i64 = @intCast(response_policy.decay_interval_seconds);
+            var it = try model.ScoreContributions.scanIndex(&tx, 0, .{}, .{});
+            defer it.deinit();
+            while (due_count < maximum_decay) {
+                const contribution = try it.next() orelse break;
+                if (contribution.decayed_at +| interval > now) break;
+                if (contribution.score < 0 or contribution.decayed_at < 0 or contribution.decayed_at > now)
+                    return error.InvalidAnomalyScoreRecord;
+                due[due_count] = contribution;
+                due_count += 1;
+            }
         }
         for (due[0..due_count]) |candidate| {
+            const score: u64 = @intCast(candidate.score);
             const decayed = decayContribution(
-                candidate.score,
+                score,
                 candidate.decayed_at,
                 now,
                 response_policy.decay_interval_seconds,
                 response_policy.decay_points,
             );
-            if (decayed.score != candidate.score) {
-                var update = try self.store.database.prepare(
-                    self.allocator,
-                    "UPDATE anomaly_score_contributions SET score=?1," ++
-                        "decayed_at=?2,updated_at=?3 WHERE anomaly_id=?4;",
-                );
-                defer update.finalize();
-                try update.bindInt(1, @intCast(decayed.score));
-                try update.bindInt(2, decayed.decayed_at);
-                try update.bindInt(3, now);
-                try update.bindInt(4, candidate.anomaly_id);
-                try update.stepDone();
+            if (decayed.score != score) {
+                var updated = candidate;
+                updated.score = @intCast(decayed.score);
+                updated.decayed_at = decayed.decayed_at;
+                updated.updated_at = now;
+                try model.ScoreContributions.update(&tx, updated);
                 try applyUserScoreDelta(
-                    self,
+                    &tx,
                     candidate.user_id,
-                    signedScoreDelta(candidate.score, decayed.score),
+                    signedScoreDelta(score, decayed.score),
                     response_policy.maximum_score,
                     now,
                 );
-                try noteTouched(
-                    &touched,
-                    &touched_count,
-                    candidate.user_id,
-                    false,
-                );
+                try noteTouched(&touched, &touched_count, candidate.user_id, false);
             }
         }
 
         var response_changes: [512]ResponseChange = undefined;
         var response_change_count: usize = 0;
         for (touched[0..touched_count]) |entry| {
-            const score = try loadUserAnomalyScore(self, entry.user_id);
+            const score = try loadUserAnomalyScore(&tx, entry.user_id);
             const desired = responseLevel(response_policy, score);
-            const existing = try loadHeuristicResponse(self, entry.user_id);
+            const existing = try loadHeuristicResponse(&tx, entry.user_id);
             const transition = existing.level != desired or
                 (desired != .observe and entry.increased and
                     (existing.expires_at == null or
                         existing.expires_at.? <= now));
             if (!transition) {
-                try updateHeuristicResponseScore(
-                    self,
-                    entry.user_id,
-                    score,
-                    now,
-                );
+                try updateHeuristicResponseScore(&tx, entry.user_id, score, now);
                 continue;
             }
             response_changes[response_change_count] = .{
@@ -4030,25 +2575,13 @@ pub const Service = struct {
 
         var generation: ?u64 = null;
         if (response_change_count != 0) {
-            generation = try bumpSystemGeneration(self, now);
+            generation = try bumpSystemGeneration(&tx, now);
             for (response_changes[0..response_change_count]) |change| {
-                try storeHeuristicResponse(
-                    self,
-                    change,
-                    response_policy.response_duration_seconds,
-                    generation.?,
-                    now,
-                );
-                try appendSystemHeuristicAudit(
-                    self,
-                    change.user_id,
-                    change.level,
-                    change.score,
-                    now,
-                );
+                try storeHeuristicResponse(&tx, change, response_policy.response_duration_seconds, generation.?, now);
+                try appendSystemHeuristicAudit(&tx, change.user_id, change.level, change.score, now);
             }
         }
-        try transaction.commit();
+        try tx.commit();
         return .{
             .anomalies_examined = dirty_count,
             .contributions_decayed = due_count,
@@ -4083,28 +2616,12 @@ pub const Service = struct {
             return error.InvalidRatioPolicy;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
         const user_id = if (user_identifier) |identifier|
-            try resolveUserIdentifier(self, identifier)
+            try resolveUserIdentifier(&tx, identifier)
         else
             null;
         var name_buffer: [64]u8 = undefined;
@@ -4112,57 +2629,30 @@ pub const Service = struct {
             try std.fmt.bufPrint(&name_buffer, "user:{d}", .{id})
         else
             "default";
-        var upsert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO ratio_policies(" ++
-                "name,minimum_ratio_bp,grace_download_bytes,grace_seconds," ++
-                "maximum_hit_and_runs,restriction_seconds," ++
-                "seed_only_recovery,enabled" ++
-                ") VALUES(?1,?2,?3,?4,?5,?6,?7,1) " ++
-                "ON CONFLICT(name) DO UPDATE SET " ++
-                "minimum_ratio_bp=excluded.minimum_ratio_bp," ++
-                "grace_download_bytes=excluded.grace_download_bytes," ++
-                "grace_seconds=excluded.grace_seconds," ++
-                "maximum_hit_and_runs=excluded.maximum_hit_and_runs," ++
-                "restriction_seconds=excluded.restriction_seconds," ++
-                "seed_only_recovery=excluded.seed_only_recovery,enabled=1;",
-        );
-        defer upsert.finalize();
-        try upsert.bindText(1, policy_name);
-        try upsert.bindInt(2, minimum_ratio_bp);
-        try upsert.bindInt(3, @intCast(download_grace_bytes));
-        try upsert.bindInt(4, @intCast(account_age_grace_seconds));
-        try upsert.bindInt(5, maximum_hit_and_runs);
-        if (restriction_seconds) |seconds|
-            try upsert.bindInt(6, @intCast(seconds))
-        else
-            try upsert.bindNull(6);
-        try upsert.bindInt(7, @intFromBool(seed_only_recovery));
-        try upsert.stepDone();
-
-        var find = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM ratio_policies WHERE name=?1;",
-        );
-        defer find.finalize();
-        try find.bindText(1, policy_name);
-        if (try find.step() != .row) return error.RatioPolicyNotFound;
-        const policy_id = find.columnInt(0);
+        var row: model.RatioPolicy = try model.RatioPolicies.getUnique(&tx, 0, .{policy_name}) orelse
+            .{ .name = policy_name, .minimum_ratio_bp = 0, .grace_download_bytes = 0, .grace_seconds = 0 };
+        row.minimum_ratio_bp = minimum_ratio_bp;
+        row.grace_download_bytes = @intCast(download_grace_bytes);
+        row.grace_seconds = @intCast(account_age_grace_seconds);
+        row.maximum_hit_and_runs = maximum_hit_and_runs;
+        row.restriction_seconds = if (restriction_seconds) |seconds| @intCast(seconds) else null;
+        row.seed_only_recovery = seed_only_recovery;
+        row.enabled = true;
+        const policy_id = if (row.id == 0)
+            (try insertRow(model.RatioPolicies, &tx, row)).id
+        else blk: {
+            try updateRow(model.RatioPolicies, &tx, row);
+            break :blk row.id;
+        };
         if (user_id) |id| {
-            var attach = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO user_limit_overrides(user_id,ratio_policy_id) " ++
-                    "VALUES(?1,?2) ON CONFLICT(user_id) DO UPDATE SET " ++
-                    "ratio_policy_id=excluded.ratio_policy_id;",
-            );
-            defer attach.finalize();
-            try attach.bindInt(1, id);
-            try attach.bindInt(2, policy_id);
-            try attach.stepDone();
+            var override = try model.UserLimitOverrides.get(&tx, .{id}) orelse
+                model.UserLimitOverride{ .user_id = id };
+            override.ratio_policy_id = policy_id;
+            upsert(model.UserLimitOverrides, &tx, override) catch |err| return mapConstraint(err);
         }
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             "ratio.policy.set",
@@ -4181,23 +2671,7 @@ pub const Service = struct {
                 minimum_ratio_bp,
             },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn evaluateRatioEnforcement(
@@ -4210,229 +2684,70 @@ pub const Service = struct {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
 
-        const Candidate = struct {
-            user_id: i64,
-            created_at: i64,
-            credited_uploaded: u64,
-            charged_downloaded: u64,
-            minimum_ratio_bp: u32,
-            grace_download_bytes: u64,
-            grace_seconds: u64,
-            maximum_hit_and_runs: u64,
-            restriction_seconds: ?u64,
-            seed_only_recovery: bool,
-            missed: u64,
-            seed_policy_violated: bool,
-            existing_id: ?i64,
-            existing_seed_only: bool,
-            should_restrict: bool = false,
-        };
-        var candidates: [256]Candidate = undefined;
-        var candidate_count: usize = 0;
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT u.id,u.created_at,x.credited_uploaded," ++
-                "x.charged_downloaded," ++
-                "CASE WHEN p.id IS NULL THEN d.minimum_ratio_bp " ++
-                "ELSE p.minimum_ratio_bp END," ++
-                "CASE WHEN p.id IS NULL THEN d.grace_download_bytes " ++
-                "ELSE p.grace_download_bytes END," ++
-                "CASE WHEN p.id IS NULL THEN d.grace_seconds " ++
-                "ELSE p.grace_seconds END," ++
-                "CASE WHEN p.id IS NULL THEN d.maximum_hit_and_runs " ++
-                "ELSE p.maximum_hit_and_runs END," ++
-                "CASE WHEN p.id IS NULL THEN d.restriction_seconds " ++
-                "ELSE p.restriction_seconds END," ++
-                "CASE WHEN p.id IS NULL THEN d.seed_only_recovery " ++
-                "ELSE p.seed_only_recovery END," ++
-                "(SELECT count(*) FROM snatches n WHERE n.user_id=u.id " ++
-                " AND n.obligation_state='missed')," ++
-                "EXISTS(SELECT 1 FROM snatches n WHERE n.user_id=u.id " ++
-                " AND n.obligation_state='missed' AND " ++
-                "(SELECT count(*) FROM snatches m WHERE m.user_id=u.id " ++
-                " AND m.obligation_state='missed')" ++
-                ">n.allowed_active_violations)," ++
-                "(SELECT e.id FROM enforcement_actions e " ++
-                " WHERE e.user_id=u.id AND e.source='policy' " ++
-                " AND e.action IN ('restrict_leech','suspend') " ++
-                " AND e.cleared_at IS NULL ORDER BY e.id DESC LIMIT 1)," ++
-                "(SELECT e.action FROM enforcement_actions e " ++
-                " WHERE e.user_id=u.id AND e.source='policy' " ++
-                " AND e.action IN ('restrict_leech','suspend') " ++
-                " AND e.cleared_at IS NULL ORDER BY e.id DESC LIMIT 1) " ++
-                "FROM users u JOIN user_totals x ON x.user_id=u.id " ++
-                "JOIN ratio_policies d ON d.name='default' AND d.enabled=1 " ++
-                "LEFT JOIN user_limit_overrides o ON o.user_id=u.id " ++
-                "LEFT JOIN ratio_policies p ON p.id=o.ratio_policy_id " ++
-                "AND p.enabled=1 WHERE u.state='enabled' AND u.id>?1 " ++
-                "ORDER BY u.id LIMIT ?2;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, self.ratio_scan_cursor);
-        try query.bindInt(2, @intCast(maximum_users));
-        var last_user_id = self.ratio_scan_cursor;
-        while (try query.step() == .row) {
-            const credited = query.columnInt(2);
-            const charged = query.columnInt(3);
-            const minimum = query.columnInt(4);
-            const grace_bytes = query.columnInt(5);
-            const grace_seconds = query.columnInt(6);
-            const maximum_hit_and_runs = query.columnInt(7);
-            const restriction = if (query.columnIsNull(8))
-                null
-            else
-                query.columnInt(8);
-            const missed = query.columnInt(10);
-            if (credited < 0 or charged < 0 or minimum < 0 or
-                minimum > std.math.maxInt(u32) or grace_bytes < 0 or
-                grace_seconds < 0 or maximum_hit_and_runs < 0 or
-                missed < 0 or (restriction != null and restriction.? <= 0))
-                return error.InvalidRatioPolicyRecord;
-            const existing_id = if (query.columnIsNull(12))
-                null
-            else
-                query.columnInt(12);
-            const existing_seed_only = if (query.columnIsNull(13))
-                false
-            else
-                std.mem.eql(
-                    u8,
-                    try query.columnText(13),
-                    "restrict_leech",
-                );
-            const created_at = query.columnInt(1);
-            const account_old_enough = created_at >= 0 and now >= created_at and
-                @as(u64, @intCast(now - created_at)) >=
-                    @as(u64, @intCast(grace_seconds));
-            const bad_ratio = account_old_enough and
-                @as(u64, @intCast(charged)) >
-                    @as(u64, @intCast(grace_bytes)) and
-                !accounting_arithmetic.meetsRatio(
-                    @intCast(credited),
-                    @intCast(charged),
-                    @intCast(minimum),
-                );
-            const too_many_hit_and_runs =
-                @as(u64, @intCast(missed)) >
-                @as(u64, @intCast(maximum_hit_and_runs));
-            candidates[candidate_count] = .{
-                .user_id = query.columnInt(0),
-                .created_at = created_at,
-                .credited_uploaded = @intCast(credited),
-                .charged_downloaded = @intCast(charged),
-                .minimum_ratio_bp = @intCast(minimum),
-                .grace_download_bytes = @intCast(grace_bytes),
-                .grace_seconds = @intCast(grace_seconds),
-                .maximum_hit_and_runs = @intCast(maximum_hit_and_runs),
-                .restriction_seconds = if (restriction) |seconds|
-                    @intCast(seconds)
-                else
-                    null,
-                .seed_only_recovery = query.columnInt(9) != 0,
-                .missed = @intCast(missed),
-                .seed_policy_violated = query.columnInt(11) != 0,
-                .existing_id = existing_id,
-                .existing_seed_only = existing_seed_only,
-                .should_restrict = bad_ratio or too_many_hit_and_runs or
-                    query.columnInt(11) != 0,
-            };
-            last_user_id = candidates[candidate_count].user_id;
-            candidate_count += 1;
-        }
+        var candidates: [256]RatioCandidate = undefined;
+        var scan: RatioScan = undefined;
         var transitions: usize = 0;
-        for (candidates[0..candidate_count]) |candidate| {
-            const action_changed = candidate.existing_id != null and
-                candidate.should_restrict and
-                candidate.existing_seed_only != candidate.seed_only_recovery;
-            if ((candidate.should_restrict and candidate.existing_id == null) or
-                (!candidate.should_restrict and candidate.existing_id != null) or
-                action_changed)
-                transitions += 1;
+        {
+            var tx = try self.store.read();
+            defer tx.deinit();
+            scan = try collectRatioCandidates(&tx, self.ratio_scan_cursor, maximum_users, now, &candidates);
+            transitions = countRatioTransitions(candidates[0..scan.count]);
         }
         var generation: ?u64 = null;
         if (transitions != 0) {
-            try setEvaluatorBusyTimeout(self, 1);
-            defer setEvaluatorBusyTimeout(self, 5000) catch {};
-            var transaction = try control_store.Transaction.begin(
-                &self.store.database,
-                self.allocator,
-            );
-            defer transaction.deinit();
-            generation = try bumpSystemGeneration(self, now);
-            const new_generation = generation.?;
-            for (candidates[0..candidate_count]) |candidate| {
-                const action_changed = candidate.existing_id != null and
-                    candidate.should_restrict and
-                    candidate.existing_seed_only !=
-                        candidate.seed_only_recovery;
-                if ((!candidate.should_restrict or action_changed) and
-                    candidate.existing_id != null)
-                {
-                    var clear = try self.store.database.prepare(
-                        self.allocator,
-                        "UPDATE enforcement_actions SET cleared_at=?2 " ++
-                            "WHERE id=?1 AND cleared_at IS NULL;",
-                    );
-                    defer clear.finalize();
-                    try clear.bindInt(1, candidate.existing_id.?);
-                    try clear.bindInt(2, now);
-                    try clear.stepDone();
-                    try appendSystemAudit(
-                        self,
-                        "enforcement.auto.clear",
-                        candidate.user_id,
-                        now,
-                    );
-                }
-                if (candidate.should_restrict and
-                    (candidate.existing_id == null or action_changed))
-                {
-                    var insert = try self.store.database.prepare(
-                        self.allocator,
-                        "INSERT INTO enforcement_actions(" ++
-                            "user_id,action,starts_at,expires_at,source," ++
-                            "reason,policy_generation" ++
-                            ") VALUES(?1,?2,?3,?4,'policy'," ++
-                            "'ratio or seeding policy',?5);",
-                    );
-                    defer insert.finalize();
-                    try insert.bindInt(1, candidate.user_id);
-                    try insert.bindText(
-                        2,
-                        if (candidate.seed_only_recovery)
-                            "restrict_leech"
-                        else
-                            "suspend",
-                    );
-                    try insert.bindInt(3, now);
-                    if (candidate.restriction_seconds) |seconds| {
-                        const expires = std.math.add(
-                            i64,
-                            now,
-                            @intCast(seconds),
-                        ) catch return error.InvalidRatioPolicy;
-                        try insert.bindInt(4, expires);
-                    } else {
-                        try insert.bindNull(4);
+            // Re-evaluate inside the write transaction so the transitions
+            // applied are exactly those of the committed snapshot.
+            var tx = try self.store.write();
+            defer tx.deinit();
+            scan = try collectRatioCandidates(&tx, self.ratio_scan_cursor, maximum_users, now, &candidates);
+            transitions = countRatioTransitions(candidates[0..scan.count]);
+            if (transitions != 0) {
+                generation = try bumpSystemGeneration(&tx, now);
+                const new_generation = generation.?;
+                for (candidates[0..scan.count]) |candidate| {
+                    const action_changed = candidate.existing_id != null and
+                        candidate.should_restrict and
+                        candidate.existing_seed_only !=
+                            candidate.seed_only_recovery;
+                    if ((!candidate.should_restrict or action_changed) and
+                        candidate.existing_id != null)
+                    {
+                        if (try model.EnforcementActions.get(&tx, .{candidate.existing_id.?})) |existing| {
+                            if (existing.cleared_at == null) {
+                                var cleared = existing;
+                                cleared.cleared_at = now;
+                                try model.EnforcementActions.update(&tx, cleared);
+                            }
+                        }
+                        try appendSystemAudit(&tx, "enforcement.auto.clear", candidate.user_id, now);
                     }
-                    try insert.bindInt(5, @intCast(new_generation));
-                    try insert.stepDone();
-                    try appendSystemAudit(
-                        self,
-                        "enforcement.auto.restrict",
-                        candidate.user_id,
-                        now,
-                    );
+                    if (candidate.should_restrict and
+                        (candidate.existing_id == null or action_changed))
+                    {
+                        _ = try model.EnforcementActions.insert(&tx, .{
+                            .user_id = candidate.user_id,
+                            .action = if (candidate.seed_only_recovery) .restrict_leech else .@"suspend",
+                            .starts_at = now,
+                            .expires_at = if (candidate.restriction_seconds) |seconds|
+                                std.math.add(i64, now, @intCast(seconds)) catch return error.InvalidRatioPolicy
+                            else
+                                null,
+                            .source = .policy,
+                            .reason = "ratio or seeding policy",
+                            .policy_generation = @intCast(new_generation),
+                        });
+                        try appendSystemAudit(&tx, "enforcement.auto.restrict", candidate.user_id, now);
+                    }
                 }
+                try tx.commit();
             }
-            try transaction.commit();
         }
-        self.ratio_scan_cursor = if (candidate_count < maximum_users)
+        self.ratio_scan_cursor = if (scan.count < maximum_users)
             0
         else
-            last_user_id;
+            scan.last_user_id;
         return .{
-            .examined = candidate_count,
+            .examined = scan.count,
             .transitions = transitions,
             .generation = generation,
         };
@@ -4447,121 +2762,34 @@ pub const Service = struct {
             return error.InvalidObligationEvaluation;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const ObligationState = enum { open, missed };
-        const ObligationNext = enum { satisfied, missed };
-        const Candidate = struct {
-            id: i64,
-            state: ObligationState,
-            next: ?ObligationNext,
-        };
-        var candidates: [256]Candidate = undefined;
-        var candidate_count: usize = 0;
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT n.id,n.obligation_state,n.seed_seconds," ++
-                "n.required_seed_seconds,n.required_ratio_bp," ++
-                "n.grace_until,n.deadline_at," ++
-                "COALESCE(x.credited_uploaded,0)," ++
-                "COALESCE(x.charged_downloaded,0) FROM snatches n " ++
-                "LEFT JOIN user_torrent_totals x ON x.user_id=n.user_id " ++
-                "AND x.torrent_id=n.torrent_id WHERE n.id>?1 " ++
-                "AND n.obligation_state IN ('open','missed') " ++
-                "ORDER BY n.id LIMIT ?2;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, self.obligation_scan_cursor);
-        try query.bindInt(2, @intCast(maximum_snatches));
-        var last_id = self.obligation_scan_cursor;
-        while (try query.step() == .row) {
-            const state_text = try query.columnText(1);
-            const state: ObligationState = if (std.mem.eql(
-                u8,
-                state_text,
-                "open",
-            ))
-                .open
-            else if (std.mem.eql(u8, state_text, "missed"))
-                .missed
-            else
-                return error.InvalidObligationRecord;
-            const seed_seconds = query.columnInt(2);
-            const required_seed = query.columnInt(3);
-            const required_ratio = query.columnInt(4);
-            const credited = query.columnInt(7);
-            const charged = query.columnInt(8);
-            if (seed_seconds < 0 or required_seed < 0 or required_ratio < 0 or
-                required_ratio > std.math.maxInt(u32) or credited < 0 or
-                charged < 0)
-                return error.InvalidObligationRecord;
-            const seed_satisfied = required_seed != 0 and
-                seed_seconds >= required_seed;
-            const ratio_satisfied = required_ratio != 0 and
-                accounting_arithmetic.meetsRatio(
-                    @intCast(credited),
-                    @intCast(charged),
-                    @intCast(required_ratio),
-                );
-            const grace_elapsed = query.columnIsNull(5) or
-                now >= query.columnInt(5);
-            const deadline_elapsed = !query.columnIsNull(6) and
-                now >= query.columnInt(6);
-            const next: ?ObligationNext = if (seed_satisfied or
-                ratio_satisfied)
-                .satisfied
-            else if (state == .open and grace_elapsed and deadline_elapsed)
-                .missed
-            else
-                null;
-            candidates[candidate_count] = .{
-                .id = query.columnInt(0),
-                .state = state,
-                .next = next,
-            };
-            last_id = candidates[candidate_count].id;
-            candidate_count += 1;
-        }
-        var planned_transitions: usize = 0;
-        for (candidates[0..candidate_count]) |candidate| {
-            const next = candidate.next orelse continue;
-            if ((next == .satisfied and candidate.state == .open) or
-                (next == .satisfied and candidate.state == .missed) or
-                (next == .missed and candidate.state == .open))
-                planned_transitions += 1;
+        var candidates: [256]ObligationCandidate = undefined;
+        var scan: ObligationScan = undefined;
+        {
+            var tx = try self.store.read();
+            defer tx.deinit();
+            scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum_snatches, now, &candidates);
         }
         var transitions: usize = 0;
-        if (planned_transitions != 0) {
-            try setEvaluatorBusyTimeout(self, 1);
-            defer setEvaluatorBusyTimeout(self, 5000) catch {};
-            var transaction = try control_store.Transaction.begin(
-                &self.store.database,
-                self.allocator,
-            );
-            defer transaction.deinit();
-            for (candidates[0..candidate_count]) |candidate| {
+        if (scan.planned != 0) {
+            var tx = try self.store.write();
+            defer tx.deinit();
+            scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum_snatches, now, &candidates);
+            for (candidates[0..scan.count]) |candidate| {
                 const next = candidate.next orelse continue;
-                if (!((next == .satisfied and candidate.state == .open) or
-                    (next == .satisfied and candidate.state == .missed) or
-                    (next == .missed and candidate.state == .open)))
-                    continue;
-                var update = try self.store.database.prepare(
-                    self.allocator,
-                    "UPDATE snatches SET obligation_state=?2 WHERE id=?1 " ++
-                        "AND obligation_state IN ('open','missed');",
-                );
-                defer update.finalize();
-                try update.bindInt(1, candidate.id);
-                try update.bindText(2, @tagName(next));
-                try update.stepDone();
-                transitions += self.store.database.changes();
+                if (next == candidate.snatch.obligation_state) continue;
+                var snatch = candidate.snatch;
+                snatch.obligation_state = next;
+                try model.Snatches.update(&tx, snatch);
+                transitions += 1;
             }
-            try transaction.commit();
+            try tx.commit();
         }
-        self.obligation_scan_cursor = if (candidate_count < maximum_snatches)
+        self.obligation_scan_cursor = if (scan.count < maximum_snatches)
             0
         else
-            last_id;
+            scan.last_id;
         return .{
-            .examined = candidate_count,
+            .examined = scan.count,
             .transitions = transitions,
         };
     }
@@ -4576,241 +2804,113 @@ pub const Service = struct {
             return error.InvalidBonusEvaluation;
         const settlement = std.math.cast(i64, settlement_seconds) orelse
             return error.InvalidBonusEvaluation;
-        const cutoff = std.math.sub(i64, now, settlement) catch
-            return .{
-                .examined = 0,
-                .awarded_micropoints = 0,
-                .automatic_redemptions = 0,
-            };
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-
-        const Policy = struct {
-            rate: i64,
-            maximum_torrents: i64,
-            minimum_seconds: i64,
-            balance_cap: i64,
-            automatic_threshold: ?i64,
-            automatic_points: ?i64,
-            automatic_upload: ?i64,
-            watermark: i64,
-            generation: i64,
-        };
-        var policy_query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT enabled,micropoints_per_seed_hour," ++
-                "maximum_credited_torrents,minimum_seed_seconds," ++
-                "balance_cap_micropoints," ++
-                "automatic_redemption_threshold_micropoints," ++
-                "automatic_redemption_micropoints," ++
-                "automatic_upload_credit_bytes,accrue_after_ledger_id," ++
-                "generation FROM bonus_policies WHERE id=1;",
-        );
-        defer policy_query.finalize();
-        if (try policy_query.step() != .row) return error.BonusPolicyMissing;
-        if (policy_query.columnInt(0) == 0 or policy_query.columnInt(1) == 0)
-            return .{
-                .examined = 0,
-                .awarded_micropoints = 0,
-                .automatic_redemptions = 0,
-            };
-        const bonus_policy: Policy = .{
-            .rate = policy_query.columnInt(1),
-            .maximum_torrents = policy_query.columnInt(2),
-            .minimum_seconds = policy_query.columnInt(3),
-            .balance_cap = policy_query.columnInt(4),
-            .automatic_threshold = if (policy_query.columnIsNull(5))
-                null
-            else
-                policy_query.columnInt(5),
-            .automatic_points = if (policy_query.columnIsNull(6))
-                null
-            else
-                policy_query.columnInt(6),
-            .automatic_upload = if (policy_query.columnIsNull(7))
-                null
-            else
-                policy_query.columnInt(7),
-            .watermark = policy_query.columnInt(8),
-            .generation = policy_query.columnInt(9),
-        };
-        const Candidate = struct {
-            source_id: i64,
-            user_id: i64,
-            torrent_id: i64,
-            observed_at: i64,
-            seed_seconds: i64,
-        };
-        var candidates: [256]Candidate = undefined;
-        var candidate_count: usize = 0;
-        var sources = try self.store.database.prepare(
-            self.allocator,
-            "SELECT l.id,l.user_id,l.torrent_id,l.observed_at," ++
-                "l.seed_seconds_delta FROM accounting_ledger l " ++
-                "LEFT JOIN bonus_accrual_sources b " ++
-                "ON b.source_ledger_id=l.id WHERE l.id>?1 " ++
-                "AND l.seed_seconds_delta>0 AND l.observed_at<=?2 " ++
-                "AND b.source_ledger_id IS NULL ORDER BY l.id LIMIT ?3;",
-        );
-        defer sources.finalize();
-        try sources.bindInt(1, bonus_policy.watermark);
-        try sources.bindInt(2, cutoff);
-        try sources.bindInt(3, @intCast(maximum_sources));
-        while (try sources.step() == .row) {
-            candidates[candidate_count] = .{
-                .source_id = sources.columnInt(0),
-                .user_id = sources.columnInt(1),
-                .torrent_id = sources.columnInt(2),
-                .observed_at = sources.columnInt(3),
-                .seed_seconds = sources.columnInt(4),
-            };
-            candidate_count += 1;
-        }
-        if (candidate_count == 0) return .{
+        const empty: BonusEvaluation = .{
             .examined = 0,
             .awarded_micropoints = 0,
             .automatic_redemptions = 0,
         };
+        const cutoff = std.math.sub(i64, now, settlement) catch return empty;
+        self.gate.lockUncancelable(self.io);
+        defer self.gate.unlock(self.io);
 
-        try setEvaluatorBusyTimeout(self, 1);
-        defer setEvaluatorBusyTimeout(self, 5000) catch {};
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
+        {
+            var tx = try self.store.read();
+            defer tx.deinit();
+            const bonus_policy = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
+                return error.BonusPolicyMissing;
+            if (!bonus_policy.enabled or bonus_policy.micropoints_per_seed_hour == 0) return empty;
+            var probe: [1]model.LedgerEntry = undefined;
+            if (try collectBonusSources(&tx, bonus_policy.accrue_after_ledger_id, cutoff, &probe) == 0)
+                return empty;
+        }
+
+        var tx = try self.store.write();
+        defer tx.deinit();
+        const bonus_policy = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
+            return error.BonusPolicyMissing;
+        if (!bonus_policy.enabled or bonus_policy.micropoints_per_seed_hour == 0) return empty;
+        const rate = bonus_policy.micropoints_per_seed_hour;
+        var candidates: [256]model.LedgerEntry = undefined;
+        const candidate_count = try collectBonusSources(
+            &tx,
+            bonus_policy.accrue_after_ledger_id,
+            cutoff,
+            candidates[0..maximum_sources],
         );
-        defer transaction.deinit();
+        if (candidate_count == 0) return empty;
+
         var awarded_total: u64 = 0;
         var automatic_redemptions: usize = 0;
         for (candidates[0..candidate_count]) |candidate| {
-            var competing = try self.store.database.prepare(
-                self.allocator,
-                "SELECT count(DISTINCT torrent_id) FROM accounting_ledger " ++
-                    "WHERE user_id=?1 AND torrent_id<?2 " ++
-                    "AND seed_seconds_delta>0 AND observed_at>=?3 " ++
-                    "AND observed_at-seed_seconds_delta<?3;",
-            );
-            defer competing.finalize();
-            try competing.bindInt(1, candidate.user_id);
-            try competing.bindInt(2, candidate.torrent_id);
-            try competing.bindInt(3, candidate.observed_at);
-            if (try competing.step() != .row) return error.DatabaseError;
-            const eligible =
-                competing.columnInt(0) < bonus_policy.maximum_torrents;
+            const competing = try countCompetingTorrents(&tx, candidate);
+            const eligible = competing < bonus_policy.maximum_credited_torrents;
 
             var award: i64 = 0;
             if (eligible) {
-                var state = try self.store.database.prepare(
-                    self.allocator,
-                    "SELECT eligible_seed_seconds,pending_numerator," ++
-                        "remainder_numerator,qualified " ++
-                        "FROM bonus_accrual_state " ++
-                        "WHERE user_id=?1 AND torrent_id=?2;",
-                );
-                defer state.finalize();
-                try state.bindInt(1, candidate.user_id);
-                try state.bindInt(2, candidate.torrent_id);
-                var eligible_seconds: i64 = 0;
-                var pending_numerator: i64 = 0;
-                var remainder_numerator: i64 = 0;
-                var qualified = false;
-                if (try state.step() == .row) {
-                    eligible_seconds = state.columnInt(0);
-                    pending_numerator = state.columnInt(1);
-                    remainder_numerator = state.columnInt(2);
-                    qualified = state.columnInt(3) != 0;
-                }
-                eligible_seconds = std.math.add(
+                var state = try model.BonusAccrualStates.get(&tx, .{ candidate.user_id, candidate.torrent_id }) orelse
+                    model.BonusAccrualState{
+                        .user_id = candidate.user_id,
+                        .torrent_id = candidate.torrent_id,
+                        .updated_at = now,
+                    };
+                state.eligible_seed_seconds = std.math.add(
                     i64,
-                    eligible_seconds,
-                    candidate.seed_seconds,
+                    state.eligible_seed_seconds,
+                    candidate.seed_seconds_delta,
                 ) catch return error.BonusAccrualOverflow;
                 const source_numerator = std.math.mul(
                     i64,
-                    candidate.seed_seconds,
-                    bonus_policy.rate,
+                    candidate.seed_seconds_delta,
+                    rate,
                 ) catch return error.BonusAccrualOverflow;
-                if (!qualified and
-                    eligible_seconds < bonus_policy.minimum_seconds)
+                if (!state.qualified and
+                    state.eligible_seed_seconds < bonus_policy.minimum_seed_seconds)
                 {
-                    pending_numerator = std.math.add(
+                    state.pending_numerator = std.math.add(
                         i64,
-                        pending_numerator,
+                        state.pending_numerator,
                         source_numerator,
                     ) catch return error.BonusAccrualOverflow;
                 } else {
-                    qualified = true;
+                    state.qualified = true;
                     var numerator = std.math.add(
                         i64,
-                        pending_numerator,
+                        state.pending_numerator,
                         source_numerator,
                     ) catch return error.BonusAccrualOverflow;
                     numerator = std.math.add(
                         i64,
                         numerator,
-                        remainder_numerator,
+                        state.remainder_numerator,
                     ) catch return error.BonusAccrualOverflow;
                     award = @divFloor(numerator, 3600);
-                    remainder_numerator = @mod(numerator, 3600);
-                    pending_numerator = 0;
+                    state.remainder_numerator = @mod(numerator, 3600);
+                    state.pending_numerator = 0;
                 }
-                var save_state = try self.store.database.prepare(
-                    self.allocator,
-                    "INSERT INTO bonus_accrual_state(" ++
-                        "user_id,torrent_id,eligible_seed_seconds," ++
-                        "pending_numerator,remainder_numerator,qualified," ++
-                        "updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7) " ++
-                        "ON CONFLICT(user_id,torrent_id) DO UPDATE SET " ++
-                        "eligible_seed_seconds=excluded.eligible_seed_seconds," ++
-                        "pending_numerator=excluded.pending_numerator," ++
-                        "remainder_numerator=excluded.remainder_numerator," ++
-                        "qualified=excluded.qualified," ++
-                        "updated_at=excluded.updated_at;",
-                );
-                defer save_state.finalize();
-                try save_state.bindInt(1, candidate.user_id);
-                try save_state.bindInt(2, candidate.torrent_id);
-                try save_state.bindInt(3, eligible_seconds);
-                try save_state.bindInt(4, pending_numerator);
-                try save_state.bindInt(5, remainder_numerator);
-                try save_state.bindInt(6, if (qualified) 1 else 0);
-                try save_state.bindInt(7, now);
-                try save_state.stepDone();
+                state.updated_at = now;
+                try upsert(model.BonusAccrualStates, &tx, state);
             }
 
-            var totals = try self.store.database.prepare(
-                self.allocator,
-                "SELECT bonus_micropoints,credited_uploaded " ++
-                    "FROM user_totals WHERE user_id=?1;",
-            );
-            defer totals.finalize();
-            try totals.bindInt(1, candidate.user_id);
-            if (try totals.step() != .row) return error.DatabaseError;
-            var balance = totals.columnInt(0);
-            var credited_upload = totals.columnInt(1);
+            var totals = try model.UserTotalsTable.get(&tx, .{candidate.user_id}) orelse
+                return error.DatabaseError;
             if (award > 0) {
                 const available = @max(
                     @as(i64, 0),
-                    bonus_policy.balance_cap -| balance,
+                    bonus_policy.balance_cap_micropoints -| totals.bonus_micropoints,
                 );
                 award = @min(award, available);
             }
             if (award > 0) {
-                balance = std.math.add(i64, balance, award) catch
+                totals.bonus_micropoints = std.math.add(i64, totals.bonus_micropoints, award) catch
                     return error.BonusAccrualOverflow;
-                var ledger = try self.store.database.prepare(
-                    self.allocator,
-                    "INSERT INTO bonus_ledger(" ++
-                        "user_id,occurred_at,kind,micropoints_delta," ++
-                        "upload_credit_delta,reason,source_ledger_id" ++
-                        ") VALUES(?1,?2,'accrual',?3,0," ++
-                        "'automatic seed-time accrual',?4);",
-                );
-                defer ledger.finalize();
-                try ledger.bindInt(1, candidate.user_id);
-                try ledger.bindInt(2, now);
-                try ledger.bindInt(3, award);
-                try ledger.bindInt(4, candidate.source_id);
-                try ledger.stepDone();
+                _ = try model.BonusLedger.insert(&tx, .{
+                    .user_id = candidate.user_id,
+                    .occurred_at = now,
+                    .kind = "accrual",
+                    .micropoints_delta = award,
+                    .reason = "automatic seed-time accrual",
+                    .source_ledger_id = candidate.id,
+                });
                 awarded_total = std.math.add(
                     u64,
                     awarded_total,
@@ -4818,65 +2918,41 @@ pub const Service = struct {
                 ) catch return error.BonusAccrualOverflow;
             }
 
-            if (award > 0 and bonus_policy.automatic_threshold != null and
-                balance >= bonus_policy.automatic_threshold.? and
-                balance >= bonus_policy.automatic_points.?)
+            if (award > 0 and bonus_policy.automatic_redemption_threshold_micropoints != null and
+                totals.bonus_micropoints >= bonus_policy.automatic_redemption_threshold_micropoints.? and
+                totals.bonus_micropoints >= bonus_policy.automatic_redemption_micropoints.?)
             {
-                balance -= bonus_policy.automatic_points.?;
-                credited_upload = std.math.add(
-                    i64,
-                    credited_upload,
-                    bonus_policy.automatic_upload.?,
-                ) catch return error.BonusAccrualOverflow;
-                var redemption = try self.store.database.prepare(
-                    self.allocator,
-                    "INSERT INTO bonus_ledger(" ++
-                        "user_id,occurred_at,kind,micropoints_delta," ++
-                        "upload_credit_delta,reason,source_ledger_id" ++
-                        ") VALUES(?1,?2,'automatic_redemption',?3,?4," ++
-                        "'automatic bonus redemption',?5);",
-                );
-                defer redemption.finalize();
-                try redemption.bindInt(1, candidate.user_id);
-                try redemption.bindInt(2, now);
-                try redemption.bindInt(3, -bonus_policy.automatic_points.?);
-                try redemption.bindInt(4, bonus_policy.automatic_upload.?);
-                try redemption.bindInt(5, candidate.source_id);
-                try redemption.stepDone();
+                const points = bonus_policy.automatic_redemption_micropoints.?;
+                const upload = bonus_policy.automatic_upload_credit_bytes.?;
+                totals.bonus_micropoints -= points;
+                totals.credited_uploaded = std.math.add(i64, totals.credited_uploaded, upload) catch
+                    return error.BonusAccrualOverflow;
+                _ = try model.BonusLedger.insert(&tx, .{
+                    .user_id = candidate.user_id,
+                    .occurred_at = now,
+                    .kind = "automatic_redemption",
+                    .micropoints_delta = -points,
+                    .upload_credit_delta = upload,
+                    .reason = "automatic bonus redemption",
+                    .source_ledger_id = candidate.id,
+                });
                 automatic_redemptions += 1;
             }
-            var update_totals = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE user_totals SET bonus_micropoints=?2," ++
-                    "credited_uploaded=?3,updated_at=?4 WHERE user_id=?1;",
-            );
-            defer update_totals.finalize();
-            try update_totals.bindInt(1, candidate.user_id);
-            try update_totals.bindInt(2, balance);
-            try update_totals.bindInt(3, credited_upload);
-            try update_totals.bindInt(4, now);
-            try update_totals.stepDone();
+            totals.updated_at = now;
+            try model.UserTotalsTable.update(&tx, totals);
 
-            var provenance = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO bonus_accrual_sources(" ++
-                    "source_ledger_id,user_id,torrent_id," ++
-                    "source_seed_seconds,eligible,micropoints_awarded," ++
-                    "policy_generation,processed_at" ++
-                    ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8);",
-            );
-            defer provenance.finalize();
-            try provenance.bindInt(1, candidate.source_id);
-            try provenance.bindInt(2, candidate.user_id);
-            try provenance.bindInt(3, candidate.torrent_id);
-            try provenance.bindInt(4, candidate.seed_seconds);
-            try provenance.bindInt(5, if (eligible) 1 else 0);
-            try provenance.bindInt(6, award);
-            try provenance.bindInt(7, bonus_policy.generation);
-            try provenance.bindInt(8, now);
-            try provenance.stepDone();
+            _ = try model.BonusAccrualSources.insert(&tx, .{
+                .source_ledger_id = candidate.id,
+                .user_id = candidate.user_id,
+                .torrent_id = candidate.torrent_id,
+                .source_seed_seconds = candidate.seed_seconds_delta,
+                .eligible = eligible,
+                .micropoints_awarded = award,
+                .policy_generation = bonus_policy.generation,
+                .processed_at = now,
+            });
         }
-        try transaction.commit();
+        try tx.commit();
         return .{
             .examined = candidate_count,
             .awarded_micropoints = awarded_total,
@@ -4891,27 +2967,25 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const torrent_id = try resolveTorrentIdentifier(self, identifier);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT t.id,t.info_hash,t.size_bytes,t.access,t.enabled," ++
-                "COALESCE(sum(x.raw_uploaded),0)," ++
-                "COALESCE(sum(x.raw_downloaded),0)," ++
-                "COALESCE(sum(x.credited_uploaded),0)," ++
-                "COALESCE(sum(x.charged_downloaded),0)," ++
-                "COALESCE(sum(x.seed_seconds),0)," ++
-                "COALESCE(sum(x.snatches),0)," ++
-                "count(x.user_id)," ++
-                "(SELECT count(*) FROM accounting_sessions s " ++
-                " WHERE s.torrent_id=t.id AND s.state IN ('leecher','seeder')) " ++
-                "FROM torrents t LEFT JOIN user_torrent_totals x " ++
-                "ON x.torrent_id=t.id WHERE t.id=?1 GROUP BY t.id;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, torrent_id);
-        if (try query.step() != .row) return error.NamedObjectNotFound;
-        const hash = try query.columnBlob(1);
-        if (hash.len != 20) return error.InvalidTorrentRecord;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const torrent_id = try resolveTorrentIdentifier(&tx, identifier);
+        const torrent = try model.Torrents.get(&tx, .{torrent_id}) orelse return error.NamedObjectNotFound;
+        var sums: model.UserTorrentTotals = .{ .user_id = 0, .torrent_id = torrent_id, .last_activity_at = 0 };
+        var users: i64 = 0;
+        {
+            var it = try model.UserTorrentTotalsTable.scanIndex(&tx, 0, .{torrent_id}, .{});
+            defer it.deinit();
+            while (try it.next()) |row| {
+                sums.raw_uploaded +|= row.raw_uploaded;
+                sums.raw_downloaded +|= row.raw_downloaded;
+                sums.credited_uploaded +|= row.credited_uploaded;
+                sums.charged_downloaded +|= row.charged_downloaded;
+                sums.seed_seconds +|= row.seed_seconds;
+                sums.snatches +|= row.snatches;
+                users += 1;
+            }
+        }
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"torrent\":{{\"id\":{d}," ++
@@ -4923,26 +2997,22 @@ pub const Service = struct {
                 "\"snatches\":{d},\"users\":{d}," ++
                 "\"active_sessions\":{d},",
             .{
-                query.columnInt(0),
-                hash,
-                query.columnInt(2),
-                try query.columnText(3),
-                if (query.columnInt(4) != 0) "true" else "false",
-                query.columnInt(5),
-                query.columnInt(6),
-                query.columnInt(7),
-                query.columnInt(8),
-                query.columnInt(9),
-                query.columnInt(10),
-                query.columnInt(11),
-                query.columnInt(12),
+                torrent.id,
+                torrent.info_hash[0..],
+                torrent.size_bytes,
+                @tagName(torrent.access),
+                if (torrent.enabled) "true" else "false",
+                sums.raw_uploaded,
+                sums.raw_downloaded,
+                sums.credited_uploaded,
+                sums.charged_downloaded,
+                sums.seed_seconds,
+                sums.snatches,
+                users,
+                try countActiveTorrentSessions(&tx, torrent_id, null),
             },
         );
-        try writeRatio(
-            &writer,
-            query.columnInt(7),
-            query.columnInt(8),
-        );
+        try writeRatio(&writer, sums.credited_uploaded, sums.charged_downloaded);
         try writer.writeAll("}}");
         return writer.buffered();
     }
@@ -4955,33 +3025,15 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const user_id = try resolveUserIdentifier(self, user_identifier);
-        const torrent_id = try resolveTorrentIdentifier(
-            self,
-            torrent_identifier,
-        );
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT u.id,u.name,t.id,t.info_hash," ++
-                "COALESCE(x.raw_uploaded,0),COALESCE(x.raw_downloaded,0)," ++
-                "COALESCE(x.credited_uploaded,0)," ++
-                "COALESCE(x.charged_downloaded,0)," ++
-                "COALESCE(x.seed_seconds,0),COALESCE(x.snatches,0)," ++
-                "x.last_activity_at," ++
-                "(SELECT count(*) FROM accounting_sessions s " ++
-                " WHERE s.user_id=u.id AND s.torrent_id=t.id " ++
-                " AND s.state IN ('leecher','seeder')) " ++
-                "FROM users u CROSS JOIN torrents t " ++
-                "LEFT JOIN user_torrent_totals x " ++
-                "ON x.user_id=u.id AND x.torrent_id=t.id " ++
-                "WHERE u.id=?1 AND t.id=?2;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, user_id);
-        try query.bindInt(2, torrent_id);
-        if (try query.step() != .row) return error.NamedObjectNotFound;
-        const hash = try query.columnBlob(3);
-        if (hash.len != 20) return error.InvalidTorrentRecord;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const user_id = try resolveUserIdentifier(&tx, user_identifier);
+        const torrent_id = try resolveTorrentIdentifier(&tx, torrent_identifier);
+        const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
+        const torrent = try model.Torrents.get(&tx, .{torrent_id}) orelse return error.NamedObjectNotFound;
+        const stored = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, torrent_id });
+        const totals: model.UserTorrentTotals = stored orelse
+            .{ .user_id = user_id, .torrent_id = torrent_id, .last_activity_at = 0 };
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"user\":{{\"id\":{d},\"name\":{f}}}," ++
@@ -4991,31 +3043,24 @@ pub const Service = struct {
                 "\"charged_downloaded\":{d},\"seed_seconds\":{d}," ++
                 "\"snatches\":{d},\"last_activity_at\":",
             .{
-                query.columnInt(0),
-                std.json.fmt(try query.columnText(1), .{}),
-                query.columnInt(2),
-                hash,
-                query.columnInt(4),
-                query.columnInt(5),
-                query.columnInt(6),
-                query.columnInt(7),
-                query.columnInt(8),
-                query.columnInt(9),
+                user.id,
+                std.json.fmt(user.name, .{}),
+                torrent.id,
+                torrent.info_hash[0..],
+                totals.raw_uploaded,
+                totals.raw_downloaded,
+                totals.credited_uploaded,
+                totals.charged_downloaded,
+                totals.seed_seconds,
+                totals.snatches,
             },
         );
-        if (query.columnIsNull(10))
-            try writer.writeAll("null")
-        else
-            try writer.print("{d}", .{query.columnInt(10)});
+        try writeOptionalInt(&writer, if (stored) |value| value.last_activity_at else null);
         try writer.print(
             ",\"active_sessions\":{d},",
-            .{query.columnInt(11)},
+            .{try countActiveTorrentSessions(&tx, torrent_id, user_id)},
         );
-        try writeRatio(
-            &writer,
-            query.columnInt(6),
-            query.columnInt(7),
-        );
+        try writeRatio(&writer, totals.credited_uploaded, totals.charged_downloaded);
         try writer.writeAll("}}");
         return writer.buffered();
     }
@@ -5030,25 +3075,18 @@ pub const Service = struct {
     fn listAccountingSessionsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT s.id,s.user_id,u.name,s.torrent_id,t.info_hash," ++
-                "s.counter_epoch,s.last_sequence,s.last_uploaded," ++
-                "s.last_downloaded,s.last_left,s.first_seen_at," ++
-                "s.last_seen_at,s.stopped_at,s.state,s.anomaly_score," ++
-                "s.session_incarnation " ++
-                "FROM accounting_sessions s JOIN users u ON u.id=s.user_id " ++
-                "JOIN torrents t ON t.id=s.torrent_id " ++
-                "WHERE s.id<=?1 ORDER BY s.id DESC LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .descending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Sessions.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"sessions\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
-            const hash = try query.columnBlob(4);
-            if (hash.len != 20) return error.InvalidTorrentRecord;
+        while (try it.next()) |session| {
+            const user = try model.Users.get(&tx, .{session.user_id}) orelse continue;
+            const torrent = try model.Torrents.get(&tx, .{session.torrent_id}) orelse continue;
+            if (!rows.admit(&writer, session.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -5059,32 +3097,25 @@ pub const Service = struct {
                     "\"last_left\":{d},\"first_seen_at\":{d}," ++
                     "\"last_seen_at\":{d},\"stopped_at\":",
                 .{
-                    query.columnInt(0),
-                    query.columnInt(1),
-                    std.json.fmt(try query.columnText(2), .{}),
-                    query.columnInt(3),
-                    hash,
-                    query.columnInt(5),
-                    query.columnInt(6),
-                    query.columnInt(7),
-                    query.columnInt(8),
-                    query.columnInt(9),
-                    query.columnInt(10),
-                    query.columnInt(11),
+                    session.id,
+                    session.user_id,
+                    std.json.fmt(user.name, .{}),
+                    session.torrent_id,
+                    torrent.info_hash[0..],
+                    session.counter_epoch,
+                    session.last_sequence,
+                    session.last_uploaded,
+                    session.last_downloaded,
+                    session.last_left,
+                    session.first_seen_at,
+                    session.last_seen_at,
                 },
             );
-            if (query.columnIsNull(12))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(12)});
+            try writeOptionalInt(&writer, session.stopped_at);
             try writer.print(
                 ",\"state\":\"{s}\",\"anomaly_score\":{d}," ++
                     "\"session_incarnation\":{d}}}",
-                .{
-                    try query.columnText(13),
-                    query.columnInt(14),
-                    query.columnInt(15),
-                },
+                .{ @tagName(session.state), session.anomaly_score, session.session_incarnation },
             );
         }
         try rows.finish(&writer);
@@ -5101,26 +3132,18 @@ pub const Service = struct {
     fn listAccountingSnatchesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT n.id,n.user_id,u.name,n.torrent_id,t.info_hash," ++
-                "n.session_id,n.completed_at,n.downloaded_in_epoch," ++
-                "n.seed_seconds,n.obligation_state,n.deadline_at," ++
-                "n.required_seed_seconds,n.required_ratio_bp," ++
-                "n.grace_until,n.policy_generation," ++
-                "n.allowed_active_violations " ++
-                "FROM snatches n JOIN users u ON u.id=n.user_id " ++
-                "JOIN torrents t ON t.id=n.torrent_id " ++
-                "WHERE n.id<=?1 ORDER BY n.id DESC LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .descending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Snatches.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"snatches\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
-            const hash = try query.columnBlob(4);
-            if (hash.len != 20) return error.InvalidTorrentRecord;
+        while (try it.next()) |snatch| {
+            const user = try model.Users.get(&tx, .{snatch.user_id}) orelse continue;
+            const torrent = try model.Torrents.get(&tx, .{snatch.torrent_id}) orelse continue;
+            if (!rows.admit(&writer, snatch.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -5130,35 +3153,29 @@ pub const Service = struct {
                     "\"downloaded_in_epoch\":{d},\"seed_seconds\":{d}," ++
                     "\"obligation_state\":\"{s}\",\"deadline_at\":",
                 .{
-                    query.columnInt(0),
-                    query.columnInt(1),
-                    std.json.fmt(try query.columnText(2), .{}),
-                    query.columnInt(3),
-                    hash,
-                    query.columnInt(5),
-                    query.columnInt(6),
-                    query.columnInt(7),
-                    query.columnInt(8),
-                    try query.columnText(9),
+                    snatch.id,
+                    snatch.user_id,
+                    std.json.fmt(user.name, .{}),
+                    snatch.torrent_id,
+                    torrent.info_hash[0..],
+                    snatch.session_id,
+                    snatch.completed_at,
+                    snatch.downloaded_in_epoch,
+                    snatch.seed_seconds,
+                    @tagName(snatch.obligation_state),
                 },
             );
-            if (query.columnIsNull(10))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(10)});
+            try writeOptionalInt(&writer, snatch.deadline_at);
             try writer.print(
                 ",\"required_seed_seconds\":{d}," ++
                     "\"required_ratio_bp\":{d},\"grace_until\":",
-                .{ query.columnInt(11), query.columnInt(12) },
+                .{ snatch.required_seed_seconds, snatch.required_ratio_bp },
             );
-            if (query.columnIsNull(13))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(13)});
+            try writeOptionalInt(&writer, snatch.grace_until);
             try writer.print(
                 ",\"policy_generation\":{d}," ++
                     "\"allowed_active_violations\":{d}}}",
-                .{ query.columnInt(14), query.columnInt(15) },
+                .{ snatch.policy_generation, snatch.allowed_active_violations },
             );
         }
         try rows.finish(&writer);
@@ -5180,99 +3197,47 @@ pub const Service = struct {
         try validateReason(reason);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var find = try self.store.database.prepare(
-            self.allocator,
-            "SELECT completed_at,grace_until,deadline_at," ++
-                "required_seed_seconds,required_ratio_bp,obligation_state " ++
-                "FROM snatches WHERE id=?1;",
-        );
-        defer find.finalize();
-        try find.bindInt(1, snatch_id);
-        if (try find.step() != .row) return error.ObligationNotFound;
-        const completed_at = find.columnInt(0);
-        const grace_until = if (find.columnIsNull(1))
-            null
-        else
-            find.columnInt(1);
-        const deadline_at = if (find.columnIsNull(2))
-            null
-        else
-            find.columnInt(2);
-        const required_seed = find.columnInt(3);
-        const required_ratio = find.columnInt(4);
-        const current_state = try find.columnText(5);
-        if (required_seed < 0 or required_ratio < 0 or completed_at < 0)
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var snatch = try model.Snatches.get(&tx, .{snatch_id}) orelse return error.ObligationNotFound;
+        const completed_at = snatch.completed_at;
+        if (snatch.required_seed_seconds < 0 or snatch.required_ratio_bp < 0 or completed_at < 0)
             return error.InvalidObligationRecord;
-
-        var update = switch (action) {
-            .waive => try self.store.database.prepare(
-                self.allocator,
-                "UPDATE snatches SET obligation_state='waived' " ++
-                    "WHERE id=?1 AND obligation_state IN ('open','missed');",
-            ),
-            .reset => blk: {
-                if (required_seed == 0 and required_ratio == 0)
-                    return error.InvalidObligation;
-                if (std.mem.eql(u8, current_state, "open"))
+        switch (action) {
+            .waive => {
+                if (snatch.obligation_state != .open and snatch.obligation_state != .missed)
                     return error.InvalidObligationTransition;
-                const grace_duration = if (grace_until) |value|
+                snatch.obligation_state = .waived;
+            },
+            .reset => {
+                if (snatch.required_seed_seconds == 0 and snatch.required_ratio_bp == 0)
+                    return error.InvalidObligation;
+                if (snatch.obligation_state == .open)
+                    return error.InvalidObligationTransition;
+                if (snatch.obligation_state != .satisfied and snatch.obligation_state != .missed and
+                    snatch.obligation_state != .waived)
+                    return error.InvalidObligationTransition;
+                const grace_duration = if (snatch.grace_until) |value|
                     @max(value - completed_at, 0)
                 else
                     0;
-                const deadline_duration = if (deadline_at) |value|
+                const deadline_duration = if (snatch.deadline_at) |value|
                     @max(value - completed_at, grace_duration)
                 else
                     grace_duration;
-                const new_grace = std.math.add(
-                    i64,
-                    now,
-                    grace_duration,
-                ) catch return error.InvalidObligation;
-                const new_deadline = std.math.add(
-                    i64,
-                    now,
-                    deadline_duration,
-                ) catch return error.InvalidObligation;
-                var statement = try self.store.database.prepare(
-                    self.allocator,
-                    "UPDATE snatches SET obligation_state='open'," ++
-                        "grace_until=?2,deadline_at=?3 WHERE id=?1 " ++
-                        "AND obligation_state IN (" ++
-                        "'satisfied','missed','waived');",
-                );
-                try statement.bindInt(2, new_grace);
-                try statement.bindInt(3, new_deadline);
-                break :blk statement;
+                snatch.grace_until = std.math.add(i64, now, grace_duration) catch
+                    return error.InvalidObligation;
+                snatch.deadline_at = std.math.add(i64, now, deadline_duration) catch
+                    return error.InvalidObligation;
+                snatch.obligation_state = .open;
             },
-        };
-        defer update.finalize();
-        try update.bindInt(1, snatch_id);
-        try update.stepDone();
-        if (self.store.database.changes() != 1)
-            return error.InvalidObligationTransition;
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        }
+        try updateRow(model.Snatches, &tx, snatch);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             switch (action) {
@@ -5293,23 +3258,7 @@ pub const Service = struct {
                 if (action == .waive) "waived" else "open",
             },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn reconcileAccounting(
@@ -5319,131 +3268,15 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const user_mismatches = try self.store.database.queryInt(
-            self.allocator,
-            "WITH components AS (" ++
-                "SELECT user_id,raw_upload_delta raw_uploaded," ++
-                "raw_download_delta raw_downloaded," ++
-                "credited_upload_delta credited_uploaded," ++
-                "charged_download_delta charged_downloaded," ++
-                "seed_seconds_delta seed_seconds," ++
-                "CASE WHEN kind='completion' THEN 1 ELSE 0 END snatches " ++
-                "FROM accounting_ledger UNION ALL " ++
-                "SELECT user_id,0,0,upload_credit_delta," ++
-                "download_charge_delta,0,0 FROM manual_adjustments " ++
-                "UNION ALL SELECT user_id,0,0,upload_credit_delta,0,0,0 " ++
-                "FROM bonus_ledger" ++
-                "), expected AS (" ++
-                "SELECT user_id,sum(raw_uploaded) raw_uploaded," ++
-                "sum(raw_downloaded) raw_downloaded," ++
-                "sum(credited_uploaded) credited_uploaded," ++
-                "sum(charged_downloaded) charged_downloaded," ++
-                "sum(seed_seconds) seed_seconds,sum(snatches) snatches " ++
-                "FROM components GROUP BY user_id" ++
-                ") SELECT count(*) FROM user_totals x " ++
-                "LEFT JOIN expected e ON e.user_id=x.user_id WHERE " ++
-                "x.raw_uploaded<>coalesce(e.raw_uploaded,0) OR " ++
-                "x.raw_downloaded<>coalesce(e.raw_downloaded,0) OR " ++
-                "x.credited_uploaded<>coalesce(e.credited_uploaded,0) OR " ++
-                "x.charged_downloaded<>coalesce(e.charged_downloaded,0) OR " ++
-                "x.seed_seconds<>coalesce(e.seed_seconds,0) OR " ++
-                "x.snatches<>coalesce(e.snatches,0);",
-        );
-        const user_torrent_mismatches = try self.store.database.queryInt(
-            self.allocator,
-            "WITH components AS (" ++
-                "SELECT user_id,torrent_id,raw_upload_delta raw_uploaded," ++
-                "raw_download_delta raw_downloaded," ++
-                "credited_upload_delta credited_uploaded," ++
-                "charged_download_delta charged_downloaded," ++
-                "seed_seconds_delta seed_seconds," ++
-                "CASE WHEN kind='completion' THEN 1 ELSE 0 END snatches " ++
-                "FROM accounting_ledger UNION ALL " ++
-                "SELECT user_id,torrent_id,0,0,upload_credit_delta," ++
-                "download_charge_delta,0,0 FROM manual_adjustments " ++
-                "WHERE torrent_id IS NOT NULL" ++
-                "), expected AS (" ++
-                "SELECT user_id,torrent_id,sum(raw_uploaded) raw_uploaded," ++
-                "sum(raw_downloaded) raw_downloaded," ++
-                "sum(credited_uploaded) credited_uploaded," ++
-                "sum(charged_downloaded) charged_downloaded," ++
-                "sum(seed_seconds) seed_seconds,sum(snatches) snatches " ++
-                "FROM components GROUP BY user_id,torrent_id" ++
-                "), differences AS (" ++
-                "SELECT x.user_id,x.torrent_id FROM user_torrent_totals x " ++
-                "LEFT JOIN expected e ON e.user_id=x.user_id " ++
-                "AND e.torrent_id=x.torrent_id WHERE " ++
-                "x.raw_uploaded<>coalesce(e.raw_uploaded,0) OR " ++
-                "x.raw_downloaded<>coalesce(e.raw_downloaded,0) OR " ++
-                "x.credited_uploaded<>coalesce(e.credited_uploaded,0) OR " ++
-                "x.charged_downloaded<>coalesce(e.charged_downloaded,0) OR " ++
-                "x.seed_seconds<>coalesce(e.seed_seconds,0) OR " ++
-                "x.snatches<>coalesce(e.snatches,0) " ++
-                "UNION ALL SELECT e.user_id,e.torrent_id FROM expected e " ++
-                "LEFT JOIN user_torrent_totals x ON x.user_id=e.user_id " ++
-                "AND x.torrent_id=e.torrent_id WHERE x.user_id IS NULL" ++
-                ") SELECT count(*) FROM differences;",
-        );
-        const ledger_rows = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT count(*) FROM accounting_ledger;",
-        );
-        const adjustment_rows = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT count(*) FROM manual_adjustments;",
-        );
-        const bonus_rows = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT count(*) FROM bonus_ledger;",
-        );
-        const bonus_mismatches = try self.store.database.queryInt(
-            self.allocator,
-            "WITH expected AS (" ++
-                "SELECT user_id,sum(micropoints_delta) balance " ++
-                "FROM bonus_ledger GROUP BY user_id" ++
-                ") SELECT count(*) FROM user_totals x " ++
-                "LEFT JOIN expected e ON e.user_id=x.user_id " ++
-                "WHERE x.bonus_micropoints<>coalesce(e.balance,0);",
-        );
-        const bonus_source_mismatches = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT (" ++
-                "SELECT count(*) FROM bonus_accrual_sources s " ++
-                "LEFT JOIN bonus_ledger b ON b.source_ledger_id=" ++
-                "s.source_ledger_id AND b.kind='accrual' " ++
-                "WHERE s.micropoints_awarded<>coalesce(" ++
-                "b.micropoints_delta,0)" ++
-                ")+(" ++
-                "SELECT count(*) FROM bonus_ledger b " ++
-                "LEFT JOIN bonus_accrual_sources s " ++
-                "ON s.source_ledger_id=b.source_ledger_id " ++
-                "WHERE b.kind IN ('accrual','automatic_redemption') " ++
-                "AND (b.source_ledger_id IS NULL OR " ++
-                "s.source_ledger_id IS NULL)" ++
-                ");",
-        );
-        const snatch_rows = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT count(*) FROM snatches;",
-        );
-        const completion_rows = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT count(*) FROM accounting_ledger " ++
-                "WHERE kind='completion';",
-        );
-        const stopped_cleanup_losses = try self.store.database.queryInt(
-            self.allocator,
-            "SELECT coalesce((" ++
-                "SELECT count FROM accounting_incidents " ++
-                "WHERE kind='stopped_cleanup_unpersisted' " ++
-                "AND state='open'),0);",
-        );
-        const consistent = user_mismatches == 0 and
-            user_torrent_mismatches == 0 and
-            bonus_mismatches == 0 and
-            bonus_source_mismatches == 0 and
-            snatch_rows == completion_rows and
-            stopped_cleanup_losses == 0 and
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const report = try reconcile(&tx);
+        const consistent = report.user_mismatches == 0 and
+            report.user_torrent_mismatches == 0 and
+            report.bonus_mismatches == 0 and
+            report.bonus_source_mismatches == 0 and
+            report.snatch_rows == report.completion_rows and
+            report.stopped_cleanup_losses == 0 and
             pending_observations == 0;
         return std.fmt.bufPrint(
             output,
@@ -5459,16 +3292,16 @@ pub const Service = struct {
             .{
                 if (consistent) "true" else "false",
                 pending_observations,
-                ledger_rows,
-                adjustment_rows,
-                bonus_rows,
-                bonus_mismatches,
-                bonus_source_mismatches,
-                user_mismatches,
-                user_torrent_mismatches,
-                snatch_rows,
-                completion_rows,
-                stopped_cleanup_losses,
+                report.ledger_rows,
+                report.adjustment_rows,
+                report.bonus_rows,
+                report.bonus_mismatches,
+                report.bonus_source_mismatches,
+                report.user_mismatches,
+                report.user_torrent_mismatches,
+                report.snatch_rows,
+                report.completion_rows,
+                report.stopped_cleanup_losses,
             },
         );
     }
@@ -5486,82 +3319,31 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var find = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM users WHERE name=?1;",
-        );
-        defer find.finalize();
-        try find.bindText(1, user_name);
-        if (try find.step() != .row) return error.UserNotFound;
-        const user_id = find.columnInt(0);
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE users SET state=?1,disabled_at=" ++
-                "CASE WHEN ?1='enabled' THEN NULL ELSE ?2 END " ++
-                "WHERE id=?3;",
-        );
-        defer update.finalize();
-        try update.bindText(1, @tagName(state));
-        try update.bindInt(2, now);
-        try update.bindInt(3, user_id);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var user = try model.Users.getUnique(&tx, 0, .{user_name}) orelse return error.UserNotFound;
+        user.state = switch (state) {
+            .enabled => .enabled,
+            .disabled => .disabled,
+            .deleted => .deleted,
+        };
+        user.disabled_at = if (state == .enabled) null else now;
+        try updateRow(model.Users, &tx, user);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         const operation = switch (state) {
             .enabled => "user.enable",
             .disabled => "user.disable",
             .deleted => "user.delete",
         };
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            operation,
-            "user",
-            user_id,
-            now,
-        );
+        try appendAudit(&tx, principal, request_id, operation, "user", user.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"user\":{{\"id\":{d},\"state\":\"{s}\"}}}}",
-            .{ generation, user_id, @tagName(state) },
+            .{ generation, user.id, @tagName(state) },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn listGroups(self: *Service, output: []u8) ![]const u8 {
@@ -5571,26 +3353,22 @@ pub const Service = struct {
     fn listGroupsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id,name,hot_slot FROM tracker_groups " ++
-                "WHERE enabled=1 AND id>?1 ORDER BY id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Groups.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"groups\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |group| {
+            if (!group.enabled) continue;
+            if (!rows.admit(&writer, group.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.print("{{\"id\":{d},\"name\":", .{query.columnInt(0)});
-            try std.json.Stringify.value(
-                try query.columnText(1),
-                .{},
-                &writer,
-            );
-            try writer.print(",\"slot\":{d}}}", .{query.columnInt(2)});
+            try writer.print("{{\"id\":{d},\"name\":", .{group.id});
+            try writeString(&writer, group.name);
+            try writer.print(",\"slot\":{d}}}", .{group.hot_slot orelse 0});
         }
         try rows.finish(&writer);
         return writer.buffered();
@@ -5603,34 +3381,28 @@ pub const Service = struct {
     fn listSettingsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT key,value,generation,updated_at FROM settings " ++
-                "WHERE key<>'control.generation' AND key>?1 ORDER BY key LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .settings);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Settings.scanFrom(&tx, .{page.key}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"settings\":[");
         var first = true;
-        while (try rows.next(&query, &writer, true)) {
+        while (try it.next()) |setting| {
+            // Keyset continuation is exclusive of the cursor key.
+            if (std.mem.order(u8, setting.key, page.key) != .gt) continue;
+            if (std.mem.eql(u8, setting.key, "control.generation")) continue;
+            if (!try rows.admitKey(&writer, setting.key)) break;
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.writeAll("{\"key\":");
-            try std.json.Stringify.value(
-                try query.columnText(0),
-                .{},
-                &writer,
-            );
+            try writeString(&writer, setting.key);
             try writer.writeAll(",\"value\":");
-            try std.json.Stringify.value(
-                try query.columnText(1),
-                .{},
-                &writer,
-            );
+            try writeString(&writer, setting.value);
             try writer.print(
                 ",\"generation\":{d},\"updated_at\":{d}}}",
-                .{ query.columnInt(2), query.columnInt(3) },
+                .{ setting.generation, setting.updated_at },
             );
         }
         try rows.finish(&writer);
@@ -5644,96 +3416,49 @@ pub const Service = struct {
     fn listAuditPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT l.id,l.occurred_at,l.admin_id,a.name," ++
-                "l.admin_token_id,l.operation,l.target_type,l.target_id," ++
-                "l.request_id,l.remote_fingerprint,l.success," ++
-                "l.detail_json FROM audit_log l " ++
-                "LEFT JOIN admins a ON a.id=l.admin_id " ++
-                "WHERE l.id<=?1 ORDER BY l.id DESC LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .descending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Audit.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"events\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |event| {
+            if (!rows.admit(&writer, event.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.print(
-                "{{\"id\":{d},\"occurred_at\":{d},\"admin\":",
-                .{ query.columnInt(0), query.columnInt(1) },
-            );
-            if (query.columnIsNull(2)) {
-                try writer.writeAll("null");
-            } else {
-                try writer.print("{{\"id\":{d},\"name\":", .{
-                    query.columnInt(2),
-                });
-                if (query.columnIsNull(3))
-                    try writer.writeAll("null")
-                else
-                    try std.json.Stringify.value(
-                        try query.columnText(3),
-                        .{},
-                        &writer,
-                    );
+            try writer.print("{{\"id\":{d},\"occurred_at\":{d},\"admin\":", .{ event.id, event.occurred_at });
+            if (event.admin_id) |admin_id| {
+                try writer.print("{{\"id\":{d},\"name\":", .{admin_id});
+                const admin = try model.Admins.get(&tx, .{admin_id});
+                try writeOptionalString(&writer, if (admin) |value| value.name else null);
                 try writer.writeByte('}');
+            } else {
+                try writer.writeAll("null");
             }
             try writer.writeAll(",\"admin_token_id\":");
-            if (query.columnIsNull(4))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(4)});
+            try writeOptionalInt(&writer, event.admin_token_id);
             try writer.writeAll(",\"operation\":");
-            try std.json.Stringify.value(
-                try query.columnText(5),
-                .{},
-                &writer,
-            );
+            try writeString(&writer, event.operation);
             try writer.writeAll(",\"target_type\":");
-            if (query.columnIsNull(6))
-                try writer.writeAll("null")
-            else
-                try std.json.Stringify.value(
-                    try query.columnText(6),
-                    .{},
-                    &writer,
-                );
+            try writeOptionalString(&writer, event.target_type);
             try writer.writeAll(",\"target_id\":");
-            if (query.columnIsNull(7))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(7)});
+            try writeOptionalInt(&writer, event.target_id);
             try writer.writeAll(",\"request_id\":");
-            if (query.columnIsNull(8))
-                try writer.writeAll("null")
-            else
-                try std.json.Stringify.value(
-                    try query.columnText(8),
-                    .{},
-                    &writer,
-                );
+            try writeOptionalString(&writer, event.request_id);
             try writer.writeAll(",\"remote_source_fingerprint\":");
-            if (query.columnIsNull(9)) {
-                try writer.writeAll("null");
-            } else {
-                const fingerprint = try query.columnBlob(9);
+            if (event.remote_fingerprint) |fingerprint| {
                 if (fingerprint.len != 16)
                     return error.InvalidAuditFingerprint;
-                const encoded = std.fmt.bytesToHex(
-                    fingerprint[0..16].*,
-                    .lower,
-                );
+                const encoded = std.fmt.bytesToHex(fingerprint[0..16].*, .lower);
                 try writer.print("\"{s}\"", .{&encoded});
+            } else {
+                try writer.writeAll("null");
             }
             try writer.print(
                 ",\"success\":{},\"detail\":{s}}}",
-                .{
-                    query.columnInt(10) == 1,
-                    try query.columnText(11),
-                },
+                .{ event.success, event.detail_json },
             );
         }
         try rows.finish(&writer);
@@ -5753,31 +3478,14 @@ pub const Service = struct {
         if (now < 0) return error.InvalidTimestamp;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
         const operation = switch (action) {
             .shutdown => "service.shutdown",
             .reload => "service.reload",
         };
-        const action_name = @tagName(action);
         const response_status: u16 = switch (action) {
             .shutdown => 202,
             .reload => 200,
@@ -5785,34 +3493,11 @@ pub const Service = struct {
         const response = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"action\":\"{s}\"}}",
-            .{action_name},
+            .{@tagName(action)},
         );
         errdefer self.allocator.free(response);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            operation,
-            "service",
-            0,
-            now,
-        );
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            response_status,
-            response,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = response_status,
-            .json = response,
-            .replayed = false,
-        };
+        try appendAudit(&tx, principal, request_id, operation, "service", 0, now);
+        return finishResponse(self, &tx, principal, request_id, request_digest, response_status, response, now);
     }
 
     pub fn setSetting(
@@ -5828,50 +3513,19 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        var upsert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO settings(key,value,generation,updated_at,updated_by) " ++
-                "VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO UPDATE SET " ++
-                "value=excluded.value,generation=excluded.generation," ++
-                "updated_at=excluded.updated_at,updated_by=excluded.updated_by;",
-        );
-        defer upsert.finalize();
-        try upsert.bindText(1, key);
-        try upsert.bindText(2, value);
-        try upsert.bindInt(3, @intCast(generation));
-        try upsert.bindInt(4, now);
-        try upsert.bindInt(5, principal.admin_id);
-        try upsert.stepDone();
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "setting.set",
-            "setting",
-            0,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        upsert(model.Settings, &tx, .{
+            .key = key,
+            .value = value,
+            .generation = @intCast(generation),
+            .updated_at = now,
+            .updated_by = principal.admin_id,
+        }) catch |err| return mapConstraint(err);
+        try appendAudit(&tx, principal, request_id, "setting.set", "setting", 0, now);
         const complete_json = try std.json.Stringify.valueAlloc(
             self.allocator,
             .{
@@ -5881,23 +3535,7 @@ pub const Service = struct {
             },
             .{},
         );
-        errdefer allocatorFreeAndWipe(self.allocator, complete_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            complete_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = complete_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, complete_json, now);
     }
 
     pub fn addGroup(
@@ -5912,82 +3550,33 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
         var used_slots: u64 = 0;
-        var slots = try self.store.database.prepare(
-            self.allocator,
-            "SELECT hot_slot FROM tracker_groups " ++
-                "WHERE enabled=1 AND hot_slot IS NOT NULL;",
-        );
-        defer slots.finalize();
-        while (try slots.step() == .row) {
-            const slot = slots.columnInt(0);
-            if (slot < 0 or slot > 63) return error.InvalidGroupSlot;
-            used_slots |= @as(u64, 1) << @intCast(slot);
+        {
+            var it = try model.Groups.scan(&tx, .{}, .{});
+            defer it.deinit();
+            while (try it.next()) |group| {
+                if (!group.enabled) continue;
+                const slot = group.hot_slot orelse continue;
+                if (slot < 0 or slot > 63) return error.InvalidGroupSlot;
+                used_slots |= @as(u64, 1) << @intCast(slot);
+            }
         }
         if (used_slots == std.math.maxInt(u64))
             return error.ActiveGroupLimitReached;
         const free_slot: u6 = @intCast(@ctz(~used_slots));
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO tracker_groups(name,hot_slot) VALUES(?1,?2);",
-        );
-        defer insert.finalize();
-        try insert.bindText(1, name);
-        try insert.bindInt(2, free_slot);
-        try insert.stepDone();
-        const group_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "group.add",
-            "group",
-            group_id,
-            now,
-        );
+        const group = try insertRow(model.Groups, &tx, .{ .name = name, .hot_slot = free_slot });
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "group.add", "group", group.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"group\":{{\"id\":{d},\"slot\":{d}}}}}",
-            .{ generation, group_id, free_slot },
+            .{ generation, group.id, free_slot },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 201,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 201, response_json, now);
     }
 
     pub fn deleteGroup(
@@ -6002,70 +3591,22 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const group_id = try findNamedId(
-            self,
-            "SELECT id FROM tracker_groups WHERE name=?1 AND enabled=1;",
-            name,
-        );
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE tracker_groups SET enabled=0,hot_slot=NULL WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, group_id);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "group.delete",
-            "group",
-            group_id,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var group = try enabledGroupByName(&tx, name);
+        group.enabled = false;
+        group.hot_slot = null;
+        try updateRow(model.Groups, &tx, group);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "group.delete", "group", group.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"group\":{{\"id\":{d},\"state\":\"deleted\"}}}}",
-            .{ generation, group_id },
+            .{ generation, group.id },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setUserGroup(
@@ -6083,79 +3624,33 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const user = try model.Users.getUnique(&tx, 0, .{user_name}) orelse return error.NamedObjectNotFound;
+        if (user.state == .deleted) return error.NamedObjectNotFound;
+        const group = try enabledGroupByName(&tx, group_name);
+        switch (action) {
+            .add => _ = try insertRow(model.UserGroups, &tx, .{ .user_id = user.id, .group_id = group.id }),
+            .remove => _ = try model.UserGroups.delete(&tx, .{ user.id, group.id }),
         }
-        const user_id = try findNamedId(
-            self,
-            "SELECT id FROM users WHERE name=?1 AND state<>'deleted';",
-            user_name,
-        );
-        const group_id = try findNamedId(
-            self,
-            "SELECT id FROM tracker_groups WHERE name=?1 AND enabled=1;",
-            group_name,
-        );
-        var mutation = try self.store.database.prepare(
-            self.allocator,
-            switch (action) {
-                .add => "INSERT INTO user_groups(user_id,group_id) VALUES(?1,?2);",
-                .remove => "DELETE FROM user_groups WHERE user_id=?1 AND group_id=?2;",
-            },
-        );
-        defer mutation.finalize();
-        try mutation.bindInt(1, user_id);
-        try mutation.bindInt(2, group_id);
-        try mutation.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             if (action == .add) "user.group.add" else "user.group.remove",
             "user",
-            user_id,
+            user.id,
             now,
         );
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"user_id\":{d},\"group_id\":{d},\"action\":\"{s}\"}}",
-            .{ generation, user_id, group_id, @tagName(action) },
+            .{ generation, user.id, group.id, @tagName(action) },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn listTorrents(self: *Service, output: []u8) ![]const u8 {
@@ -6165,26 +3660,16 @@ pub const Service = struct {
     fn listTorrentsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT t.id,t.info_hash,t.size_bytes,t.access,t.enabled," ++
-                "t.upload_multiplier_bp,t.download_multiplier_bp," ++
-                "sp.required_seed_seconds,sp.minimum_ratio_bp," ++
-                "sp.completion_grace_seconds,sp.deadline_seconds," ++
-                "sp.allowed_active_violations " ++
-                "FROM torrents t LEFT JOIN torrent_seed_policies tsp " ++
-                "ON tsp.torrent_id=t.id LEFT JOIN seed_policies sp " ++
-                "ON sp.id=tsp.policy_id AND sp.enabled=1 " ++
-                "WHERE t.id>?1 ORDER BY t.id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Torrents.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"torrents\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
-            const hash = try query.columnBlob(1);
-            if (hash.len != 20) return error.InvalidTorrentRecord;
+        while (try it.next()) |torrent| {
+            if (!rows.admit(&writer, torrent.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
@@ -6193,37 +3678,21 @@ pub const Service = struct {
                     "\"enabled\":{s},\"upload_multiplier_bp\":{d}," ++
                     "\"download_multiplier_bp\":{d},\"seed_policy\":",
                 .{
-                    query.columnInt(0),
-                    hash,
-                    query.columnInt(2),
-                    if (query.columnInt(4) == 0)
-                        "denied"
-                    else
-                        try query.columnText(3),
-                    try query.columnText(3),
-                    if (query.columnInt(4) != 0) "true" else "false",
-                    query.columnInt(5),
-                    query.columnInt(6),
+                    torrent.id,
+                    torrent.info_hash[0..],
+                    torrent.size_bytes,
+                    if (!torrent.enabled) "denied" else @tagName(torrent.access),
+                    @tagName(torrent.access),
+                    if (torrent.enabled) "true" else "false",
+                    torrent.upload_multiplier_bp,
+                    torrent.download_multiplier_bp,
                 },
             );
-            if (query.columnIsNull(7)) {
-                try writer.writeAll("null}");
-            } else {
-                try writer.print(
-                    "{{\"required_seed_seconds\":{d}," ++
-                        "\"minimum_ratio_bp\":{d}," ++
-                        "\"completion_grace_seconds\":{d}," ++
-                        "\"deadline_seconds\":{d}," ++
-                        "\"allowed_active_violations\":{d}}}}}",
-                    .{
-                        query.columnInt(7),
-                        query.columnInt(8),
-                        query.columnInt(9),
-                        query.columnInt(10),
-                        query.columnInt(11),
-                    },
-                );
-            }
+            if (try torrentSeedPolicy(&tx, torrent.id)) |seed_policy|
+                try writeSeedPolicy(&writer, seed_policy)
+            else
+                try writer.writeAll("null");
+            try writer.writeByte('}');
         }
         try rows.finish(&writer);
         return writer.buffered();
@@ -6236,24 +3705,10 @@ pub const Service = struct {
     ) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        const torrent_id = try resolveTorrentIdentifier(self, identifier);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT t.id,t.info_hash,t.size_bytes,t.access,t.enabled," ++
-                "t.completed_total,t.upload_multiplier_bp," ++
-                "t.download_multiplier_bp,t.created_at,t.updated_at," ++
-                "sp.required_seed_seconds,sp.minimum_ratio_bp," ++
-                "sp.completion_grace_seconds,sp.deadline_seconds," ++
-                "sp.allowed_active_violations " ++
-                "FROM torrents t LEFT JOIN torrent_seed_policies tsp " ++
-                "ON tsp.torrent_id=t.id LEFT JOIN seed_policies sp " ++
-                "ON sp.id=tsp.policy_id AND sp.enabled=1 WHERE t.id=?1;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, torrent_id);
-        if (try query.step() != .row) return error.NamedObjectNotFound;
-        const hash = try query.columnBlob(1);
-        if (hash.len != 20) return error.InvalidTorrentRecord;
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const torrent_id = try resolveTorrentIdentifier(&tx, identifier);
+        const torrent = try model.Torrents.get(&tx, .{torrent_id}) orelse return error.NamedObjectNotFound;
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"torrent\":{{\"id\":{d}," ++
@@ -6264,61 +3719,39 @@ pub const Service = struct {
                 "\"download_multiplier_bp\":{d},\"created_at\":{d}," ++
                 "\"updated_at\":{d},\"groups\":[",
             .{
-                query.columnInt(0),
-                hash,
-                query.columnInt(2),
-                if (query.columnInt(4) == 0)
-                    "denied"
-                else
-                    try query.columnText(3),
-                try query.columnText(3),
-                if (query.columnInt(4) != 0) "true" else "false",
-                query.columnInt(5),
-                query.columnInt(6),
-                query.columnInt(7),
-                query.columnInt(8),
-                query.columnInt(9),
+                torrent.id,
+                torrent.info_hash[0..],
+                torrent.size_bytes,
+                if (!torrent.enabled) "denied" else @tagName(torrent.access),
+                @tagName(torrent.access),
+                if (torrent.enabled) "true" else "false",
+                torrent.completed_total,
+                torrent.upload_multiplier_bp,
+                torrent.download_multiplier_bp,
+                torrent.created_at,
+                torrent.updated_at,
             },
         );
-        var groups = try self.store.database.prepare(
-            self.allocator,
-            "SELECT g.id,g.name FROM torrent_groups tg " ++
-                "JOIN tracker_groups g ON g.id=tg.group_id " ++
-                "WHERE tg.torrent_id=?1 ORDER BY g.id LIMIT 100;",
-        );
-        defer groups.finalize();
-        try groups.bindInt(1, torrent_id);
-        var first = true;
-        while (try groups.step() == .row) {
-            if (!first) try writer.writeByte(',');
-            first = false;
-            try writer.print(
-                "{{\"id\":{d},\"name\":{f}}}",
-                .{
-                    groups.columnInt(0),
-                    std.json.fmt(try groups.columnText(1), .{}),
-                },
-            );
+        {
+            var links = try model.TorrentGroups.scan(&tx, .{torrent_id}, .{});
+            defer links.deinit();
+            var first = true;
+            var listed: usize = 0;
+            while (listed < 100) {
+                const link = try links.next() orelse break;
+                const group = try model.Groups.get(&tx, .{link.group_id}) orelse continue;
+                if (!first) try writer.writeByte(',');
+                first = false;
+                listed += 1;
+                try writer.print("{{\"id\":{d},\"name\":{f}}}", .{ group.id, std.json.fmt(group.name, .{}) });
+            }
         }
         try writer.writeAll("],\"seed_policy\":");
-        if (query.columnIsNull(10)) {
-            try writer.writeAll("null}}");
+        if (try torrentSeedPolicy(&tx, torrent_id)) |seed_policy| {
+            try writeSeedPolicy(&writer, seed_policy);
+            try writer.writeAll("}}");
         } else {
-            try writer.print(
-                "{{\"required_seed_seconds\":{d}," ++
-                    "\"minimum_ratio_bp\":{d}," ++
-                    "\"completion_grace_seconds\":{d}," ++
-                    "\"deadline_seconds\":{d}," ++
-                    "\"allowed_active_violations\":{d}",
-                .{
-                    query.columnInt(10),
-                    query.columnInt(11),
-                    query.columnInt(12),
-                    query.columnInt(13),
-                    query.columnInt(14),
-                },
-            );
-            try writer.writeAll("}}}");
+            try writer.writeAll("null}}");
         }
         return writer.buffered();
     }
@@ -6338,75 +3771,26 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO torrents(" ++
-                "info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-                ") VALUES(?1,?2,?3,?4,?5,?5);",
-        );
-        defer insert.finalize();
-        try insert.bindBlob(1, &info_hash);
-        try insert.bindInt(2, @intCast(size_bytes));
-        try insert.bindText(
-            3,
-            if (access == .private) "private" else "public",
-        );
-        try insert.bindInt(4, if (access == .denied) 0 else 1);
-        try insert.bindInt(5, now);
-        try insert.stepDone();
-        const torrent_id = self.store.database.lastInsertRowId();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "torrent.add",
-            "torrent",
-            torrent_id,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const torrent = try insertRow(model.Torrents, &tx, .{
+            .info_hash = info_hash,
+            .size_bytes = @intCast(size_bytes),
+            .access = if (access == .private) .private else .public,
+            .enabled = access != .denied,
+            .created_at = now,
+            .updated_at = now,
+        });
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "torrent.add", "torrent", torrent.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"torrent\":{{\"id\":{d},\"info_hash\":\"{s}\",\"access\":\"{s}\"}}}}",
-            .{ generation, torrent_id, info_hash_hex, @tagName(access) },
+            .{ generation, torrent.id, info_hash_hex, @tagName(access) },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            201,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 201,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 201, response_json, now);
     }
 
     pub fn setTorrentAccess(
@@ -6422,52 +3806,22 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var torrent = try model.Torrents.getUnique(&tx, 0, .{info_hash}) orelse
+            return error.NamedObjectNotFound;
+        switch (access) {
+            .denied => torrent.enabled = false,
+            .public, .private => {
+                torrent.access = if (access == .private) .private else .public;
+                torrent.enabled = true;
+            },
         }
-        const torrent_id = try findTorrentId(self, info_hash);
-        var update = try self.store.database.prepare(
-            self.allocator,
-            if (access == .denied)
-                "UPDATE torrents SET enabled=0,updated_at=?2 WHERE id=?1;"
-            else
-                "UPDATE torrents SET access=?3,enabled=1,updated_at=?2 " ++
-                    "WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, torrent_id);
-        try update.bindInt(2, now);
-        if (access != .denied)
-            try update.bindText(3, @tagName(access));
-        try update.stepDone();
-        return finishTorrentMutation(
-            self,
-            &transaction,
-            principal,
-            request_id,
-            request_digest,
-            "torrent.access.set",
-            torrent_id,
-            access,
-            now,
-        );
+        torrent.updated_at = now;
+        try updateRow(model.Torrents, &tx, torrent);
+        return finishTorrentMutation(self, &tx, principal, request_id, request_digest, "torrent.access.set", torrent.id, access, now);
     }
 
     pub fn removeTorrent(
@@ -6481,68 +3835,24 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const torrent_id = try resolveTorrentIdentifier(self, identifier);
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE torrents SET enabled=0,updated_at=?2 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, torrent_id);
-        try update.bindInt(2, now);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "torrent.remove",
-            "torrent",
-            torrent_id,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const torrent_id = try resolveTorrentIdentifier(&tx, identifier);
+        var torrent = try model.Torrents.get(&tx, .{torrent_id}) orelse return error.NamedObjectNotFound;
+        torrent.enabled = false;
+        torrent.updated_at = now;
+        try updateRow(model.Torrents, &tx, torrent);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "torrent.remove", "torrent", torrent_id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"torrent_id\":{d}," ++
                 "\"enabled\":false,\"access\":\"denied\"}}",
             .{ generation, torrent_id },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setTorrentGroup(
@@ -6560,48 +3870,19 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const torrent_id = try findTorrentId(&tx, info_hash);
+        const group = try enabledGroupByName(&tx, group_name);
+        switch (action) {
+            .add => _ = try insertRow(model.TorrentGroups, &tx, .{ .torrent_id = torrent_id, .group_id = group.id }),
+            .remove => _ = try model.TorrentGroups.delete(&tx, .{ torrent_id, group.id }),
         }
-        const torrent_id = try findTorrentId(self, info_hash);
-        const group_id = try findNamedId(
-            self,
-            "SELECT id FROM tracker_groups WHERE name=?1 AND enabled=1;",
-            group_name,
-        );
-        var mutation = try self.store.database.prepare(
-            self.allocator,
-            switch (action) {
-                .add => "INSERT INTO torrent_groups(torrent_id,group_id) " ++
-                    "VALUES(?1,?2);",
-                .remove => "DELETE FROM torrent_groups " ++
-                    "WHERE torrent_id=?1 AND group_id=?2;",
-            },
-        );
-        defer mutation.finalize();
-        try mutation.bindInt(1, torrent_id);
-        try mutation.bindInt(2, group_id);
-        try mutation.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
-            self,
+            &tx,
             principal,
             request_id,
             if (action == .add)
@@ -6615,25 +3896,9 @@ pub const Service = struct {
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"torrent_id\":{d},\"group_id\":{d},\"action\":\"{s}\"}}",
-            .{ generation, torrent_id, group_id, @tagName(action) },
+            .{ generation, torrent_id, group.id, @tagName(action) },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setTorrentMultipliers(
@@ -6652,70 +3917,24 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const torrent_id = try findTorrentId(self, info_hash);
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE torrents SET upload_multiplier_bp=?2," ++
-                "download_multiplier_bp=?3,updated_at=?4 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, torrent_id);
-        try update.bindInt(2, upload_bp);
-        try update.bindInt(3, download_bp);
-        try update.bindInt(4, now);
-        try update.stepDone();
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "torrent.multiplier.set",
-            "torrent",
-            torrent_id,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var torrent = try model.Torrents.getUnique(&tx, 0, .{info_hash}) orelse
+            return error.NamedObjectNotFound;
+        torrent.upload_multiplier_bp = upload_bp;
+        torrent.download_multiplier_bp = download_bp;
+        torrent.updated_at = now;
+        try updateRow(model.Torrents, &tx, torrent);
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "torrent.multiplier.set", "torrent", torrent.id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"torrent_id\":{d},\"upload_multiplier_bp\":{d},\"download_multiplier_bp\":{d}}}",
-            .{ generation, torrent_id, upload_bp, download_bp },
+            .{ generation, torrent.id, upload_bp, download_bp },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn setTorrentSeedPolicy(
@@ -6739,97 +3958,38 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        const torrent_id = try findTorrentId(self, info_hash);
-        var existing = try self.store.database.prepare(
-            self.allocator,
-            "SELECT policy_id FROM torrent_seed_policies " ++
-                "WHERE torrent_id=?1;",
-        );
-        defer existing.finalize();
-        try existing.bindInt(1, torrent_id);
-        const policy_id = if (try existing.step() == .row) existing_id: {
-            const id = existing.columnInt(0);
-            var update = try self.store.database.prepare(
-                self.allocator,
-                "UPDATE seed_policies SET required_seed_seconds=?2," ++
-                    "minimum_ratio_bp=?3,completion_grace_seconds=?4," ++
-                    "deadline_seconds=?5,allowed_active_violations=?6," ++
-                    "enabled=1 WHERE id=?1;",
-            );
-            defer update.finalize();
-            try update.bindInt(1, id);
-            try update.bindInt(2, @intCast(required_seed_seconds));
-            try update.bindInt(3, minimum_ratio_bp);
-            try update.bindInt(4, @intCast(completion_grace_seconds));
-            try update.bindInt(5, @intCast(deadline_seconds));
-            try update.bindInt(6, allowed_active_violations);
-            try update.stepDone();
-            break :existing_id id;
-        } else new_id: {
-            const name = try std.fmt.allocPrint(
-                self.allocator,
-                "torrent:{s}",
-                .{info_hash_hex},
-            );
-            defer self.allocator.free(name);
-            var insert = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO seed_policies(" ++
-                    "name,required_seed_seconds,minimum_ratio_bp," ++
-                    "completion_grace_seconds,deadline_seconds," ++
-                    "allowed_active_violations" ++
-                    ") VALUES(?1,?2,?3,?4,?5,?6);",
-            );
-            defer insert.finalize();
-            try insert.bindText(1, name);
-            try insert.bindInt(2, @intCast(required_seed_seconds));
-            try insert.bindInt(3, minimum_ratio_bp);
-            try insert.bindInt(4, @intCast(completion_grace_seconds));
-            try insert.bindInt(5, @intCast(deadline_seconds));
-            try insert.bindInt(6, allowed_active_violations);
-            try insert.stepDone();
-            const id = self.store.database.lastInsertRowId();
-            var map = try self.store.database.prepare(
-                self.allocator,
-                "INSERT INTO torrent_seed_policies(torrent_id,policy_id) " ++
-                    "VALUES(?1,?2);",
-            );
-            defer map.finalize();
-            try map.bindInt(1, torrent_id);
-            try map.bindInt(2, id);
-            try map.stepDone();
-            break :new_id id;
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const torrent_id = try findTorrentId(&tx, info_hash);
+        const policy_id = if (try model.TorrentSeedPolicies.get(&tx, .{torrent_id})) |link| existing: {
+            if (try model.SeedPolicies.get(&tx, .{link.policy_id})) |stored| {
+                var seed_policy = stored;
+                seed_policy.required_seed_seconds = @intCast(required_seed_seconds);
+                seed_policy.minimum_ratio_bp = minimum_ratio_bp;
+                seed_policy.completion_grace_seconds = @intCast(completion_grace_seconds);
+                seed_policy.deadline_seconds = @intCast(deadline_seconds);
+                seed_policy.allowed_active_violations = allowed_active_violations;
+                seed_policy.enabled = true;
+                try updateRow(model.SeedPolicies, &tx, seed_policy);
+            }
+            break :existing link.policy_id;
+        } else created: {
+            const name = try std.fmt.allocPrint(tx.allocator(), "torrent:{s}", .{info_hash_hex});
+            const seed_policy = try insertRow(model.SeedPolicies, &tx, .{
+                .name = name,
+                .required_seed_seconds = @intCast(required_seed_seconds),
+                .deadline_seconds = @intCast(deadline_seconds),
+                .minimum_ratio_bp = minimum_ratio_bp,
+                .completion_grace_seconds = @intCast(completion_grace_seconds),
+                .allowed_active_violations = allowed_active_violations,
+            });
+            _ = try insertRow(model.TorrentSeedPolicies, &tx, .{ .torrent_id = torrent_id, .policy_id = seed_policy.id });
+            break :created seed_policy.id;
         };
-        const generation = try bumpGeneration(self, principal.admin_id, now);
-        try appendAudit(
-            self,
-            principal,
-            request_id,
-            "torrent.seed-policy.set",
-            "torrent",
-            torrent_id,
-            now,
-        );
+        const generation = try bumpGeneration(&tx, principal.admin_id, now);
+        try appendAudit(&tx, principal, request_id, "torrent.seed-policy.set", "torrent", torrent_id, now);
         const response_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"torrent_id\":{d}," ++
@@ -6847,23 +4007,7 @@ pub const Service = struct {
                 allowed_active_violations,
             },
         );
-        errdefer allocatorFreeAndWipe(self.allocator, response_json);
-        try recordIdempotency(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            200,
-            response_json,
-            now,
-        );
-        try transaction.commit();
-        return .{
-            .allocator = self.allocator,
-            .status = 200,
-            .json = response_json,
-            .replayed = false,
-        };
+        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn listBans(self: *Service, output: []u8) ![]const u8 {
@@ -6873,53 +4017,33 @@ pub const Service = struct {
     fn listBansPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id,subject_type,subject_value,starts_at,expires_at," ++
-                "enabled,reason,created_by,created_at FROM bans " ++
-                "WHERE id>?1 ORDER BY id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.Bans.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"bans\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |ban| {
+            if (!rows.admit(&writer, ban.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
-            const kind = std.meta.stringToEnum(
-                BanSubjectType,
-                try query.columnText(1),
-            ) orelse return error.InvalidDatabaseEnum;
+            const kind = banSubjectType(ban.subject_type);
             var subject_buffer: [192]u8 = undefined;
-            const subject = try renderBanSubject(
-                &subject_buffer,
-                kind,
-                try query.columnBlob(2),
-            );
+            const subject = try renderBanSubject(&subject_buffer, kind, ban.subject_value);
             try writer.print(
                 "{{\"id\":{d},\"subject_type\":\"{s}\",\"subject\":",
-                .{ query.columnInt(0), @tagName(kind) },
+                .{ ban.id, @tagName(kind) },
             );
-            try std.json.Stringify.value(subject, .{}, &writer);
-            try writer.print(",\"starts_at\":{d},\"expires_at\":", .{
-                query.columnInt(3),
-            });
-            if (query.columnIsNull(4))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(4)});
-            try writer.print(",\"enabled\":{s},\"reason\":", .{
-                if (query.columnInt(5) == 1) "true" else "false",
-            });
-            try std.json.Stringify.value(
-                try query.columnText(6),
-                .{},
-                &writer,
-            );
+            try writeString(&writer, subject);
+            try writer.print(",\"starts_at\":{d},\"expires_at\":", .{ban.starts_at});
+            try writeOptionalInt(&writer, ban.expires_at);
+            try writer.print(",\"enabled\":{s},\"reason\":", .{if (ban.enabled) "true" else "false"});
+            try writeString(&writer, ban.reason);
             try writer.print(
                 ",\"created_by\":{d},\"created_at\":{d}}}",
-                .{ query.columnInt(7), query.columnInt(8) },
+                .{ ban.created_by, ban.created_at },
             );
         }
         try rows.finish(&writer);
@@ -6939,77 +4063,31 @@ pub const Service = struct {
     ) !MutationResponse {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         try validateReason(reason);
-        const expires_at = try expirationFromDuration(
-            now,
-            expires_in_seconds,
-        );
+        const expires_at = try expirationFromDuration(now, expires_in_seconds);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const canonical = try canonicalBanSubject(&tx, requested_type, subject);
+        {
+            var duplicate = try model.Bans.scanIndex(&tx, 0, .{ banSubject(canonical.kind), canonical.value(), true }, .{});
+            defer duplicate.deinit();
+            while (try duplicate.next()) |ban| {
+                if (ban.expires_at == null or ban.expires_at.? > now) return error.BanAlreadyExists;
+            }
         }
-        const canonical = try canonicalBanSubject(
-            self,
-            requested_type,
-            subject,
-        );
-        var duplicate = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM bans WHERE subject_type=?1 AND subject_value=?2 " ++
-                "AND enabled=1 AND (expires_at IS NULL OR expires_at>?3);",
-        );
-        defer duplicate.finalize();
-        try duplicate.bindText(1, @tagName(canonical.kind));
-        try duplicate.bindBlob(2, canonical.value());
-        try duplicate.bindInt(3, now);
-        if (try duplicate.step() == .row) return error.BanAlreadyExists;
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO bans(subject_type,subject_value,starts_at," ++
-                "expires_at,reason,created_by,created_at) " ++
-                "VALUES(?1,?2,?3,?4,?5,?6,?3);",
-        );
-        defer insert.finalize();
-        try insert.bindText(1, @tagName(canonical.kind));
-        try insert.bindBlob(2, canonical.value());
-        try insert.bindInt(3, now);
-        if (expires_at) |value|
-            try insert.bindInt(4, value)
-        else
-            try insert.bindNull(4);
-        try insert.bindText(5, reason);
-        try insert.bindInt(6, principal.admin_id);
-        try insert.stepDone();
-        const ban_id = self.store.database.lastInsertRowId();
-        return finishSimpleMutation(
-            self,
-            &transaction,
-            principal,
-            request_id,
-            request_digest,
-            "ban.add",
-            "ban",
-            ban_id,
-            201,
-            now,
-        );
+        const ban = try insertRow(model.Bans, &tx, .{
+            .subject_type = banSubject(canonical.kind),
+            .subject_value = canonical.value(),
+            .starts_at = now,
+            .expires_at = expires_at,
+            .reason = reason,
+            .created_by = principal.admin_id,
+            .created_at = now,
+        });
+        return finishSimpleMutation(self, &tx, principal, request_id, request_digest, "ban.add", "ban", ban.id, 201, now);
     }
 
     pub fn removeBan(
@@ -7025,52 +4103,15 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var exists = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM bans WHERE id=?1 AND enabled=1;",
-        );
-        defer exists.finalize();
-        try exists.bindInt(1, @intCast(ban_id));
-        if (try exists.step() != .row) return error.BanNotFound;
-        var update = try self.store.database.prepare(
-            self.allocator,
-            "UPDATE bans SET enabled=0 WHERE id=?1;",
-        );
-        defer update.finalize();
-        try update.bindInt(1, @intCast(ban_id));
-        try update.stepDone();
-        return finishSimpleMutation(
-            self,
-            &transaction,
-            principal,
-            request_id,
-            request_digest,
-            "ban.remove",
-            "ban",
-            @intCast(ban_id),
-            200,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        var ban = try model.Bans.get(&tx, .{@as(i64, @intCast(ban_id))}) orelse return error.BanNotFound;
+        if (!ban.enabled) return error.BanNotFound;
+        ban.enabled = false;
+        try updateRow(model.Bans, &tx, ban);
+        return finishSimpleMutation(self, &tx, principal, request_id, request_digest, "ban.remove", "ban", ban.id, 200, now);
     }
 
     pub fn listClientRules(self: *Service, output: []u8) ![]const u8 {
@@ -7080,60 +4121,36 @@ pub const Service = struct {
     fn listClientRulesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id,action,peer_id_prefix,user_agent_pattern," ++
-                "starts_at,expires_at,reason FROM client_rules " ++
-                "WHERE id>?1 ORDER BY id LIMIT ?2;",
-        );
-        defer query.finalize();
-        var rows = try PageRows.init(&query, page, .ascending);
+        var tx = try self.store.read();
+        defer tx.deinit();
+        var rows = PageRows.init(page);
+        var it = try model.ClientRules.scanFrom(&tx, .{PageRows.ascendingStart(page)}, .{});
+        defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"client_rules\":[");
         var first = true;
-        while (try rows.next(&query, &writer, false)) {
+        while (try it.next()) |rule| {
+            if (!rows.admit(&writer, rule.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.print(
                 "{{\"id\":{d},\"action\":\"{s}\",\"peer_id_prefix_hex\":",
-                .{ query.columnInt(0), try query.columnText(1) },
+                .{ rule.id, @tagName(rule.action) },
             );
-            if (query.columnIsNull(2)) {
-                try writer.writeAll("null");
-            } else {
-                const prefix = try query.columnBlob(2);
+            if (rule.peer_id_prefix) |prefix| {
                 var hex_buffer: [40]u8 = undefined;
                 var hex_writer = std.Io.Writer.fixed(&hex_buffer);
                 try writeHex(&hex_writer, prefix);
-                const encoded = hex_writer.buffered();
-                try std.json.Stringify.value(
-                    encoded,
-                    .{},
-                    &writer,
-                );
+                try writeString(&writer, hex_writer.buffered());
+            } else {
+                try writer.writeAll("null");
             }
             try writer.writeAll(",\"user_agent_pattern\":");
-            if (query.columnIsNull(3))
-                try writer.writeAll("null")
-            else
-                try std.json.Stringify.value(
-                    try query.columnText(3),
-                    .{},
-                    &writer,
-                );
-            try writer.print(",\"starts_at\":{d},\"expires_at\":", .{
-                query.columnInt(4),
-            });
-            if (query.columnIsNull(5))
-                try writer.writeAll("null")
-            else
-                try writer.print("{d}", .{query.columnInt(5)});
+            try writeOptionalString(&writer, rule.user_agent_pattern);
+            try writer.print(",\"starts_at\":{d},\"expires_at\":", .{rule.starts_at});
+            try writeOptionalInt(&writer, rule.expires_at);
             try writer.writeAll(",\"reason\":");
-            try std.json.Stringify.value(
-                try query.columnText(6),
-                .{},
-                &writer,
-            );
+            try writeString(&writer, rule.reason);
             try writer.writeByte('}');
         }
         try rows.finish(&writer);
@@ -7155,68 +4172,26 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         try validateClientRule(peer_id_prefix, user_agent_pattern);
         try validateReason(reason);
-        const expires_at = try expirationFromDuration(
-            now,
-            expires_in_seconds,
-        );
+        const expires_at = try expirationFromDuration(now, expires_in_seconds);
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var insert = try self.store.database.prepare(
-            self.allocator,
-            "INSERT INTO client_rules(action,peer_id_prefix," ++
-                "user_agent_pattern,starts_at,expires_at,reason) " ++
-                "VALUES(?1,?2,?3,?4,?5,?6);",
-        );
-        defer insert.finalize();
-        try insert.bindText(1, @tagName(action));
-        if (peer_id_prefix) |value|
-            try insert.bindBlob(2, value)
-        else
-            try insert.bindNull(2);
-        if (user_agent_pattern) |value|
-            try insert.bindText(3, value)
-        else
-            try insert.bindNull(3);
-        try insert.bindInt(4, now);
-        if (expires_at) |value|
-            try insert.bindInt(5, value)
-        else
-            try insert.bindNull(5);
-        try insert.bindText(6, reason);
-        try insert.stepDone();
-        const rule_id = self.store.database.lastInsertRowId();
-        return finishSimpleMutation(
-            self,
-            &transaction,
-            principal,
-            request_id,
-            request_digest,
-            "client-rule.add",
-            "client_rule",
-            rule_id,
-            201,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        const rule = try insertRow(model.ClientRules, &tx, .{
+            .action = switch (action) {
+                .allow => .allow,
+                .deny => .deny,
+                .warn => .warn,
+            },
+            .peer_id_prefix = peer_id_prefix,
+            .user_agent_pattern = user_agent_pattern,
+            .starts_at = now,
+            .expires_at = expires_at,
+            .reason = reason,
+        });
+        return finishSimpleMutation(self, &tx, principal, request_id, request_digest, "client-rule.add", "client_rule", rule.id, 201, now);
     }
 
     pub fn removeClientRule(
@@ -7232,52 +4207,13 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
-        var transaction = try control_store.Transaction.begin(
-            &self.store.database,
-            self.allocator,
-        );
-        defer transaction.deinit();
-        if (try findIdempotencyLocked(
-            self,
-            principal.admin_id,
-            request_id,
-            request_digest,
-            now,
-        )) |stored| {
-            if (stored.conflict) return error.IdempotencyConflict;
-            return .{
-                .allocator = self.allocator,
-                .status = stored.response_code,
-                .json = stored.response_json,
-                .replayed = true,
-            };
-        }
-        var exists = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM client_rules WHERE id=?1;",
-        );
-        defer exists.finalize();
-        try exists.bindInt(1, @intCast(rule_id));
-        if (try exists.step() != .row) return error.ClientRuleNotFound;
-        var remove = try self.store.database.prepare(
-            self.allocator,
-            "DELETE FROM client_rules WHERE id=?1;",
-        );
-        defer remove.finalize();
-        try remove.bindInt(1, @intCast(rule_id));
-        try remove.stepDone();
-        return finishSimpleMutation(
-            self,
-            &transaction,
-            principal,
-            request_id,
-            request_digest,
-            "client-rule.remove",
-            "client_rule",
-            @intCast(rule_id),
-            200,
-            now,
-        );
+        var tx = try self.store.write();
+        defer tx.deinit();
+        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
+            return replay;
+        if (!try model.ClientRules.delete(&tx, .{@as(i64, @intCast(rule_id))}))
+            return error.ClientRuleNotFound;
+        return finishSimpleMutation(self, &tx, principal, request_id, request_digest, "client-rule.remove", "client_rule", @intCast(rule_id), 200, now);
     }
 };
 
@@ -7292,7 +4228,7 @@ const CanonicalBanSubject = struct {
 };
 
 fn canonicalBanSubject(
-    self: *Service,
+    tx: *Tx,
     requested_type: BanSubjectType,
     subject: []const u8,
 ) !CanonicalBanSubject {
@@ -7304,11 +4240,10 @@ fn canonicalBanSubject(
     switch (requested_type) {
         .user => {
             try validateDisplayName(subject);
-            const id = try findNamedId(
-                self,
-                "SELECT id FROM users WHERE name=?1 AND state<>'deleted';",
-                subject,
-            );
+            const user = try model.Users.getUnique(tx, 0, .{subject}) orelse
+                return error.NamedObjectNotFound;
+            if (user.state == .deleted) return error.NamedObjectNotFound;
+            const id = user.id;
             if (id <= 0) return error.InvalidBanSubject;
             std.mem.writeInt(u64, result.bytes[0..8], @intCast(id), .big);
             result.length = 8;
@@ -7318,20 +4253,15 @@ fn canonicalBanSubject(
                 return error.InvalidBanSubject;
             if (id == 0 or id > std.math.maxInt(i64))
                 return error.InvalidBanSubject;
-            var query = try self.store.database.prepare(
-                self.allocator,
-                "SELECT id FROM tracker_credentials WHERE id=?1;",
-            );
-            defer query.finalize();
-            try query.bindInt(1, @intCast(id));
-            if (try query.step() != .row) return error.NamedObjectNotFound;
+            if (!try model.Credentials.exists(tx, .{@as(i64, @intCast(id))}))
+                return error.NamedObjectNotFound;
             std.mem.writeInt(u64, result.bytes[0..8], id, .big);
             result.length = 8;
         },
         .torrent => {
             const hash = policy.decodeHex(20, subject) catch
                 return error.InvalidBanSubject;
-            _ = try findTorrentId(self, hash);
+            _ = try findTorrentId(tx, hash);
             @memcpy(result.bytes[0..20], &hash);
             result.length = 20;
         },
@@ -7514,51 +4444,32 @@ fn validateAnomalyPolicy(anomaly_policy: AnomalyPolicy) !void {
         anomaly_policy.retention_seconds > 31_536_000)
         return error.InvalidAnomalyPolicy;
 }
-
-fn loadHeuristicPolicy(self: *Service) !HeuristicPolicy {
-    var query = try self.store.database.prepare(
-        self.allocator,
-        "SELECT enabled,decay_interval_seconds,decay_points,maximum_score," ++
-            "warn_threshold,throttle_threshold,hold_credit_threshold," ++
-            "quarantine_threshold,restrict_leech_threshold," ++
-            "response_duration_seconds,throttle_requests_per_second," ++
-            "throttle_request_burst,throttle_minimum_interval_seconds " ++
-            "FROM anomaly_response_policies WHERE id=1;",
-    );
-    defer query.finalize();
-    if (try query.step() != .row) return error.HeuristicPolicyNotFound;
-    var values: [12]u64 = undefined;
-    for (1..13) |column| {
-        const value = query.columnInt(@intCast(column));
-        if (value < 0) return error.InvalidHeuristicPolicy;
-        values[column - 1] = @intCast(value);
-    }
+fn loadHeuristicPolicy(tx: *Tx) !HeuristicPolicy {
+    const row = try model.ResponsePolicies.get(tx, .{@as(i64, 1)}) orelse
+        return error.HeuristicPolicyNotFound;
     return .{
-        .enabled = query.columnInt(0) != 0,
-        .decay_interval_seconds = values[0],
-        .decay_points = values[1],
-        .maximum_score = values[2],
-        .warn_threshold = values[3],
-        .throttle_threshold = values[4],
-        .hold_credit_threshold = values[5],
-        .quarantine_threshold = values[6],
-        .restrict_leech_threshold = values[7],
-        .response_duration_seconds = values[8],
-        .throttle_requests_per_second = std.math.cast(
-            u32,
-            values[9],
-        ) orelse return error.InvalidHeuristicPolicy,
-        .throttle_request_burst = std.math.cast(
-            u32,
-            values[10],
-        ) orelse return error.InvalidHeuristicPolicy,
-        .throttle_minimum_interval_seconds = std.math.cast(
-            u32,
-            values[11],
-        ) orelse return error.InvalidHeuristicPolicy,
+        .enabled = row.enabled,
+        .decay_interval_seconds = try heuristicValue(row.decay_interval_seconds),
+        .decay_points = try heuristicValue(row.decay_points),
+        .maximum_score = try heuristicValue(row.maximum_score),
+        .warn_threshold = try heuristicValue(row.warn_threshold),
+        .throttle_threshold = try heuristicValue(row.throttle_threshold),
+        .hold_credit_threshold = try heuristicValue(row.hold_credit_threshold),
+        .quarantine_threshold = try heuristicValue(row.quarantine_threshold),
+        .restrict_leech_threshold = try heuristicValue(row.restrict_leech_threshold),
+        .response_duration_seconds = try heuristicValue(row.response_duration_seconds),
+        .throttle_requests_per_second = std.math.cast(u32, row.throttle_requests_per_second) orelse
+            return error.InvalidHeuristicPolicy,
+        .throttle_request_burst = std.math.cast(u32, row.throttle_request_burst) orelse
+            return error.InvalidHeuristicPolicy,
+        .throttle_minimum_interval_seconds = std.math.cast(u32, row.throttle_minimum_interval_seconds) orelse
+            return error.InvalidHeuristicPolicy,
     };
 }
 
+fn heuristicValue(value: i64) !u64 {
+    return std.math.cast(u64, value) orelse error.InvalidHeuristicPolicy;
+}
 fn validateHeuristicPolicy(value: HeuristicPolicy) !void {
     if (value.decay_interval_seconds < 60 or
         value.decay_interval_seconds > 604_800 or
@@ -7628,28 +4539,21 @@ fn signedScoreDelta(before: u64, after: u64) i64 {
         -@as(i64, @intCast(before - after));
 }
 
-fn loadUserAnomalyScore(self: *Service, user_id: i64) !u64 {
-    var query = try self.store.database.prepare(
-        self.allocator,
-        "SELECT score FROM user_anomaly_scores WHERE user_id=?1;",
-    );
-    defer query.finalize();
-    try query.bindInt(1, user_id);
-    if (try query.step() == .done) return 0;
-    const score = query.columnInt(0);
-    if (score < 0 or score > 1_000_000)
+fn loadUserAnomalyScore(tx: *Tx, user_id: i64) !u64 {
+    const row = try model.UserScores.get(tx, .{user_id}) orelse return 0;
+    if (row.score < 0 or row.score > 1_000_000)
         return error.InvalidAnomalyScoreRecord;
-    return @intCast(score);
+    return @intCast(row.score);
 }
 
 fn applyUserScoreDelta(
-    self: *Service,
+    tx: *Tx,
     user_id: i64,
     delta: i64,
     maximum_score: u64,
     now: i64,
 ) !void {
-    const current = try loadUserAnomalyScore(self, user_id);
+    const current = try loadUserAnomalyScore(tx, user_id);
     const next: u64 = if (delta >= 0)
         @min(
             maximum_score,
@@ -7661,52 +4565,44 @@ fn applyUserScoreDelta(
         if (magnitude > current) return error.InvalidAnomalyScoreAggregate;
         break :blk current - magnitude;
     };
-    var update = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO user_anomaly_scores(user_id,score,updated_at) " ++
-            "VALUES(?1,?2,?3) ON CONFLICT(user_id) DO UPDATE SET " ++
-            "score=excluded.score,updated_at=excluded.updated_at;",
-    );
-    defer update.finalize();
-    try update.bindInt(1, user_id);
-    try update.bindInt(2, @intCast(next));
-    try update.bindInt(3, now);
-    try update.stepDone();
+    try upsert(model.UserScores, tx, .{
+        .user_id = user_id,
+        .score = @intCast(next),
+        .updated_at = now,
+    });
+}
+
+/// Inserts `row`, or replaces the stored row with the same primary key.
+fn upsert(comptime T: type, tx: *Tx, row: T.Row) !void {
+    const key = try T.pkKey(row);
+    if (try T.getByKey(tx, key.bytes()) != null)
+        try T.update(tx, row)
+    else
+        _ = try T.insert(tx, row);
 }
 
 fn updateContribution(
-    self: *Service,
+    tx: *Tx,
     candidate: DirtyScoreCandidate,
     score: u64,
     decayed_at: i64,
     now: i64,
 ) !void {
-    var update = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO anomaly_score_contributions(" ++
-            "anomaly_id,user_id,score,scored_count,decayed_at,updated_at" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6) " ++
-            "ON CONFLICT(anomaly_id) DO UPDATE SET score=excluded.score," ++
-            "scored_count=excluded.scored_count," ++
-            "decayed_at=excluded.decayed_at,updated_at=excluded.updated_at;",
-    );
-    defer update.finalize();
-    try update.bindInt(1, candidate.anomaly_id);
-    try update.bindInt(2, candidate.user_id);
-    try update.bindInt(3, @intCast(score));
-    try update.bindInt(4, @intCast(candidate.count));
-    try update.bindInt(5, decayed_at);
-    try update.bindInt(6, now);
-    try update.stepDone();
-    var clean = try self.store.database.prepare(
-        self.allocator,
-        "UPDATE anomalies SET score_dirty=0 WHERE id=?1;",
-    );
-    defer clean.finalize();
-    try clean.bindInt(1, candidate.anomaly_id);
-    try clean.stepDone();
+    try upsert(model.ScoreContributions, tx, .{
+        .anomaly_id = candidate.anomaly_id,
+        .user_id = candidate.user_id,
+        .score = @intCast(score),
+        .scored_count = @intCast(candidate.count),
+        .decayed_at = decayed_at,
+        .updated_at = now,
+    });
+    var anomaly = try model.Anomalies.get(tx, .{candidate.anomaly_id}) orelse
+        return error.AnomalyNotFound;
+    if (anomaly.score_dirty) {
+        anomaly.score_dirty = false;
+        try model.Anomalies.update(tx, anomaly);
+    }
 }
-
 fn noteTouched(
     touched: *[512]TouchedScore,
     count: *usize,
@@ -7746,50 +4642,21 @@ fn responseLevel(
     return .observe;
 }
 
-fn loadHeuristicResponse(
-    self: *Service,
-    user_id: i64,
-) !StoredHeuristicResponse {
-    var query = try self.store.database.prepare(
-        self.allocator,
-        "SELECT level,expires_at FROM heuristic_responses WHERE user_id=?1;",
-    );
-    defer query.finalize();
-    try query.bindInt(1, user_id);
-    if (try query.step() == .done)
+fn loadHeuristicResponse(tx: *Tx, user_id: i64) !StoredHeuristicResponse {
+    const row = try model.HeuristicResponses.get(tx, .{user_id}) orelse
         return .{ .level = .observe, .expires_at = null };
-    return .{
-        .level = std.meta.stringToEnum(
-            HeuristicLevel,
-            try query.columnText(0),
-        ) orelse return error.InvalidHeuristicResponse,
-        .expires_at = if (query.columnIsNull(1))
-            null
-        else
-            query.columnInt(1),
-    };
+    return .{ .level = row.level, .expires_at = row.expires_at };
 }
 
-fn updateHeuristicResponseScore(
-    self: *Service,
-    user_id: i64,
-    score: u64,
-    now: i64,
-) !void {
-    var update = try self.store.database.prepare(
-        self.allocator,
-        "UPDATE heuristic_responses SET score=?1,updated_at=?2 " ++
-            "WHERE user_id=?3;",
-    );
-    defer update.finalize();
-    try update.bindInt(1, @intCast(score));
-    try update.bindInt(2, now);
-    try update.bindInt(3, user_id);
-    try update.stepDone();
+fn updateHeuristicResponseScore(tx: *Tx, user_id: i64, score: u64, now: i64) !void {
+    var row = try model.HeuristicResponses.get(tx, .{user_id}) orelse return;
+    row.score = @intCast(score);
+    row.updated_at = now;
+    try model.HeuristicResponses.update(tx, row);
 }
 
 fn storeHeuristicResponse(
-    self: *Service,
+    tx: *Tx,
     change: ResponseChange,
     duration_seconds: u64,
     generation: u64,
@@ -7803,82 +4670,51 @@ fn storeHeuristicResponse(
             now,
             @intCast(duration_seconds),
         ) catch return error.TimestampOverflow;
-    var update = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO heuristic_responses(" ++
-            "user_id,level,score,starts_at,expires_at," ++
-            "policy_generation,updated_at" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?4) " ++
-            "ON CONFLICT(user_id) DO UPDATE SET level=excluded.level," ++
-            "score=excluded.score,starts_at=excluded.starts_at," ++
-            "expires_at=excluded.expires_at," ++
-            "policy_generation=excluded.policy_generation," ++
-            "updated_at=excluded.updated_at;",
-    );
-    defer update.finalize();
-    try update.bindInt(1, change.user_id);
-    try update.bindText(2, @tagName(change.level));
-    try update.bindInt(3, @intCast(change.score));
-    try update.bindInt(4, now);
-    if (expires_at) |value|
-        try update.bindInt(5, value)
-    else
-        try update.bindNull(5);
-    try update.bindInt(6, @intCast(generation));
-    try update.stepDone();
+    try upsert(model.HeuristicResponses, tx, .{
+        .user_id = change.user_id,
+        .level = change.level,
+        .score = @intCast(change.score),
+        .starts_at = now,
+        .expires_at = expires_at,
+        .policy_generation = try toStored(generation),
+        .updated_at = now,
+    });
 }
 
 fn appendSystemHeuristicAudit(
-    self: *Service,
+    tx: *Tx,
     user_id: i64,
     level: HeuristicLevel,
     score: u64,
     now: i64,
 ) !void {
-    var audit = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO audit_log(" ++
-            "occurred_at,admin_id,admin_token_id,operation,target_type," ++
-            "target_id,success,detail_json" ++
-            ") VALUES(?1,NULL,NULL,'heuristic.response.transition'," ++
-            "'user',?2,1,json_object('level',?3,'score',?4));",
-    );
-    defer audit.finalize();
-    try audit.bindInt(1, now);
-    try audit.bindInt(2, user_id);
-    try audit.bindText(3, @tagName(level));
-    try audit.bindInt(4, @intCast(score));
-    try audit.stepDone();
+    _ = try model.Audit.insert(tx, .{
+        .occurred_at = now,
+        .operation = "heuristic.response.transition",
+        .target_type = "user",
+        .target_id = user_id,
+        .success = true,
+        .detail_json = try std.fmt.allocPrint(
+            tx.allocator(),
+            "{{\"level\":\"{s}\",\"score\":{d}}}",
+            .{ @tagName(level), score },
+        ),
+    });
 }
 
-fn bindLimitFields(
-    statement: *control_store.Statement,
-    first: c_int,
-    limits: control_cache.PrincipalLimits,
-) !void {
-    try statement.bindInt(first, limits.max_sessions);
-    try statement.bindInt(first + 1, limits.max_leech_torrents);
-    try statement.bindInt(first + 2, limits.max_seed_torrents);
-    try statement.bindInt(first + 3, limits.max_sessions_per_torrent);
-    try statement.bindInt(first + 4, limits.max_source_prefixes);
-    try statement.bindInt(first + 5, limits.requests_per_second);
-    try statement.bindInt(first + 6, limits.request_burst);
-    try statement.bindInt(
-        first + 7,
-        limits.minimum_announce_interval_seconds,
-    );
+fn limitOverride(user_id: i64, limits: control_cache.PrincipalLimits) model.UserLimitOverride {
+    return .{
+        .user_id = user_id,
+        .max_sessions = limits.max_sessions,
+        .max_leech_torrents = limits.max_leech_torrents,
+        .max_seed_torrents = limits.max_seed_torrents,
+        .max_sessions_per_torrent = limits.max_sessions_per_torrent,
+        .max_source_prefixes = limits.max_source_prefixes,
+        .requests_per_second = limits.requests_per_second,
+        .request_burst = limits.request_burst,
+        .minimum_announce_interval_seconds = limits.minimum_announce_interval_seconds,
+    };
 }
-
-fn bindPrincipalLimits(
-    statement: *control_store.Statement,
-    first: c_int,
-    user_id: i64,
-    limits: control_cache.PrincipalLimits,
-) !void {
-    try statement.bindInt(first, user_id);
-    try bindLimitFields(statement, first + 1, limits);
-}
-
 fn validateReason(reason: []const u8) !void {
     if (reason.len == 0 or reason.len > 512 or
         !std.unicode.utf8ValidateSlice(reason))
@@ -7925,7 +4761,7 @@ fn validateClientRule(
 
 fn finishSimpleMutation(
     self: *Service,
-    transaction: *control_store.Transaction,
+    tx: *Tx,
     principal: AdminPrincipal,
     request_id: []const u8,
     request_digest: [32]u8,
@@ -7935,32 +4771,16 @@ fn finishSimpleMutation(
     status: u16,
     now: i64,
 ) !MutationResponse {
-    const generation = try bumpGeneration(self, principal.admin_id, now);
-    try appendAudit(
-        self,
-        principal,
-        request_id,
-        operation,
-        noun,
-        target_id,
-        now,
-    );
+    const generation = try bumpGeneration(tx, principal.admin_id, now);
+    try appendAudit(tx, principal, request_id, operation, noun, target_id, now);
     const response_json = try std.fmt.allocPrint(
         self.allocator,
         "{{\"ok\":true,\"generation\":{d},\"{s}\":{{\"id\":{d}}}}}",
         .{ generation, noun, target_id },
     );
     errdefer allocatorFreeAndWipe(self.allocator, response_json);
-    try recordIdempotency(
-        self,
-        principal.admin_id,
-        request_id,
-        request_digest,
-        status,
-        response_json,
-        now,
-    );
-    try transaction.commit();
+    try recordIdempotency(tx, principal.admin_id, request_id, request_digest, status, response_json, now);
+    try tx.commit();
     return .{
         .allocator = self.allocator,
         .status = status,
@@ -7971,7 +4791,7 @@ fn finishSimpleMutation(
 
 fn finishTorrentMutation(
     self: *Service,
-    transaction: *control_store.Transaction,
+    tx: *Tx,
     principal: AdminPrincipal,
     request_id: []const u8,
     request_digest: [32]u8,
@@ -7980,37 +4800,42 @@ fn finishTorrentMutation(
     access: TorrentAccess,
     now: i64,
 ) !MutationResponse {
-    const generation = try bumpGeneration(self, principal.admin_id, now);
-    try appendAudit(
-        self,
-        principal,
-        request_id,
-        operation,
-        "torrent",
-        torrent_id,
-        now,
-    );
+    const generation = try bumpGeneration(tx, principal.admin_id, now);
+    try appendAudit(tx, principal, request_id, operation, "torrent", torrent_id, now);
     const response_json = try std.fmt.allocPrint(
         self.allocator,
         "{{\"ok\":true,\"generation\":{d},\"torrent_id\":{d},\"access\":\"{s}\"}}",
         .{ generation, torrent_id, @tagName(access) },
     );
     errdefer allocatorFreeAndWipe(self.allocator, response_json);
-    try recordIdempotency(
-        self,
-        principal.admin_id,
-        request_id,
-        request_digest,
-        200,
-        response_json,
-        now,
-    );
-    try transaction.commit();
+    try recordIdempotency(tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+    try tx.commit();
     return .{
         .allocator = self.allocator,
         .status = 200,
         .json = response_json,
         .replayed = false,
+    };
+}
+
+/// Replays a stored response for the same idempotency key, or fails on a
+/// digest conflict. Returns null when the request is new.
+fn replayOrNull(
+    self: *Service,
+    tx: *Tx,
+    admin_id: i64,
+    request_id: []const u8,
+    request_digest: [32]u8,
+    now: i64,
+) !?MutationResponse {
+    const stored = try findIdempotencyLocked(self, tx, admin_id, request_id, request_digest, now) orelse
+        return null;
+    if (stored.conflict) return error.IdempotencyConflict;
+    return .{
+        .allocator = self.allocator,
+        .status = stored.response_code,
+        .json = stored.response_json,
+        .replayed = true,
     };
 }
 
@@ -8022,119 +4847,67 @@ const StoredIdempotency = struct {
 
 fn findIdempotencyLocked(
     self: *Service,
+    tx: *Tx,
     admin_id: i64,
     request_id: []const u8,
     request_digest: [32]u8,
     now: i64,
 ) !?StoredIdempotency {
-    var query = try self.store.database.prepare(
-        self.allocator,
-        "SELECT request_digest,response_code,response_json " ++
-            "FROM idempotency_results " ++
-            "WHERE admin_id=?1 AND request_id=?2 AND expires_at>?3;",
-    );
-    defer query.finalize();
-    try query.bindInt(1, admin_id);
-    try query.bindText(2, request_id);
-    try query.bindInt(3, now);
-    if (try query.step() != .row) return null;
-    const digest = try query.columnBlob(0);
-    if (digest.len != 32) return error.InvalidIdempotencyRecord;
-    if (!std.crypto.timing_safe.eql(
-        [32]u8,
-        digest[0..32].*,
-        request_digest,
-    )) return .{ .conflict = true };
-    const code = query.columnInt(1);
-    if (code < 100 or code > 599) return error.InvalidIdempotencyRecord;
+    const row = try model.Idempotency.get(tx, .{ admin_id, request_id }) orelse return null;
+    if (row.expires_at <= now) return null;
+    if (!std.crypto.timing_safe.eql([32]u8, row.request_digest, request_digest))
+        return .{ .conflict = true };
+    if (row.response_code < 100 or row.response_code > 599)
+        return error.InvalidIdempotencyRecord;
     return .{
         .conflict = false,
-        .response_code = @intCast(code),
-        .response_json = try self.allocator.dupe(
-            u8,
-            try query.columnText(2),
-        ),
+        .response_code = @intCast(row.response_code),
+        .response_json = try self.allocator.dupe(u8, row.response_json),
     };
 }
 
-fn bumpGeneration(self: *Service, admin_id: i64, now: i64) !u64 {
-    const current = try self.store.database.queryInt(
-        self.allocator,
-        "SELECT coalesce(max(generation),0) FROM settings;",
-    );
+/// The control generation is the maximum generation over all settings;
+/// `__control_generation` carries bumps that change no visible setting.
+fn currentGeneration(tx: *Tx) !i64 {
+    var maximum: i64 = 0;
+    var rows = try model.Settings.scan(tx, .{}, .{});
+    defer rows.deinit();
+    while (try rows.next()) |row| maximum = @max(maximum, row.generation);
+    return maximum;
+}
+
+fn bumpGeneration(tx: *Tx, admin_id: ?i64, now: i64) !u64 {
+    const current = try currentGeneration(tx);
     if (current < 0 or current == std.math.maxInt(i64))
         return error.GenerationOverflow;
     const next = current + 1;
-    var statement = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO settings(key,value,generation,updated_at,updated_by) " ++
-            "VALUES('__control_generation','',?1,?2,?3) " ++
-            "ON CONFLICT(key) DO UPDATE SET generation=excluded.generation," ++
-            "updated_at=excluded.updated_at,updated_by=excluded.updated_by;",
-    );
-    defer statement.finalize();
-    try statement.bindInt(1, next);
-    try statement.bindInt(2, now);
-    try statement.bindInt(3, admin_id);
-    try statement.stepDone();
+    try upsert(model.Settings, tx, .{
+        .key = "__control_generation",
+        .value = "",
+        .generation = next,
+        .updated_at = now,
+        .updated_by = admin_id,
+    });
     return @intCast(next);
 }
 
-fn bumpSystemGeneration(self: *Service, now: i64) !u64 {
-    const current = try self.store.database.queryInt(
-        self.allocator,
-        "SELECT coalesce(max(generation),0) FROM settings;",
-    );
-    if (current < 0 or current == std.math.maxInt(i64))
-        return error.GenerationOverflow;
-    const next = current + 1;
-    var statement = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO settings(key,value,generation,updated_at,updated_by) " ++
-            "VALUES('__control_generation','',?1,?2,NULL) " ++
-            "ON CONFLICT(key) DO UPDATE SET generation=excluded.generation," ++
-            "updated_at=excluded.updated_at,updated_by=NULL;",
-    );
-    defer statement.finalize();
-    try statement.bindInt(1, next);
-    try statement.bindInt(2, now);
-    try statement.stepDone();
-    return @intCast(next);
+fn bumpSystemGeneration(tx: *Tx, now: i64) !u64 {
+    return bumpGeneration(tx, null, now);
 }
 
-fn appendSystemAudit(
-    self: *Service,
-    operation: []const u8,
-    user_id: i64,
-    now: i64,
-) !void {
-    var audit = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO audit_log(" ++
-            "occurred_at,admin_id,admin_token_id,operation,target_type," ++
-            "target_id,success,detail_json" ++
-            ") VALUES(?1,NULL,NULL,?2,'user',?3,1," ++
-            "'{\"source\":\"ratio_policy\"}');",
-    );
-    defer audit.finalize();
-    try audit.bindInt(1, now);
-    try audit.bindText(2, operation);
-    try audit.bindInt(3, user_id);
-    try audit.stepDone();
-}
-
-fn setEvaluatorBusyTimeout(self: *Service, milliseconds: u32) !void {
-    var buffer: [64]u8 = undefined;
-    const sql = try std.fmt.bufPrint(
-        &buffer,
-        "PRAGMA busy_timeout={d};",
-        .{milliseconds},
-    );
-    try self.store.database.exec(self.allocator, sql);
+fn appendSystemAudit(tx: *Tx, operation: []const u8, user_id: i64, now: i64) !void {
+    _ = try model.Audit.insert(tx, .{
+        .occurred_at = now,
+        .operation = operation,
+        .target_type = "user",
+        .target_id = user_id,
+        .success = true,
+        .detail_json = "{\"source\":\"ratio_policy\"}",
+    });
 }
 
 fn appendAudit(
-    self: *Service,
+    tx: *Tx,
     principal: AdminPrincipal,
     request_id: []const u8,
     operation: []const u8,
@@ -8142,30 +4915,38 @@ fn appendAudit(
     target_id: i64,
     now: i64,
 ) !void {
-    var audit = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO audit_log(" ++
-            "occurred_at,admin_id,admin_token_id,operation,target_type," ++
-            "target_id,request_id,remote_fingerprint,success,detail_json" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,'{}');",
-    );
-    defer audit.finalize();
-    try audit.bindInt(1, now);
-    try audit.bindInt(2, principal.admin_id);
-    try audit.bindInt(3, principal.token_id);
-    try audit.bindText(4, operation);
-    try audit.bindText(5, target_type);
-    try audit.bindInt(6, target_id);
-    try audit.bindText(7, request_id);
-    if (principal.remote_fingerprint) |fingerprint|
-        try audit.bindBlob(8, &fingerprint)
-    else
-        try audit.bindNull(8);
-    try audit.stepDone();
+    try appendAuditDetail(tx, principal, request_id, operation, target_type, target_id, "{}", now);
+}
+
+fn appendAuditDetail(
+    tx: *Tx,
+    principal: AdminPrincipal,
+    request_id: []const u8,
+    operation: []const u8,
+    target_type: []const u8,
+    target_id: i64,
+    detail_json: []const u8,
+    now: i64,
+) !void {
+    _ = try model.Audit.insert(tx, .{
+        .occurred_at = now,
+        .admin_id = principal.admin_id,
+        .admin_token_id = principal.token_id,
+        .operation = operation,
+        .target_type = target_type,
+        .target_id = target_id,
+        .request_id = request_id,
+        .remote_fingerprint = if (principal.remote_fingerprint) |*fingerprint|
+            fingerprint
+        else
+            null,
+        .success = true,
+        .detail_json = detail_json,
+    });
 }
 
 fn appendAuditWithReason(
-    self: *Service,
+    tx: *Tx,
     principal: AdminPrincipal,
     request_id: []const u8,
     operation: []const u8,
@@ -8174,32 +4955,12 @@ fn appendAuditWithReason(
     reason: []const u8,
     now: i64,
 ) !void {
-    var audit = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO audit_log(" ++
-            "occurred_at,admin_id,admin_token_id,operation,target_type," ++
-            "target_id,request_id,remote_fingerprint,success,detail_json" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1," ++
-            "json_object('reason',?9));",
-    );
-    defer audit.finalize();
-    try audit.bindInt(1, now);
-    try audit.bindInt(2, principal.admin_id);
-    try audit.bindInt(3, principal.token_id);
-    try audit.bindText(4, operation);
-    try audit.bindText(5, target_type);
-    try audit.bindInt(6, target_id);
-    try audit.bindText(7, request_id);
-    if (principal.remote_fingerprint) |fingerprint|
-        try audit.bindBlob(8, &fingerprint)
-    else
-        try audit.bindNull(8);
-    try audit.bindText(9, reason);
-    try audit.stepDone();
+    const detail = try std.json.Stringify.valueAlloc(tx.allocator(), .{ .reason = reason }, .{});
+    try appendAuditDetail(tx, principal, request_id, operation, target_type, target_id, detail, now);
 }
 
 fn recordIdempotency(
-    self: *Service,
+    tx: *Tx,
     admin_id: i64,
     request_id: []const u8,
     request_digest: [32]u8,
@@ -8209,23 +4970,18 @@ fn recordIdempotency(
 ) !void {
     const expires = std.math.add(i64, now, 24 * 60 * 60) catch
         return error.TimestampOverflow;
-    var statement = try self.store.database.prepare(
-        self.allocator,
-        "INSERT INTO idempotency_results(" ++
-            "admin_id,request_id,request_digest,response_code,response_json," ++
-            "created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7);",
-    );
-    defer statement.finalize();
-    try statement.bindInt(1, admin_id);
-    try statement.bindText(2, request_id);
-    try statement.bindBlob(3, &request_digest);
-    try statement.bindInt(4, response_code);
-    try statement.bindText(5, response_json);
-    try statement.bindInt(6, now);
-    try statement.bindInt(7, expires);
-    try statement.stepDone();
+    // An expired record for the same key is replaced; a live one was
+    // already answered by `findIdempotencyLocked`.
+    try upsert(model.Idempotency, tx, .{
+        .admin_id = admin_id,
+        .request_id = request_id,
+        .request_digest = request_digest,
+        .response_code = response_code,
+        .response_json = response_json,
+        .created_at = now,
+        .expires_at = expires,
+    });
 }
-
 fn validateDisplayName(name: []const u8) !void {
     if (name.len == 0 or name.len > 128 or
         !std.unicode.utf8ValidateSlice(name))
@@ -8255,69 +5011,37 @@ fn validateSetting(key: []const u8, value: []const u8) !void {
     }
 }
 
-fn findNamedId(
-    self: *Service,
-    sql: []const u8,
-    name: []const u8,
-) !i64 {
-    var query = try self.store.database.prepare(self.allocator, sql);
-    defer query.finalize();
-    try query.bindText(1, name);
-    if (try query.step() != .row) return error.NamedObjectNotFound;
-    return query.columnInt(0);
-}
-
-fn findTorrentId(self: *Service, info_hash: [20]u8) !i64 {
-    var query = try self.store.database.prepare(
-        self.allocator,
-        "SELECT id FROM torrents WHERE info_hash=?1;",
-    );
-    defer query.finalize();
-    try query.bindBlob(1, &info_hash);
-    if (try query.step() != .row) return error.NamedObjectNotFound;
-    return query.columnInt(0);
-}
-
-fn resolveUserIdentifier(self: *Service, identifier: []const u8) !i64 {
+fn resolveUserIdentifier(tx: *Tx, identifier: []const u8) !i64 {
     if (std.fmt.parseInt(i64, identifier, 10)) |user_id| {
         if (user_id <= 0) return error.InvalidUserIdentifier;
-        var query = try self.store.database.prepare(
-            self.allocator,
-            "SELECT id FROM users WHERE id=?1;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, user_id);
-        if (try query.step() != .row) return error.NamedObjectNotFound;
-        return query.columnInt(0);
+        if (!try model.Users.exists(tx, .{user_id})) return error.NamedObjectNotFound;
+        return user_id;
     } else |_| {}
     validateDisplayName(identifier) catch
         return error.InvalidUserIdentifier;
-    return findNamedId(
-        self,
-        "SELECT id FROM users WHERE name=?1;",
-        identifier,
-    );
+    const user = try model.Users.getUnique(tx, 0, .{identifier}) orelse
+        return error.NamedObjectNotFound;
+    return user.id;
 }
 
-fn resolveTorrentIdentifier(self: *Service, identifier: []const u8) !i64 {
+fn findTorrentId(tx: *Tx, info_hash: [20]u8) !i64 {
+    const torrent = try model.Torrents.getUnique(tx, 0, .{info_hash}) orelse
+        return error.NamedObjectNotFound;
+    return torrent.id;
+}
+
+fn resolveTorrentIdentifier(tx: *Tx, identifier: []const u8) !i64 {
     if (identifier.len == 40) {
         const info_hash = policy.decodeHex(20, identifier) catch
             return error.InvalidTorrentIdentifier;
-        return findTorrentId(self, info_hash);
+        return findTorrentId(tx, info_hash);
     }
     const torrent_id = std.fmt.parseInt(i64, identifier, 10) catch
         return error.InvalidTorrentIdentifier;
     if (torrent_id <= 0) return error.InvalidTorrentIdentifier;
-    var query = try self.store.database.prepare(
-        self.allocator,
-        "SELECT id FROM torrents WHERE id=?1;",
-    );
-    defer query.finalize();
-    try query.bindInt(1, torrent_id);
-    if (try query.step() != .row) return error.NamedObjectNotFound;
-    return query.columnInt(0);
+    if (!try model.Torrents.exists(tx, .{torrent_id})) return error.NamedObjectNotFound;
+    return torrent_id;
 }
-
 fn writeRatio(
     writer: *std.Io.Writer,
     numerator: i64,
@@ -8360,27 +5084,702 @@ fn expirationFromDuration(now: i64, duration: ?u64) !?i64 {
         return error.InvalidExpiration;
 }
 
-test "administrator authentication separates raw tokens from stored digests" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
+fn ConstraintError(comptime E: type) type {
+    return E || error{DatabaseConstraintOrWriteFailed};
+}
+
+fn mapConstraint(err: anytype) ConstraintError(@TypeOf(err)) {
+    const generic: anyerror = err;
+    if (generic == error.UniqueViolation or generic == error.DuplicateKey or
+        generic == error.ConstraintViolation)
+        return error.DatabaseConstraintOrWriteFailed;
+    return err;
+}
+
+/// Inserts with SQL-like constraint reporting: uniqueness and CHECK
+/// failures surface as `DatabaseConstraintOrWriteFailed`.
+fn insertRow(comptime T: type, tx: *Tx, row: T.Row) !T.Row {
+    return T.insert(tx, row) catch |err| return mapConstraint(err);
+}
+
+fn updateRow(comptime T: type, tx: *Tx, row: T.Row) !void {
+    T.update(tx, row) catch |err| return mapConstraint(err);
+}
+
+fn liveToken(token: model.AdminToken, now: i64) bool {
+    return token.revoked_at == null and
+        (token.expires_at == null or token.expires_at.? > now);
+}
+
+/// Live tokens of enabled administrators other than `excluded_token_id`.
+fn countLiveEnabledTokens(tx: *Tx, excluded_token_id: i64, now: i64) !usize {
+    var total: usize = 0;
+    var it = try model.AdminTokens.scan(tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |token| {
+        if (token.id == excluded_token_id or !liveToken(token, now)) continue;
+        const admin = try model.Admins.get(tx, .{token.admin_id}) orelse continue;
+        if (admin.enabled) total += 1;
+    }
+    return total;
+}
+
+fn liveCredential(credential: model.TrackerCredential, now: i64) bool {
+    return credential.revoked_at == null and credential.not_before <= now and
+        (credential.expires_at == null or credential.expires_at.? > now);
+}
+
+fn countLiveCredentials(tx: *Tx, user_id: i64, scope: model.CredentialScope, now: i64) !usize {
+    var total: usize = 0;
+    var it = try model.Credentials.scanIndex(tx, 1, .{ user_id, scope }, .{});
+    defer it.deinit();
+    while (try it.next()) |credential| {
+        if (liveCredential(credential, now)) total += 1;
+    }
+    return total;
+}
+
+fn newerCredential(a: model.TrackerCredential, b: model.TrackerCredential) bool {
+    return a.created_at > b.created_at or (a.created_at == b.created_at and a.id > b.id);
+}
+
+const limit_fields = .{
+    "max_sessions",
+    "max_leech_torrents",
+    "max_seed_torrents",
+    "max_sessions_per_torrent",
+    "max_source_prefixes",
+    "requests_per_second",
+    "request_burst",
+    "minimum_announce_interval_seconds",
+};
+
+fn sessionActive(state: model.SessionState) bool {
+    return state == .leecher or state == .seeder;
+}
+
+fn countActiveSessions(tx: *Tx, user_id: i64) !i64 {
+    var total: i64 = 0;
+    var it = try model.Sessions.scanIndex(tx, 1, .{user_id}, .{});
+    defer it.deinit();
+    while (try it.next()) |session| {
+        if (sessionActive(session.state)) total += 1;
+    }
+    return total;
+}
+
+/// The enabled ratio policy assigned to a user, if any.
+fn userRatioPolicy(tx: *Tx, user_id: i64) !?model.RatioPolicy {
+    const override = try model.UserLimitOverrides.get(tx, .{user_id}) orelse return null;
+    const policy_id = override.ratio_policy_id orelse return null;
+    const assigned = try model.RatioPolicies.get(tx, .{policy_id}) orelse return null;
+    return if (assigned.enabled) assigned else null;
+}
+
+fn maxLedgerId(tx: *Tx) !i64 {
+    var it = try model.Ledger.scan(tx, .{}, .{ .reverse = true });
+    defer it.deinit();
+    const last = try it.next() orelse return 0;
+    return last.id;
+}
+
+/// Removes every row of a table (used for derived state that is rebuilt).
+fn clearTable(comptime T: type, tx: *Tx) !void {
+    const rows = try T.collect(tx, .{});
+    for (rows) |row| try T.deleteRow(tx, row);
+}
+
+/// Records the response for replay, commits, and hands ownership of
+/// `response_json` to the caller (it is wiped and freed on failure).
+fn finishResponse(
+    self: *Service,
+    tx: *Tx,
+    principal: AdminPrincipal,
+    request_id: []const u8,
+    request_digest: [32]u8,
+    status: u16,
+    response_json: []u8,
+    now: i64,
+) !MutationResponse {
+    errdefer allocatorFreeAndWipe(self.allocator, response_json);
+    try recordIdempotency(tx, principal.admin_id, request_id, request_digest, status, response_json, now);
+    try tx.commit();
+    return .{
+        .allocator = self.allocator,
+        .status = status,
+        .json = response_json,
+        .replayed = false,
+    };
+}
+
+fn markAllAnomaliesDirty(tx: *Tx, kind: ?[]const u8) !void {
+    const rows = try model.Anomalies.collect(tx, .{});
+    for (rows) |row| {
+        if (kind) |wanted| if (!std.mem.eql(u8, row.kind, wanted)) continue;
+        if (row.score_dirty) continue;
+        var dirty = row;
+        dirty.score_dirty = true;
+        try model.Anomalies.update(tx, dirty);
+    }
+}
+
+const RatioCandidate = struct {
+    user_id: i64,
+    seed_only_recovery: bool,
+    restriction_seconds: ?u64,
+    existing_id: ?i64,
+    existing_seed_only: bool,
+    should_restrict: bool,
+};
+
+const RatioScan = struct {
+    count: usize,
+    last_user_id: i64,
+};
+
+/// Evaluates up to `maximum_users` enabled users after `cursor` against
+/// their effective ratio policy (the user's enabled policy, else the
+/// enabled default) and their missed seeding obligations.
+fn collectRatioCandidates(
+    tx: *Tx,
+    cursor: i64,
+    maximum_users: usize,
+    now: i64,
+    candidates: *[256]RatioCandidate,
+) !RatioScan {
+    var result: RatioScan = .{ .count = 0, .last_user_id = cursor };
+    const default_policy = try model.RatioPolicies.getUnique(tx, 0, .{"default"}) orelse return result;
+    if (!default_policy.enabled) return result;
+    var users = try model.Users.scanFrom(tx, .{cursor +| 1}, .{});
+    defer users.deinit();
+    while (result.count < maximum_users) {
+        const user = try users.next() orelse break;
+        if (user.state != .enabled) continue;
+        const totals = try model.UserTotalsTable.get(tx, .{user.id}) orelse continue;
+        const effective = try userRatioPolicy(tx, user.id) orelse default_policy;
+
+        var missed: i64 = 0;
+        var minimum_allowed: i64 = std.math.maxInt(i64);
+        {
+            var snatches = try model.Snatches.scanIndex(tx, 1, .{user.id}, .{});
+            defer snatches.deinit();
+            while (try snatches.next()) |snatch| {
+                if (snatch.obligation_state != .missed) continue;
+                missed += 1;
+                minimum_allowed = @min(minimum_allowed, snatch.allowed_active_violations);
+            }
+        }
+        const seed_policy_violated = missed > 0 and missed > minimum_allowed;
+
+        var existing: ?model.EnforcementActionRow = null;
+        {
+            var actions = try model.EnforcementActions.scanIndex(tx, 0, .{user.id}, .{ .reverse = true });
+            defer actions.deinit();
+            while (try actions.next()) |action| {
+                if (action.source != .policy or action.cleared_at != null) continue;
+                if (action.action != .restrict_leech and action.action != .@"suspend") continue;
+                existing = action;
+                break;
+            }
+        }
+
+        const credited = totals.credited_uploaded;
+        const charged = totals.charged_downloaded;
+        const minimum = effective.minimum_ratio_bp;
+        if (credited < 0 or charged < 0 or minimum < 0 or
+            minimum > std.math.maxInt(u32) or effective.grace_download_bytes < 0 or
+            effective.grace_seconds < 0 or effective.maximum_hit_and_runs < 0 or
+            (effective.restriction_seconds != null and effective.restriction_seconds.? <= 0))
+            return error.InvalidRatioPolicyRecord;
+        const created_at = user.created_at;
+        const account_old_enough = created_at >= 0 and now >= created_at and
+            @as(u64, @intCast(now - created_at)) >=
+                @as(u64, @intCast(effective.grace_seconds));
+        const bad_ratio = account_old_enough and
+            @as(u64, @intCast(charged)) >
+                @as(u64, @intCast(effective.grace_download_bytes)) and
+            !accounting_arithmetic.meetsRatio(
+                @intCast(credited),
+                @intCast(charged),
+                @intCast(minimum),
+            );
+        const too_many_hit_and_runs = missed > effective.maximum_hit_and_runs;
+        candidates[result.count] = .{
+            .user_id = user.id,
+            .seed_only_recovery = effective.seed_only_recovery,
+            .restriction_seconds = if (effective.restriction_seconds) |seconds|
+                @intCast(seconds)
+            else
+                null,
+            .existing_id = if (existing) |action| action.id else null,
+            .existing_seed_only = if (existing) |action| action.action == .restrict_leech else false,
+            .should_restrict = bad_ratio or too_many_hit_and_runs or seed_policy_violated,
+        };
+        result.last_user_id = user.id;
+        result.count += 1;
+    }
+    return result;
+}
+
+fn countRatioTransitions(candidates: []const RatioCandidate) usize {
+    var transitions: usize = 0;
+    for (candidates) |candidate| {
+        const action_changed = candidate.existing_id != null and
+            candidate.should_restrict and
+            candidate.existing_seed_only != candidate.seed_only_recovery;
+        if ((candidate.should_restrict and candidate.existing_id == null) or
+            (!candidate.should_restrict and candidate.existing_id != null) or
+            action_changed)
+            transitions += 1;
+    }
+    return transitions;
+}
+
+const ObligationCandidate = struct {
+    snatch: model.Snatch,
+    next: ?model.ObligationState,
+};
+
+const ObligationScan = struct {
+    count: usize,
+    planned: usize,
+    last_id: i64,
+};
+
+/// Open and missed obligations after `cursor`, in id order, with the
+/// transition each one is due for.
+fn collectObligations(
+    tx: *Tx,
+    cursor: i64,
+    maximum: usize,
+    now: i64,
+    candidates: *[256]ObligationCandidate,
+) !ObligationScan {
+    var result: ObligationScan = .{ .count = 0, .planned = 0, .last_id = cursor };
+    var open = try model.Snatches.scanIndexFrom(tx, 2, .{model.ObligationState.open}, .{ model.ObligationState.open, cursor +| 1 }, .{});
+    defer open.deinit();
+    var missed = try model.Snatches.scanIndexFrom(tx, 2, .{model.ObligationState.missed}, .{ model.ObligationState.missed, cursor +| 1 }, .{});
+    defer missed.deinit();
+    var next_open = try open.next();
+    var next_missed = try missed.next();
+    while (result.count < maximum) {
+        const take_open = if (next_open) |a| (if (next_missed) |b| a.id < b.id else true) else false;
+        const snatch = if (take_open) next_open.? else next_missed orelse break;
+        if (take_open) next_open = try open.next() else next_missed = try missed.next();
+
+        const totals = try model.UserTorrentTotalsTable.get(tx, .{ snatch.user_id, snatch.torrent_id });
+        const credited = if (totals) |value| value.credited_uploaded else 0;
+        const charged = if (totals) |value| value.charged_downloaded else 0;
+        if (snatch.seed_seconds < 0 or snatch.required_seed_seconds < 0 or
+            snatch.required_ratio_bp < 0 or snatch.required_ratio_bp > std.math.maxInt(u32) or
+            credited < 0 or charged < 0)
+            return error.InvalidObligationRecord;
+        const seed_satisfied = snatch.required_seed_seconds != 0 and
+            snatch.seed_seconds >= snatch.required_seed_seconds;
+        const ratio_satisfied = snatch.required_ratio_bp != 0 and
+            accounting_arithmetic.meetsRatio(
+                @intCast(credited),
+                @intCast(charged),
+                @intCast(snatch.required_ratio_bp),
+            );
+        const grace_elapsed = snatch.grace_until == null or now >= snatch.grace_until.?;
+        const deadline_elapsed = snatch.deadline_at != null and now >= snatch.deadline_at.?;
+        const next: ?model.ObligationState = if (seed_satisfied or ratio_satisfied)
+            .satisfied
+        else if (snatch.obligation_state == .open and grace_elapsed and deadline_elapsed)
+            .missed
+        else
+            null;
+        if (next) |value| {
+            if (value != snatch.obligation_state) result.planned += 1;
+        }
+        candidates[result.count] = .{ .snatch = snatch, .next = next };
+        result.last_id = snatch.id;
+        result.count += 1;
+    }
+    return result;
+}
+
+/// Ledger rows after the policy watermark that carry seed time, have
+/// settled (`observed_at <= cutoff`), and have not been accrued yet.
+fn collectBonusSources(
+    tx: *Tx,
+    watermark: i64,
+    cutoff: i64,
+    out: []model.LedgerEntry,
+) !usize {
+    var count: usize = 0;
+    var it = try model.Ledger.scanFrom(tx, .{watermark +| 1}, .{});
+    defer it.deinit();
+    while (count < out.len) {
+        const entry = try it.next() orelse break;
+        if (entry.seed_seconds_delta <= 0 or entry.observed_at > cutoff) continue;
+        if (try model.BonusAccrualSources.exists(tx, .{entry.id})) continue;
+        out[count] = entry;
+        count += 1;
+    }
+    return count;
+}
+
+/// Distinct lower-id torrents the user was also seeding at the moment the
+/// candidate's seed interval ended.
+fn countCompetingTorrents(tx: *Tx, candidate: model.LedgerEntry) !i64 {
+    var seen: std.AutoHashMapUnmanaged(i64, void) = .empty;
+    var it = try model.Ledger.scanIndexFrom(
+        tx,
+        2,
+        .{candidate.user_id},
+        .{ candidate.user_id, candidate.observed_at },
+        .{},
     );
-    defer store.close();
-    const raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
-    _ = try store.createFirstAdmin(
-        std.testing.allocator,
-        "operator",
-        digest,
-        100,
+    defer it.deinit();
+    while (try it.next()) |entry| {
+        if (entry.torrent_id >= candidate.torrent_id) continue;
+        if (entry.observed_at - entry.seed_seconds_delta >= candidate.observed_at) continue;
+        try seen.put(tx.allocator(), entry.torrent_id, {});
+    }
+    return @intCast(seen.count());
+}
+
+fn countActiveTorrentSessions(tx: *Tx, torrent_id: i64, user_id: ?i64) !i64 {
+    var total: i64 = 0;
+    for ([_]model.SessionState{ .leecher, .seeder }) |state| {
+        var it = try model.Sessions.scanIndex(tx, 3, .{ torrent_id, state }, .{});
+        defer it.deinit();
+        while (try it.next()) |session| {
+            if (user_id) |wanted| if (session.user_id != wanted) continue;
+            total += 1;
+        }
+    }
+    return total;
+}
+
+const Aggregate = struct {
+    raw_uploaded: i64 = 0,
+    raw_downloaded: i64 = 0,
+    credited_uploaded: i64 = 0,
+    charged_downloaded: i64 = 0,
+    seed_seconds: i64 = 0,
+    snatches: i64 = 0,
+    bonus: i64 = 0,
+
+    fn matches(self: Aggregate, row: anytype) bool {
+        return self.raw_uploaded == row.raw_uploaded and
+            self.raw_downloaded == row.raw_downloaded and
+            self.credited_uploaded == row.credited_uploaded and
+            self.charged_downloaded == row.charged_downloaded and
+            self.seed_seconds == row.seed_seconds and
+            self.snatches == row.snatches;
+    }
+};
+
+const PairKey = struct { user_id: i64, torrent_id: i64 };
+
+const Reconciliation = struct {
+    user_mismatches: u64 = 0,
+    user_torrent_mismatches: u64 = 0,
+    ledger_rows: u64 = 0,
+    adjustment_rows: u64 = 0,
+    bonus_rows: u64 = 0,
+    bonus_mismatches: u64 = 0,
+    bonus_source_mismatches: u64 = 0,
+    snatch_rows: u64 = 0,
+    completion_rows: u64 = 0,
+    stopped_cleanup_losses: i64 = 0,
+};
+
+/// Recomputes every aggregate from the immutable ledgers (accounting
+/// ledger, manual adjustments, bonus ledger) and compares it with the
+/// stored totals. Read-only.
+fn reconcile(tx: *Tx) !Reconciliation {
+    const allocator = tx.allocator();
+    var report: Reconciliation = .{};
+    var users: std.AutoHashMapUnmanaged(i64, Aggregate) = .empty;
+    var pairs: std.AutoHashMapUnmanaged(PairKey, Aggregate) = .empty;
+    {
+        var it = try model.Ledger.scan(tx, .{}, .{});
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            report.ledger_rows += 1;
+            const completion: i64 = if (std.mem.eql(u8, entry.kind, "completion")) 1 else 0;
+            report.completion_rows += @intCast(completion);
+            const user = try users.getOrPutValue(allocator, entry.user_id, .{});
+            const pair = try pairs.getOrPutValue(allocator, .{ .user_id = entry.user_id, .torrent_id = entry.torrent_id }, .{});
+            inline for (.{ user.value_ptr, pair.value_ptr }) |aggregate| {
+                aggregate.raw_uploaded +%= entry.raw_upload_delta;
+                aggregate.raw_downloaded +%= entry.raw_download_delta;
+                aggregate.credited_uploaded +%= entry.credited_upload_delta;
+                aggregate.charged_downloaded +%= entry.charged_download_delta;
+                aggregate.seed_seconds +%= entry.seed_seconds_delta;
+                aggregate.snatches +%= completion;
+            }
+        }
+    }
+    {
+        var it = try model.ManualAdjustments.scan(tx, .{}, .{});
+        defer it.deinit();
+        while (try it.next()) |adjustment| {
+            report.adjustment_rows += 1;
+            const user = try users.getOrPutValue(allocator, adjustment.user_id, .{});
+            user.value_ptr.credited_uploaded +%= adjustment.upload_credit_delta;
+            user.value_ptr.charged_downloaded +%= adjustment.download_charge_delta;
+            if (adjustment.torrent_id) |torrent_id| {
+                const pair = try pairs.getOrPutValue(allocator, .{ .user_id = adjustment.user_id, .torrent_id = torrent_id }, .{});
+                pair.value_ptr.credited_uploaded +%= adjustment.upload_credit_delta;
+                pair.value_ptr.charged_downloaded +%= adjustment.download_charge_delta;
+            }
+        }
+    }
+    {
+        var it = try model.BonusLedger.scan(tx, .{}, .{});
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            report.bonus_rows += 1;
+            const user = try users.getOrPutValue(allocator, entry.user_id, .{});
+            user.value_ptr.credited_uploaded +%= entry.upload_credit_delta;
+            user.value_ptr.bonus +%= entry.micropoints_delta;
+            const sourced = std.mem.eql(u8, entry.kind, "accrual") or
+                std.mem.eql(u8, entry.kind, "automatic_redemption");
+            if (sourced) {
+                const source = entry.source_ledger_id orelse {
+                    report.bonus_source_mismatches += 1;
+                    continue;
+                };
+                if (!try model.BonusAccrualSources.exists(tx, .{source}))
+                    report.bonus_source_mismatches += 1;
+            }
+        }
+    }
+    {
+        var it = try model.BonusAccrualSources.scan(tx, .{}, .{});
+        defer it.deinit();
+        while (try it.next()) |source| {
+            const accrual = try model.BonusLedger.getUnique(tx, 0, .{ @as(?i64, source.source_ledger_id), "accrual" });
+            const awarded = if (accrual) |entry| entry.micropoints_delta else 0;
+            if (awarded != source.micropoints_awarded) report.bonus_source_mismatches += 1;
+        }
+    }
+    {
+        var it = try model.UserTotalsTable.scan(tx, .{}, .{});
+        defer it.deinit();
+        while (try it.next()) |totals| {
+            const expected = users.get(totals.user_id) orelse Aggregate{};
+            if (!expected.matches(totals)) report.user_mismatches += 1;
+            if (expected.bonus != totals.bonus_micropoints) report.bonus_mismatches += 1;
+        }
+    }
+    {
+        var it = try model.UserTorrentTotalsTable.scan(tx, .{}, .{});
+        defer it.deinit();
+        while (try it.next()) |totals| {
+            const key: PairKey = .{ .user_id = totals.user_id, .torrent_id = totals.torrent_id };
+            if (pairs.fetchRemove(key)) |entry| {
+                if (!entry.value.matches(totals)) report.user_torrent_mismatches += 1;
+            } else if (!(Aggregate{}).matches(totals)) {
+                report.user_torrent_mismatches += 1;
+            }
+        }
+        // Expected aggregates with no stored row at all.
+        report.user_torrent_mismatches += pairs.count();
+    }
+    report.snatch_rows = try model.Snatches.count(tx);
+    if (try model.Incidents.get(tx, .{model.IncidentKind.stopped_cleanup_unpersisted})) |incident| {
+        if (incident.state == .open) report.stopped_cleanup_losses = incident.count;
+    }
+    return report;
+}
+
+fn torrentSeedPolicy(tx: *Tx, torrent_id: i64) !?model.SeedPolicy {
+    const link = try model.TorrentSeedPolicies.get(tx, .{torrent_id}) orelse return null;
+    const seed_policy = try model.SeedPolicies.get(tx, .{link.policy_id}) orelse return null;
+    return if (seed_policy.enabled) seed_policy else null;
+}
+
+fn writeSeedPolicy(writer: *std.Io.Writer, seed_policy: model.SeedPolicy) !void {
+    try writer.print(
+        "{{\"required_seed_seconds\":{d}," ++
+            "\"minimum_ratio_bp\":{d}," ++
+            "\"completion_grace_seconds\":{d}," ++
+            "\"deadline_seconds\":{d}," ++
+            "\"allowed_active_violations\":{d}}}",
+        .{
+            seed_policy.required_seed_seconds,
+            seed_policy.minimum_ratio_bp,
+            seed_policy.completion_grace_seconds,
+            seed_policy.deadline_seconds,
+            seed_policy.allowed_active_violations,
+        },
     );
-    var service: Service = .{
+}
+
+fn enabledGroupByName(tx: *Tx, name: []const u8) !model.TrackerGroup {
+    const group = try model.Groups.getUnique(tx, 0, .{name}) orelse return error.NamedObjectNotFound;
+    if (!group.enabled) return error.NamedObjectNotFound;
+    return group;
+}
+
+fn banSubject(kind: BanSubjectType) model.BanSubject {
+    return switch (kind) {
+        .user => .user,
+        .ip => .ip,
+        .prefix => .prefix,
+        .credential => .credential,
+        .torrent => .torrent,
+        .client => .client,
+    };
+}
+
+fn banSubjectType(kind: model.BanSubject) BanSubjectType {
+    return switch (kind) {
+        .user => .user,
+        .ip => .ip,
+        .prefix => .prefix,
+        .credential => .credential,
+        .torrent => .torrent,
+        .client => .client,
+    };
+}
+
+// ---------------------------------------------------------------- tests
+
+const TestStore = control_store.TestStore;
+
+fn testService(store: *control_store.Store) Service {
+    return .{
         .io = std.testing.io,
         .allocator = std.testing.allocator,
-        .store = &store,
+        .store = store,
     };
+}
+
+/// Counts rows of `T` accepted by `predicate`.
+fn countWhere(
+    store: *control_store.Store,
+    comptime T: type,
+    comptime predicate: fn (T.Row) bool,
+) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    var total: i64 = 0;
+    var it = try T.scan(&tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |row| {
+        if (predicate(row)) total += 1;
+    }
+    return total;
+}
+
+fn countAll(store: *control_store.Store, comptime T: type) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    return @intCast(try T.count(&tx));
+}
+
+fn auditCount(store: *control_store.Store, operations: []const []const u8) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    var total: i64 = 0;
+    var it = try model.Audit.scan(&tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |event| {
+        for (operations) |operation| {
+            if (std.mem.eql(u8, event.operation, operation)) {
+                total += 1;
+                break;
+            }
+        }
+    }
+    return total;
+}
+
+fn auditPrefixCount(store: *control_store.Store, prefix: []const u8) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    var total: i64 = 0;
+    var it = try model.Audit.scan(&tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |event| {
+        if (std.mem.startsWith(u8, event.operation, prefix)) total += 1;
+    }
+    return total;
+}
+
+/// The first audit event with `operation`.
+fn auditEvent(store: *control_store.Store, tx: *Tx, operation: []const u8) !model.AuditEntry {
+    _ = store;
+    var it = try model.Audit.scan(tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |event| {
+        if (std.mem.eql(u8, event.operation, operation)) return event;
+    }
+    return error.TestExpectedAuditEvent;
+}
+
+/// The stored idempotent response for `request_id`, owned by the caller.
+fn storedResponse(store: *control_store.Store, request_id: []const u8) ![]u8 {
+    var tx = try store.read();
+    defer tx.deinit();
+    var it = try model.Idempotency.scan(&tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |row| {
+        if (std.mem.eql(u8, row.request_id, request_id))
+            return std.testing.allocator.dupe(u8, row.response_json);
+    }
+    return error.TestExpectedIdempotencyRecord;
+}
+
+fn maxId(store: *control_store.Store, comptime T: type) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    var it = try T.scan(&tx, .{}, .{ .reverse = true });
+    defer it.deinit();
+    const row = try it.next() orelse return 0;
+    return row.id;
+}
+
+/// Inserts a user (with its totals row) and returns its id.
+fn testUser(store: *control_store.Store, name: []const u8, created_at: i64) !i64 {
+    var tx = try store.write();
+    defer tx.deinit();
+    const user = try model.createUser(&tx, .{ .name = name, .created_at = created_at });
+    try tx.commit();
+    return user.id;
+}
+
+fn testTorrent(store: *control_store.Store, info_hash: [20]u8, size_bytes: i64, access: model.Access) !i64 {
+    var tx = try store.write();
+    defer tx.deinit();
+    const torrent = try model.Torrents.insert(&tx, .{
+        .info_hash = info_hash,
+        .size_bytes = size_bytes,
+        .access = access,
+        .created_at = 1,
+        .updated_at = 1,
+    });
+    try tx.commit();
+    return torrent.id;
+}
+
+fn testAdmin(store: *control_store.Store, raw: []const u8, now: i64) !AdminPrincipal {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", digest, now);
+    var service = testService(store);
+    return (try service.authenticate(raw, now + 1)).?;
+}
+
+const test_root_token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+test "administrator authentication separates raw tokens from stored digests" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    const raw = test_root_token;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", digest, 100);
+    var service = testService(store);
     const principal = (try service.authenticate(raw, 101)).?;
     try std.testing.expectEqual(@as(i64, 1), principal.admin_id);
     try std.testing.expectEqualStrings("operator", principal.name());
@@ -8390,20 +5789,23 @@ test "administrator authentication separates raw tokens from stored digests" {
         101,
     )) == null);
     try std.testing.expect((try service.authenticate(raw, 99_999)) != null);
-
-    try store.database.exec(
-        std.testing.allocator,
-        "UPDATE admin_tokens SET revoked_at=102;",
-    );
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        for (try model.AdminTokens.collect(&tx, .{})) |token| {
+            var revoked = token;
+            revoked.revoked_at = 102;
+            try model.AdminTokens.update(&tx, revoked);
+        }
+        try tx.commit();
+    }
     try std.testing.expect((try service.authenticate(raw, 103)) == null);
 }
 
 test "administrator creation is secret-safe and prevents total disablement" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     const root_raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     var root_digest: [32]u8 = undefined;
@@ -8414,11 +5816,7 @@ test "administrator creation is secret-safe and prevents total disablement" {
         root_digest,
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     const principal = (try service.authenticate(root_raw, 101)).?;
     var created = try service.addAdmin(
         principal,
@@ -8437,11 +5835,7 @@ test "administrator creation is secret-safe and prevents total disablement" {
     @memcpy(&operator_raw, created.json[token_start..][0..64]);
     defer @memset(&operator_raw, 0);
     try std.testing.expect((try service.authenticate(&operator_raw, 201)) != null);
-    const stored = try store.database.queryTextAlloc(
-        std.testing.allocator,
-        "SELECT response_json FROM idempotency_results " ++
-            "WHERE request_id='admin-add-operator';",
-    );
+    const stored = try storedResponse(store, "admin-add-operator");
     defer std.testing.allocator.free(stored);
     try std.testing.expect(std.mem.find(u8, stored, "value") == null);
     var listed_buffer: [4096]u8 = undefined;
@@ -8496,10 +5890,7 @@ test "administrator creation is secret-safe and prevents total disablement" {
     @memcpy(&issued_raw, issued.json[issued_start..][0..64]);
     defer @memset(&issued_raw, 0);
     try std.testing.expect((try service.authenticate(&issued_raw, 208)) != null);
-    const issued_id = try store.database.queryInt(
-        std.testing.allocator,
-        "SELECT max(id) FROM admin_tokens;",
-    );
+    const issued_id = try maxId(store, model.AdminTokens);
     var revoked = try service.revokeAdminToken(
         principal,
         "admin-token-revoke",
@@ -8543,81 +5934,139 @@ test "administrator creation is secret-safe and prevents total disablement" {
             214,
         ),
     );
+    var tx = try store.read();
+    defer tx.deinit();
     try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT admin_token_id FROM audit_log " ++
-                "WHERE operation='admin.add';",
-        ),
+        @as(?i64, 1),
+        (try auditEvent(store, &tx, "admin.add")).admin_token_id,
     );
 }
 
 test "idempotency lookup distinguishes replay from digest conflict" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    const digest: [32]u8 = @splat(0x11);
-    _ = try store.createFirstAdmin(
-        std.testing.allocator,
-        "operator",
-        digest,
-        100,
-    );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO idempotency_results(" ++
-            "admin_id,request_id,request_digest,response_code,response_json," ++
-            "created_at,expires_at) VALUES(" ++
-            "1,'req-1',x'22222222222222222222222222222222" ++
-            "22222222222222222222222222222222',201,'{\"ok\":true}',100,200);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
-    var replay = try service.findIdempotency(
-        1,
-        "req-1",
-        @splat(0x22),
-        150,
-    );
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", @splat(0x11), 100);
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        _ = try model.Idempotency.insert(&tx, .{
+            .admin_id = 1,
+            .request_id = "req-1",
+            .request_digest = @splat(0x22),
+            .response_code = 201,
+            .response_json = "{\"ok\":true}",
+            .created_at = 100,
+            .expires_at = 200,
+        });
+        try tx.commit();
+    }
+    var service = testService(store);
+    var replay = try service.findIdempotency(1, "req-1", @splat(0x22), 150);
     defer replay.deinit(std.testing.allocator);
-    try std.testing.expectEqual(
-        @as(u16, 201),
-        replay.replay.response_code,
-    );
-    try std.testing.expectEqualStrings(
-        "{\"ok\":true}",
-        replay.replay.response_json,
-    );
-    var conflict = try service.findIdempotency(
-        1,
-        "req-1",
-        @splat(0x23),
-        150,
-    );
+    try std.testing.expectEqual(@as(u16, 201), replay.replay.response_code);
+    try std.testing.expectEqualStrings("{\"ok\":true}", replay.replay.response_json);
+    var conflict = try service.findIdempotency(1, "req-1", @splat(0x23), 150);
     defer conflict.deinit(std.testing.allocator);
     try std.testing.expect(conflict == .conflict);
-    var expired = try service.findIdempotency(
-        1,
-        "req-1",
-        @splat(0x22),
-        201,
-    );
+    var expired = try service.findIdempotency(1, "req-1", @splat(0x22), 201);
     defer expired.deinit(std.testing.allocator);
     try std.testing.expect(expired == .miss);
 }
 
+const one: i64 = 1;
+
+fn toInt(value: anytype) i64 {
+    return @intCast(value);
+}
+
+fn observation(n: u8) [16]u8 {
+    var id: [16]u8 = @splat(0);
+    id[15] = n;
+    return id;
+}
+
+/// Runs `f(tx)` in a read transaction.
+fn readInt(store: *control_store.Store, f: anytype) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    return f(&tx);
+}
+
+/// Runs `f(tx)` in a read transaction and returns an owned copy.
+fn readText(store: *control_store.Store, f: anytype) ![]u8 {
+    var tx = try store.read();
+    defer tx.deinit();
+    return std.testing.allocator.dupe(u8, try f(&tx));
+}
+
+/// Runs `f(tx)` in a committed write transaction (test fixtures).
+fn writeFixture(store: *control_store.Store, f: anytype) !void {
+    var tx = try store.write();
+    defer tx.deinit();
+    try f(&tx);
+    try tx.commit();
+}
+
+fn countIn(tx: *Tx, comptime T: type, comptime predicate: fn (T.Row) bool) !i64 {
+    var total: i64 = 0;
+    var it = try T.scan(tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |row| {
+        if (predicate(row)) total += 1;
+    }
+    return total;
+}
+
+fn auditCountTx(tx: *Tx, operations: []const []const u8) !i64 {
+    var total: i64 = 0;
+    var it = try model.Audit.scan(tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |event| {
+        for (operations) |operation| {
+            if (std.mem.eql(u8, event.operation, operation)) {
+                total += 1;
+                break;
+            }
+        }
+    }
+    return total;
+}
+
+fn auditEventTx(tx: *Tx, operation: []const u8) !model.AuditEntry {
+    return auditEvent(undefined, tx, operation);
+}
+
+fn groupNamed(tx: *Tx, name: []const u8) !model.TrackerGroup {
+    return (try model.Groups.getUnique(tx, 0, .{name})) orelse error.TestExpectedGroup;
+}
+
+fn onlyRow(tx: *Tx, comptime T: type) !T.Row {
+    const rows = try T.collect(tx, .{});
+    if (rows.len != 1) return error.TestExpectedSingleRow;
+    return rows[0];
+}
+
+fn maxIdTx(tx: *Tx, comptime T: type) !i64 {
+    var it = try T.scan(tx, .{}, .{ .reverse = true });
+    defer it.deinit();
+    const row = try it.next() orelse return 0;
+    return row.id;
+}
+
+fn anomalyOfKind(tx: *Tx, kind: []const u8) !model.Anomaly {
+    var it = try model.Anomalies.scan(tx, .{}, .{});
+    defer it.deinit();
+    while (try it.next()) |row| {
+        if (std.mem.eql(u8, row.kind, kind)) return row;
+    }
+    return error.TestExpectedAnomaly;
+}
+
 test "ban and client-rule mutations are canonical transactional and publishable" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     const admin_token: [32]u8 = @splat(0x31);
     _ = try store.createFirstAdmin(
         std.testing.allocator,
@@ -8625,21 +6074,27 @@ test "ban and client-rule mutations are canonical transactional and publishable"
         admin_token,
         100,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(name,created_at) VALUES('alice',100);" ++
-            "INSERT INTO tracker_credentials(" ++
-            "user_id,scope,digest,created_at,not_before" ++
-            ") VALUES(1,'http_tracker',zeroblob(32),100,100);" ++
-            "INSERT INTO torrents(" ++
-            "info_hash,size_bytes,access,created_at,updated_at" ++
-            ") VALUES(zeroblob(20),1,'public',100,100);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        _ = try model.createUser(&tx, .{ .name = "alice", .created_at = 100 });
+        _ = try model.Credentials.insert(&tx, .{
+            .user_id = 1,
+            .scope = .http_tracker,
+            .digest = @splat(0),
+            .created_at = 100,
+            .not_before = 100,
+        });
+        _ = try model.Torrents.insert(&tx, .{
+            .info_hash = @splat(0),
+            .size_bytes = 1,
+            .access = .public,
+            .created_at = 100,
+            .updated_at = 100,
+        });
+        try tx.commit();
+    }
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -8724,7 +6179,7 @@ test "ban and client-rule mutations are canonical transactional and publishable"
 
     var snapshot = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         204,
     );
     defer snapshot.deinit();
@@ -8760,48 +6215,28 @@ test "ban and client-rule mutations are canonical transactional and publishable"
         206,
     );
     defer removed_ban.deinit();
-    try std.testing.expectEqual(
-        @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM client_rules;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM bans WHERE enabled=1;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 4),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation IN (" ++
-                "'ban.add','ban.remove','client-rule.add'," ++
-                "'client-rule.remove');",
-        ),
-    );
+    try std.testing.expectEqual(@as(i64, 0), try countAll(store, model.ClientRules));
+    try std.testing.expectEqual(@as(i64, 0), try countWhere(store, model.Bans, struct {
+        fn f(row: model.Ban) bool {
+            return row.enabled;
+        }
+    }.f));
+    try std.testing.expectEqual(@as(i64, 4), try auditCount(store, &.{
+        "ban.add", "ban.remove", "client-rule.add", "client-rule.remove",
+    }));
 }
 
 test "service actions are audited idempotent and source attributed" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0x33),
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -8838,23 +6273,18 @@ test "service actions are audited idempotent and source attributed" {
             202,
         ),
     );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log " ++
-                "WHERE operation='service.reload' " ++
-                "AND length(remote_fingerprint)=16;",
-        ),
-    );
+    try std.testing.expectEqual(@as(i64, 1), try countWhere(store, model.Audit, struct {
+        fn f(row: model.AuditEntry) bool {
+            return std.mem.eql(u8, row.operation, "service.reload") and
+                row.remote_fingerprint != null and row.remote_fingerprint.?.len == 16;
+        }
+    }.f));
 }
 
 test "user creation is transactional, audited, idempotent, and secret-safe" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     const admin_token: [32]u8 = @splat(0x44);
     _ = try store.createFirstAdmin(
         std.testing.allocator,
@@ -8862,11 +6292,7 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
         admin_token,
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -8891,32 +6317,39 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM users WHERE name='alice';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.Users, struct {
+                    fn p(r: model.User) bool {
+                        return std.mem.eql(u8, r.name, "alice");
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM tracker_credentials;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.Credentials.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation='user.add';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{"user.add"});
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 16),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT length(remote_fingerprint) FROM audit_log " ++
-                "WHERE operation='user.add';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try auditEventTx(tx, "user.add")).remote_fingerprint.?.len);
+            }
+        }.f),
     );
     var audit_output: [4096]u8 = undefined;
     const audit = try service.listAudit(&audit_output);
@@ -8925,11 +6358,7 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
         audit,
         "\"remote_source_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
     ) != null);
-    const stored_response = try store.database.queryTextAlloc(
-        std.testing.allocator,
-        "SELECT response_json FROM idempotency_results " ++
-            "WHERE request_id='request-user-alice';",
-    );
+    const stored_response = try storedResponse(store, "request-user-alice");
     defer std.testing.allocator.free(stored_response);
     try std.testing.expect(std.mem.find(
         u8,
@@ -8950,10 +6379,11 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
     try std.testing.expect(std.mem.find(u8, replay.json, "passkey") == null);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM users;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.Users.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectError(
         error.IdempotencyConflict,
@@ -8969,22 +6399,16 @@ test "user creation is transactional, audited, idempotent, and secret-safe" {
 }
 
 test "group slots and user membership are transactional and idempotent" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0x61),
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -9018,17 +6442,19 @@ test "group slots and user membership are transactional and idempotent" {
     defer second_group.deinit();
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT hot_slot FROM tracker_groups WHERE name='members';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return (try groupNamed(tx, "members")).hot_slot.?;
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT hot_slot FROM tracker_groups WHERE name='trusted';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return (try groupNamed(tx, "trusted")).hot_slot.?;
+            }
+        }.f),
     );
 
     var membership = try service.setUserGroup(
@@ -9054,18 +6480,19 @@ test "group slots and user membership are transactional and idempotent" {
     try std.testing.expect(replay.replayed);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM user_groups;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.UserGroups.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log " ++
-                "WHERE operation='user.group.add';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{"user.group.add"});
+            }
+        }.f),
     );
     var deleted = try service.deleteGroup(
         principal,
@@ -9085,15 +6512,15 @@ test "group slots and user membership are transactional and idempotent" {
     defer replacement.deinit();
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT hot_slot FROM tracker_groups " ++
-                "WHERE name='replacement';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return (try groupNamed(tx, "replacement")).hot_slot.?;
+            }
+        }.f),
     );
     var snapshot = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         207,
     );
     defer snapshot.deinit();
@@ -9104,22 +6531,16 @@ test "group slots and user membership are transactional and idempotent" {
 }
 
 test "torrent policy mutations publish complete cache state" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0x71),
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -9201,7 +6622,7 @@ test "torrent policy mutations publish complete cache state" {
 
     var snapshot = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         207,
     );
     defer snapshot.deinit();
@@ -9213,17 +6634,19 @@ test "torrent policy mutations publish complete cache state" {
     try std.testing.expectEqual(@as(u32, 0), cached.download_multiplier_bp);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM torrents;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.Torrents.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 86_400),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT completion_grace_seconds FROM seed_policies;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return (try onlyRow(tx, model.SeedPolicies)).completion_grace_seconds;
+            }
+        }.f),
     );
     var output: [4096]u8 = undefined;
     const listed = try service.listTorrents(&output);
@@ -9295,7 +6718,7 @@ test "torrent policy mutations publish complete cache state" {
     );
     var removed_snapshot = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         212,
     );
     defer removed_snapshot.deinit();
@@ -9318,38 +6741,33 @@ test "torrent policy mutations publish complete cache state" {
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM torrents;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.Torrents.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log " ++
-                "WHERE operation='torrent.remove';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{"torrent.remove"});
+            }
+        }.f),
     );
 }
 
 test "passkey rotation keeps one bounded grace credential and revokes safely" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0x81),
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -9382,23 +6800,24 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM tracker_credentials " ++
-                "WHERE revoked_at IS NULL;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.Credentials, struct {
+                    fn p(r: model.TrackerCredential) bool {
+                        return r.revoked_at == null;
+                    }
+                }.p);
+            }
+        }.f),
     );
-    const stored = try store.database.queryTextAlloc(
-        std.testing.allocator,
-        "SELECT response_json FROM idempotency_results " ++
-            "WHERE request_id='rotation-passkey';",
-    );
+    const stored = try storedResponse(store, "rotation-passkey");
     defer std.testing.allocator.free(stored);
     try std.testing.expect(std.mem.find(u8, stored, "passkey") == null);
-    const newest_id = try store.database.queryInt(
-        std.testing.allocator,
-        "SELECT max(id) FROM tracker_credentials;",
-    );
+    const newest_id = try readInt(store, struct {
+        fn f(tx: *Tx) !i64 {
+            return maxIdTx(tx, model.Credentials);
+        }
+    }.f);
     var revoked = try service.revokePasskey(
         principal,
         "revoke-passkey",
@@ -9409,7 +6828,7 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     defer revoked.deinit();
     var snapshot_during_grace = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         302,
     );
     defer snapshot_during_grace.deinit();
@@ -9419,7 +6838,7 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     );
     var snapshot_after_grace = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         361,
     );
     defer snapshot_after_grace.deinit();
@@ -9433,11 +6852,11 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     try std.testing.expect(std.mem.find(u8, listed, "passkey") == null);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT admin_token_id FROM audit_log " ++
-                "WHERE operation='credential.rotate';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return (try auditEventTx(tx, "credential.rotate")).admin_token_id.?;
+            }
+        }.f),
     );
     var udp = try service.issuePasskey(
         principal,
@@ -9448,10 +6867,11 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
         400,
     );
     defer udp.deinit();
-    const udp_id = try store.database.queryInt(
-        std.testing.allocator,
-        "SELECT max(id) FROM tracker_credentials;",
-    );
+    const udp_id = try readInt(store, struct {
+        fn f(tx: *Tx) !i64 {
+            return maxIdTx(tx, model.Credentials);
+        }
+    }.f);
     var expiring = try service.expirePasskey(
         principal,
         "expire-udp",
@@ -9463,14 +6883,14 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     defer expiring.deinit();
     var before_expiry = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         405,
     );
     defer before_expiry.deinit();
     try std.testing.expectEqual(@as(usize, 1), before_expiry.credentials.count());
     var after_expiry = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         412,
     );
     defer after_expiry.deinit();
@@ -9478,22 +6898,16 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
 }
 
 test "dynamic settings are bounded, versioned, and snapshot-published" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xa1),
         100,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -9521,7 +6935,7 @@ test "dynamic settings are bounded, versioned, and snapshot-published" {
     try std.testing.expect(replay.replayed);
     var snapshot = try control_cache.Snapshot.build(
         std.testing.allocator,
-        &store,
+        store,
         202,
     );
     defer snapshot.deinit();
@@ -9555,53 +6969,31 @@ test "dynamic settings are bounded, versioned, and snapshot-published" {
 }
 
 test "accounting reads expose exact ratios and bounded durable history" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) " ++
-            "VALUES(1,'Alice Example',100);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),4096,'private',1,100,100);" ++
-            "UPDATE user_totals SET raw_uploaded=30,raw_downloaded=40," ++
-            "credited_uploaded=75,charged_downloaded=0,seed_seconds=50," ++
-            "snatches=1,bonus_micropoints=7,updated_at=200 WHERE user_id=1;" ++
-            "INSERT INTO user_torrent_totals(" ++
-            "user_id,torrent_id,raw_uploaded,raw_downloaded," ++
-            "credited_uploaded,charged_downloaded,seed_seconds,snatches," ++
-            "last_activity_at) VALUES(1,1,30,40,75,0,50,1,200);" ++
-            "INSERT INTO accounting_sessions(" ++
-            "id,process_epoch,private_session_tag,user_id,torrent_id," ++
-            "peer_fingerprint,announce_key,counter_epoch,last_sequence," ++
-            "last_uploaded,last_downloaded,last_left,first_seen_at," ++
-            "last_seen_at,state,session_incarnation" ++
-            ") VALUES(1,1,zeroblob(16),1,1,zeroblob(16),7,1,2," ++
-            "30,40,0,100,200,'seeder',3);" ++
-            "INSERT INTO accounting_ledger(" ++
-            "id,observed_at,committed_at,user_id,torrent_id,session_id,kind," ++
-            "raw_upload_delta,raw_download_delta,credited_upload_delta," ++
-            "charged_download_delta,seed_seconds_delta," ++
-            "source_observation_id,policy_generation" ++
-            ") VALUES(1,200,200,1,1,1,'completion',30,40,75,0,50," ++
-            "zeroblob(16),1);" ++
-            "INSERT INTO bonus_ledger(" ++
-            "id,user_id,micropoints_delta,upload_credit_delta," ++
-            "kind,occurred_at" ++
-            ") VALUES(1,1,7,0,'grant',200);" ++
-            "INSERT INTO snatches(" ++
-            "id,user_id,torrent_id,session_id,completed_at," ++
-            "downloaded_in_epoch,seed_seconds,obligation_state" ++
-            ") VALUES(1,1,1,1,150,40,50,'open');",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice Example", .created_at = 100 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 4096, .access = .private, .created_at = 100, .updated_at = 100 });
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.raw_uploaded = 30;
+            totals.raw_downloaded = 40;
+            totals.credited_uploaded = 75;
+            totals.charged_downloaded = 0;
+            totals.seed_seconds = 50;
+            totals.snatches = 1;
+            totals.bonus_micropoints = 7;
+            totals.updated_at = 200;
+            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .raw_uploaded = 30, .raw_downloaded = 40, .credited_uploaded = 75, .charged_downloaded = 0, .seed_seconds = 50, .snatches = 1, .last_activity_at = 200 });
+            _ = try model.Sessions.insert(tx, .{ .id = 1, .process_epoch = 1, .private_session_tag = @splat(0), .user_id = 1, .torrent_id = 1, .peer_fingerprint = @splat(0), .announce_key = 7, .counter_epoch = 1, .last_sequence = 2, .last_uploaded = 30, .last_downloaded = 40, .last_left = 0, .first_seen_at = 100, .last_seen_at = 200, .state = .seeder, .session_incarnation = 3 });
+            _ = try model.Ledger.insert(tx, .{ .id = 1, .observed_at = 200, .committed_at = 200, .user_id = 1, .torrent_id = 1, .session_id = 1, .kind = "completion", .raw_upload_delta = 30, .raw_download_delta = 40, .credited_upload_delta = 75, .charged_download_delta = 0, .seed_seconds_delta = 50, .source_observation_id = @splat(0), .policy_generation = 1 });
+            _ = try model.BonusLedger.insert(tx, .{ .id = 1, .user_id = 1, .micropoints_delta = 7, .upload_credit_delta = 0, .kind = "grant", .occurred_at = 200 });
+            _ = try model.Snatches.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .session_id = 1, .completed_at = 150, .downloaded_in_epoch = 40, .seed_seconds = 50, .obligation_state = .open });
+        }
+    }.f);
+    var service = testService(store);
     var output: [16 * 1024]u8 = undefined;
     const user = try service.showUserAccounting("Alice Example", &output);
     try std.testing.expect(std.mem.find(
@@ -9654,12 +7046,11 @@ test "accounting reads expose exact ratios and bounded durable history" {
         pending,
         "\"consistent\":false",
     ) != null);
-    try service.store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO accounting_incidents(" ++
-            "kind,first_seen_at,last_seen_at,count,evidence_json,state" ++
-            ") VALUES('stopped_cleanup_unpersisted',1,2,2,'{}','open');",
-    );
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.Incidents.insert(tx, .{ .kind = .stopped_cleanup_unpersisted, .first_seen_at = 1, .last_seen_at = 2, .count = 2, .evidence_json = "{}", .state = .open });
+        }
+    }.f);
     const known_loss = try service.reconcileAccounting(0, &output);
     try std.testing.expect(std.mem.find(
         u8,
@@ -9674,39 +7065,29 @@ test "accounting reads expose exact ratios and bounded durable history" {
 }
 
 test "manual accounting adjustment is atomic idempotent audited and reconcilable" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xb1),
         100,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',100);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),4096,'private',1,100,100);" ++
-            "UPDATE user_totals SET credited_uploaded=100," ++
-            "charged_downloaded=50,updated_at=100 WHERE user_id=1;" ++
-            "INSERT INTO user_torrent_totals(" ++
-            "user_id,torrent_id,credited_uploaded,charged_downloaded," ++
-            "last_activity_at) VALUES(1,1,100,50,100);" ++
-            "INSERT INTO accounting_ledger(" ++
-            "observed_at,committed_at,user_id,torrent_id,kind," ++
-            "credited_upload_delta,charged_download_delta," ++
-            "source_observation_id,policy_generation" ++
-            ") VALUES(100,100,1,1,'update',100,50,zeroblob(16),1);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 4096, .access = .private, .created_at = 100, .updated_at = 100 });
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.credited_uploaded = 100;
+            totals.charged_downloaded = 50;
+            totals.updated_at = 100;
+            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .credited_uploaded = 100, .charged_downloaded = 50, .last_activity_at = 100 });
+            _ = try model.Ledger.insert(tx, .{ .observed_at = 100, .committed_at = 100, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .credited_upload_delta = 100, .charged_download_delta = 50, .source_observation_id = @splat(0), .policy_generation = 1 });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -9733,33 +7114,35 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 125),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT credited_uploaded FROM user_totals WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTotalsTable.get(tx, .{one})).?.credited_uploaded);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 40),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT charged_downloaded FROM user_torrent_totals " ++
-                "WHERE user_id=1 AND torrent_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTorrentTotalsTable.get(tx, .{ one, one })).?.charged_downloaded);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM manual_adjustments;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.ManualAdjustments.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log " ++
-                "WHERE operation='accounting.adjust';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{"accounting.adjust"});
+            }
+        }.f),
     );
     var replay = try service.adjustUserAccounting(
         principal,
@@ -9776,10 +7159,11 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
     try std.testing.expect(replay.replayed);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM manual_adjustments;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.ManualAdjustments.count(tx));
+            }
+        }.f),
     );
 
     var output: [4096]u8 = undefined;
@@ -9811,34 +7195,30 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM manual_adjustments;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.ManualAdjustments.count(tx));
+            }
+        }.f),
     );
 }
 
 test "bonus adjustments and redemption are durable idempotent and reconcilable" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xc1),
         100,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',100);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -9891,31 +7271,39 @@ test "bonus adjustments and redemption are durable idempotent and reconcilable" 
     defer redemption.deinit();
     try std.testing.expectEqual(
         @as(i64, 500_000),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT bonus_micropoints FROM user_totals WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTotalsTable.get(tx, .{one})).?.bonus_micropoints);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 4096),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT credited_uploaded FROM user_totals WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTotalsTable.get(tx, .{one})).?.credited_uploaded);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 3),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM bonus_ledger;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.BonusLedger.count(tx));
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 3),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation LIKE 'bonus.%';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.Audit, struct {
+                    fn p(r: model.AuditEntry) bool {
+                        return std.mem.startsWith(u8, r.operation, "bonus.");
+                    }
+                }.p);
+            }
+        }.f),
     );
     var output: [4096]u8 = undefined;
     const shown = try service.showBonus("Alice", &output);
@@ -9956,41 +7344,32 @@ test "bonus adjustments and redemption are durable idempotent and reconcilable" 
     );
     try std.testing.expectEqual(
         @as(i64, 3),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM bonus_ledger;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt(try model.BonusLedger.count(tx));
+            }
+        }.f),
     );
 }
 
 test "bonus policy accrues exact seed time with cap and automatic redemption" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xd1),
         100,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',100);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,100,100);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(2,x'0101010101010101010101010101010101010101'," ++
-            "1000,'private',1,100,100);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 100, .updated_at = 100 });
+            _ = try model.Torrents.insert(tx, .{ .id = 2, .info_hash = @splat(1), .size_bytes = 1000, .access = .private, .created_at = 100, .updated_at = 100 });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10036,34 +7415,20 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
         "\"micropoints_per_seed_hour\":3600000",
     ) != null);
 
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO accounting_ledger(" ++
-            "id,observed_at,committed_at,user_id,torrent_id,kind," ++
-            "seed_seconds_delta,source_observation_id,policy_generation" ++
-            ") VALUES(1,200,200,1,1,'update',60," ++
-            "x'00000000000000000000000000000001',1);" ++
-            "INSERT INTO accounting_ledger(" ++
-            "id,observed_at,committed_at,user_id,torrent_id,kind," ++
-            "seed_seconds_delta,source_observation_id,policy_generation" ++
-            ") VALUES(2,260,260,1,1,'update',60," ++
-            "x'00000000000000000000000000000002',1);" ++
-            "INSERT INTO accounting_ledger(" ++
-            "id,observed_at,committed_at,user_id,torrent_id,kind," ++
-            "seed_seconds_delta,source_observation_id,policy_generation" ++
-            ") VALUES(3,260,260,1,2,'update',60," ++
-            "x'00000000000000000000000000000003',1);" ++
-            "INSERT INTO accounting_ledger(" ++
-            "id,observed_at,committed_at,user_id,torrent_id,kind," ++
-            "seed_seconds_delta,source_observation_id,policy_generation" ++
-            ") VALUES(4,1160,1160,1,1,'update',900," ++
-            "x'00000000000000000000000000000004',1);" ++
-            "UPDATE user_totals SET seed_seconds=1080,updated_at=1160 " ++
-            "WHERE user_id=1;" ++
-            "INSERT INTO user_torrent_totals(" ++
-            "user_id,torrent_id,seed_seconds,last_activity_at" ++
-            ") VALUES(1,1,1020,1160),(1,2,60,260);",
-    );
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.Ledger.insert(tx, .{ .id = 1, .observed_at = 200, .committed_at = 200, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .seed_seconds_delta = 60, .source_observation_id = observation(1), .policy_generation = 1 });
+            _ = try model.Ledger.insert(tx, .{ .id = 2, .observed_at = 260, .committed_at = 260, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .seed_seconds_delta = 60, .source_observation_id = observation(2), .policy_generation = 1 });
+            _ = try model.Ledger.insert(tx, .{ .id = 3, .observed_at = 260, .committed_at = 260, .user_id = 1, .torrent_id = 2, .session_id = null, .kind = "update", .seed_seconds_delta = 60, .source_observation_id = observation(3), .policy_generation = 1 });
+            _ = try model.Ledger.insert(tx, .{ .id = 4, .observed_at = 1160, .committed_at = 1160, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .seed_seconds_delta = 900, .source_observation_id = observation(4), .policy_generation = 1 });
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.seed_seconds = 1080;
+            totals.updated_at = 1160;
+            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .seed_seconds = 1020, .last_activity_at = 1160 });
+            _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 2, .seed_seconds = 60, .last_activity_at = 260 });
+        }
+    }.f);
     const evaluation = try service.evaluateBonusAccrual(256, 2000, 0);
     try std.testing.expectEqual(@as(usize, 4), evaluation.examined);
     try std.testing.expectEqual(
@@ -10076,25 +7441,29 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
     );
     try std.testing.expectEqual(
         @as(i64, 20_000),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT bonus_micropoints FROM user_totals WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTotalsTable.get(tx, .{one})).?.bonus_micropoints);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1024),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT credited_uploaded FROM user_totals WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTotalsTable.get(tx, .{one})).?.credited_uploaded);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT micropoints_awarded FROM bonus_accrual_sources " ++
-                "WHERE source_ledger_id=3 AND eligible=0;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                const row = (try model.BonusAccrualSources.get(tx, .{@as(i64, 3)})).?;
+                try std.testing.expect(!row.eligible);
+                return row.micropoints_awarded;
+            }
+        }.f),
     );
     const repeated = try service.evaluateBonusAccrual(256, 2001, 0);
     try std.testing.expectEqual(@as(usize, 0), repeated.examined);
@@ -10107,26 +7476,21 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
 }
 
 test "principal limits are audited idempotent published and clearable" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xe1),
         50,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',100);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10197,11 +7561,11 @@ test "principal limits are audited idempotent published and clearable" {
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE " ++
-                "operation IN ('user.limits.set','user.limits.clear');",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{ "user.limits.set", "user.limits.clear" });
+            }
+        }.f),
     );
     try std.testing.expectError(
         error.InvalidPrincipalLimits,
@@ -10220,22 +7584,16 @@ test "principal limits are audited idempotent published and clearable" {
 }
 
 test "anomaly policy is validated audited and idempotent" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xe5),
         50,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10292,11 +7650,11 @@ test "anomaly policy is validated audited and idempotent" {
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log " ++
-                "WHERE operation='anomaly.policy.set';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{"anomaly.policy.set"});
+            }
+        }.f),
     );
     try std.testing.expectError(
         error.InvalidAnomalyPolicy,
@@ -10319,57 +7677,53 @@ test "anomaly policy is validated audited and idempotent" {
 }
 
 test "heuristic scores are capped independently decay and transition reversibly" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'scored',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);" ++
-            "UPDATE anomaly_kind_policies SET enabled=1,points=10," ++
-            "contribution_cap=30 WHERE kind='counter_reset';" ++
-            "UPDATE anomaly_response_policies SET enabled=1," ++
-            "decay_interval_seconds=60,decay_points=5,maximum_score=100," ++
-            "warn_threshold=10,throttle_threshold=20," ++
-            "hold_credit_threshold=30,quarantine_threshold=40," ++
-            "restrict_leech_threshold=50,response_duration_seconds=120 " ++
-            "WHERE id=1;" ++
-            "INSERT INTO anomalies(" ++
-            "user_id,torrent_id,kind,severity,evidence_json," ++
-            "first_seen_at,last_seen_at,count,state" ++
-            ") VALUES(1,1,'counter_reset',30,'{}',1,1,2,'open');",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "scored", .created_at = 1 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 1, .updated_at = 1 });
+            var kind = (try model.KindPolicies.get(tx, .{@as([]const u8, "counter_reset")})).?;
+            kind.enabled = true;
+            kind.points = 10;
+            kind.contribution_cap = 30;
+            try model.KindPolicies.update(tx, kind);
+            var response = (try model.ResponsePolicies.get(tx, .{one})).?;
+            response.enabled = true;
+            response.decay_interval_seconds = 60;
+            response.decay_points = 5;
+            response.maximum_score = 100;
+            response.warn_threshold = 10;
+            response.throttle_threshold = 20;
+            response.hold_credit_threshold = 30;
+            response.quarantine_threshold = 40;
+            response.restrict_leech_threshold = 50;
+            response.response_duration_seconds = 120;
+            try model.ResponsePolicies.update(tx, response);
+            _ = try model.Anomalies.insert(tx, .{ .user_id = 1, .torrent_id = 1, .kind = "counter_reset", .severity = 30, .evidence_json = "{}", .first_seen_at = 1, .last_seen_at = 1, .count = 2, .state = .open });
+        }
+    }.f);
+    var service = testService(store);
     const first = try service.evaluateHeuristicResponses(256, 256, 1);
     try std.testing.expectEqual(@as(usize, 1), first.anomalies_examined);
     try std.testing.expectEqual(@as(usize, 1), first.response_transitions);
     try std.testing.expect(first.generation != null);
     try std.testing.expectEqual(
         @as(i64, 20),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT score FROM user_anomaly_scores WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserScores.get(tx, .{one})).?.score);
+            }
+        }.f),
     );
-    var response = try store.database.prepare(
-        std.testing.allocator,
-        "SELECT level,expires_at FROM heuristic_responses WHERE user_id=1;",
-    );
-    defer response.finalize();
-    try response.stepRow();
-    try std.testing.expectEqualStrings(
-        "throttle",
-        try response.columnText(0),
-    );
-    try std.testing.expectEqual(@as(i64, 121), response.columnInt(1));
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        const response = (try model.HeuristicResponses.get(&tx, .{one})).?;
+        try std.testing.expectEqual(model.HeuristicLevel.throttle, response.level);
+        try std.testing.expectEqual(@as(?i64, 121), response.expires_at);
+    }
 
     const repeated = try service.evaluateHeuristicResponses(256, 256, 2);
     try std.testing.expectEqual(@as(usize, 0), repeated.response_transitions);
@@ -10380,46 +7734,45 @@ test "heuristic scores are capped independently decay and transition reversibly"
     try std.testing.expectEqual(@as(usize, 1), decayed.response_transitions);
     try std.testing.expectEqual(
         @as(i64, 5),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT score FROM user_anomaly_scores WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserScores.get(tx, .{one})).?.score);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM heuristic_responses " ++
-                "WHERE user_id=1 AND level='observe' AND expires_at IS NULL;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.HeuristicResponses, struct {
+                    fn p(r: model.HeuristicResponse) bool {
+                        return r.user_id == 1 and r.level == .observe and r.expires_at == null;
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log " ++
-                "WHERE operation='heuristic.response.transition';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{"heuristic.response.transition"});
+            }
+        }.f),
     );
 }
 
 test "heuristic policy management is complete audited and idempotent" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xe8),
         50,
     );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10483,11 +7836,11 @@ test "heuristic policy management is complete audited and idempotent" {
     ) != null);
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation IN (" ++
-                "'heuristic.policy.set','anomaly.kind-policy.set');",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{ "heuristic.policy.set", "anomaly.kind-policy.set" });
+            }
+        }.f),
     );
     var invalid = policy_value;
     invalid.throttle_threshold = 5;
@@ -10517,31 +7870,22 @@ test "heuristic policy management is complete audited and idempotent" {
 }
 
 test "anomaly review lifecycle is bounded audited and idempotent" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xed),
         50,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',50);" ++
-            "INSERT INTO anomalies(" ++
-            "id,user_id,kind,severity,evidence_json,first_seen_at," ++
-            "last_seen_at,count,state" ++
-            ") VALUES(1,1,'counter_reset',20,'{\"sequence\":7}'," ++
-            "60,70,1,'open');",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 50 });
+            _ = try model.Anomalies.insert(tx, .{ .id = 1, .user_id = 1, .kind = "counter_reset", .severity = 20, .evidence_json = "{\"sequence\":7}", .first_seen_at = 60, .last_seen_at = 70, .count = 1, .state = .open });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10598,21 +7942,27 @@ test "anomaly review lifecycle is bounded audited and idempotent" {
     defer resolved.deinit();
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies WHERE id=1 " ++
-                "AND state='resolved' AND reviewed_at=100 " ++
-                "AND resolved_at=110 AND score_dirty=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.Anomalies, struct {
+                    fn p(r: model.Anomaly) bool {
+                        return r.id == 1 and r.state == .resolved and r.reviewed_at == 100 and r.resolved_at == 110 and r.score_dirty;
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation IN (" ++
-                "'anomaly.review','anomaly.resolve') " ++
-                "AND detail_json LIKE '%reason%';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.Audit, struct {
+                    fn p(r: model.AuditEntry) bool {
+                        return (std.mem.eql(u8, r.operation, "anomaly.review") or std.mem.eql(u8, r.operation, "anomaly.resolve")) and std.mem.find(u8, r.detail_json, "reason") != null;
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectError(
         error.InvalidAnomalyTransition,
@@ -10629,45 +7979,29 @@ test "anomaly review lifecycle is bounded audited and idempotent" {
 }
 
 test "held upload credit restoration is exact audited and reconcilable" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xf1),
         50,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',50);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,50,50);" ++
-            "UPDATE user_totals SET raw_uploaded=200,updated_at=60 " ++
-            "WHERE user_id=1;" ++
-            "INSERT INTO user_torrent_totals(" ++
-            "user_id,torrent_id,raw_uploaded,last_activity_at" ++
-            ") VALUES(1,1,200,60);" ++
-            "INSERT INTO accounting_ledger(" ++
-            "observed_at,committed_at,user_id,torrent_id,kind," ++
-            "raw_upload_delta,credited_upload_delta," ++
-            "source_observation_id,policy_generation" ++
-            ") VALUES(60,60,1,1,'update',200,0," ++
-            "x'00000000000000000000000000000001',1);" ++
-            "INSERT INTO held_credits(" ++
-            "id,source_observation_id,user_id,torrent_id,amount," ++
-            "policy_generation,held_at,state" ++
-            ") VALUES(1,x'00000000000000000000000000000001'," ++
-            "1,1,200,1,60,'held');",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 50 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 50, .updated_at = 50 });
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.raw_uploaded = 200;
+            totals.updated_at = 60;
+            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .raw_uploaded = 200, .last_activity_at = 60 });
+            _ = try model.Ledger.insert(tx, .{ .observed_at = 60, .committed_at = 60, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .raw_upload_delta = 200, .credited_upload_delta = 0, .source_observation_id = observation(1), .policy_generation = 1 });
+            _ = try model.HeldCredits.insert(tx, .{ .id = 1, .source_observation_id = observation(1), .user_id = 1, .torrent_id = 1, .amount = 200, .policy_generation = 1, .held_at = 60, .state = .held });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10704,29 +8038,30 @@ test "held upload credit restoration is exact audited and reconcilable" {
     try std.testing.expectEqualStrings(restored.json, replay.json);
     try std.testing.expectEqual(
         @as(i64, 200),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT credited_uploaded FROM user_totals WHERE user_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTotalsTable.get(tx, .{one})).?.credited_uploaded);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 200),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT credited_uploaded FROM user_torrent_totals " ++
-                "WHERE user_id=1 AND torrent_id=1;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return toInt((try model.UserTorrentTotalsTable.get(tx, .{ one, one })).?.credited_uploaded);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM held_credits h " ++
-                "JOIN manual_adjustments a " ++
-                "ON a.id=h.restoration_adjustment_id " ++
-                "WHERE h.id=1 AND h.state='restored' " ++
-                "AND a.upload_credit_delta=200;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                const held = (try model.HeldCredits.get(tx, .{one})).?;
+                if (held.state != .restored) return 0;
+                const adjustment = (try model.ManualAdjustments.get(tx, .{held.restoration_adjustment_id.?})) orelse return 0;
+                return @intFromBool(adjustment.upload_credit_delta == 200);
+            }
+        }.f),
     );
     const reconciled = try service.reconcileAccounting(0, &output);
     try std.testing.expect(std.mem.find(
@@ -10748,23 +8083,16 @@ test "held upload credit restoration is exact audited and reconcilable" {
 }
 
 test "reachability failures coalesce without retaining a source address" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',50);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,50,50);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 50 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 50, .updated_at = 50 });
+        }
+    }.f);
+    var service = testService(store);
     const target = try reachability.Target.fromObservedSource(
         .{ .v6 = .{
             0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
@@ -10779,25 +8107,29 @@ test "reachability failures coalesce without retaining a source address" {
     try service.recordReachabilityFailure(target, 110);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies " ++
-                "WHERE kind='unreachable_endpoint';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.Anomalies, struct {
+                    fn p(r: model.Anomaly) bool {
+                        return std.mem.eql(u8, r.kind, "unreachable_endpoint");
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count FROM anomalies " ++
-                "WHERE kind='unreachable_endpoint';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return (try anomalyOfKind(tx, "unreachable_endpoint")).count;
+            }
+        }.f),
     );
-    const evidence = try store.database.queryTextAlloc(
-        std.testing.allocator,
-        "SELECT evidence_json FROM anomalies " ++
-            "WHERE kind='unreachable_endpoint';",
-    );
+    const evidence = try readText(store, struct {
+        fn f(tx: *Tx) ![]const u8 {
+            return (try anomalyOfKind(tx, "unreachable_endpoint")).evidence_json;
+        }
+    }.f);
     defer std.testing.allocator.free(evidence);
     try std.testing.expectEqualStrings(
         "{\"detail\":\"tcp_connect_failed\"}",
@@ -10809,82 +8141,80 @@ test "reachability failures coalesce without retaining a source address" {
     try std.testing.expectEqual(@as(usize, 0), evaluation.response_transitions);
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM heuristic_responses " ++
-                "WHERE level<>'observe';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.HeuristicResponses, struct {
+                    fn p(r: model.HeuristicResponse) bool {
+                        return r.level != .observe;
+                    }
+                }.p);
+            }
+        }.f),
     );
 }
 
 test "ordinary false-positive evidence is inert under default heuristic policy" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'mobile-peer',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);" ++
-            "INSERT INTO anomalies(" ++
-            "user_id,torrent_id,kind,severity,evidence_json," ++
-            "first_seen_at,last_seen_at,count,state" ++
-            ") VALUES" ++
-            "(1,1,'counter_reset',20,'{}',10,10,1,'open')," ++
-            "(1,1,'client_claim_warning',10,'{}',11,11,1,'open')," ++
-            "(1,1,'unreachable_endpoint',10,'{}',12,12,1,'open');",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "mobile-peer", .created_at = 1 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 1, .updated_at = 1 });
+            _ = try model.Anomalies.insert(tx, .{ .user_id = 1, .torrent_id = 1, .kind = "counter_reset", .severity = 20, .evidence_json = "{}", .first_seen_at = 10, .last_seen_at = 10, .count = 1, .state = .open });
+            _ = try model.Anomalies.insert(tx, .{ .user_id = 1, .torrent_id = 1, .kind = "client_claim_warning", .severity = 10, .evidence_json = "{}", .first_seen_at = 11, .last_seen_at = 11, .count = 1, .state = .open });
+            _ = try model.Anomalies.insert(tx, .{ .user_id = 1, .torrent_id = 1, .kind = "unreachable_endpoint", .severity = 10, .evidence_json = "{}", .first_seen_at = 12, .last_seen_at = 12, .count = 1, .state = .open });
+        }
+    }.f);
+    var service = testService(store);
     const evaluation = try service.evaluateHeuristicResponses(256, 256, 20);
     try std.testing.expectEqual(@as(usize, 3), evaluation.anomalies_examined);
     try std.testing.expectEqual(@as(usize, 0), evaluation.response_transitions);
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM heuristic_responses " ++
-                "WHERE level<>'observe';",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.HeuristicResponses, struct {
+                    fn p(r: model.HeuristicResponse) bool {
+                        return r.level != .observe;
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT coalesce(sum(score),0) FROM user_anomaly_scores;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                var total: i64 = 0;
+                for (try model.UserScores.collect(tx, .{})) |row| total += row.score;
+                return total;
+            }
+        }.f),
     );
 }
 
 test "ratio policy evaluator honors grace exact boundary and idempotent recovery" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xc1),
         50,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',100);" ++
-            "UPDATE user_totals SET credited_uploaded=7499," ++
-            "charged_downloaded=10000,updated_at=150 WHERE user_id=1;",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.credited_uploaded = 7499;
+            totals.charged_downloaded = 10000;
+            totals.updated_at = 150;
+            try model.UserTotalsTable.update(tx, totals);
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -10925,81 +8255,70 @@ test "ratio policy evaluator honors grace exact boundary and idempotent recovery
     try std.testing.expect(restricted.generation != null);
     try std.testing.expectEqual(
         @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM enforcement_actions WHERE " ++
-                "user_id=1 AND action='restrict_leech' " ++
-                "AND cleared_at IS NULL;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.EnforcementActions, struct {
+                    fn p(r: model.EnforcementActionRow) bool {
+                        return r.user_id == 1 and r.action == .restrict_leech and r.cleared_at == null;
+                    }
+                }.p);
+            }
+        }.f),
     );
     const unchanged = try service.evaluateRatioEnforcement(256, 201);
     try std.testing.expectEqual(@as(usize, 0), unchanged.transitions);
 
-    try store.database.exec(
-        std.testing.allocator,
-        "UPDATE user_totals SET credited_uploaded=7500 WHERE user_id=1;",
-    );
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.credited_uploaded = 7500;
+            try model.UserTotalsTable.update(tx, totals);
+        }
+    }.f);
     const recovered = try service.evaluateRatioEnforcement(256, 202);
     try std.testing.expectEqual(@as(usize, 1), recovered.transitions);
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM enforcement_actions WHERE " ++
-                "user_id=1 AND cleared_at IS NULL;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.EnforcementActions, struct {
+                    fn p(r: model.EnforcementActionRow) bool {
+                        return r.user_id == 1 and r.cleared_at == null;
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation IN (" ++
-                "'enforcement.auto.restrict','enforcement.auto.clear');",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{ "enforcement.auto.restrict", "enforcement.auto.clear" });
+            }
+        }.f),
     );
 }
 
 test "seeding obligation misses only at deadline and later recovery clears enforcement" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
     _ = try store.createFirstAdmin(
         std.testing.allocator,
         "operator",
         @splat(0xd1),
         1,
     );
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'Alice',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),100,'private',1,1,1);" ++
-            "INSERT INTO user_torrent_totals(" ++
-            "user_id,torrent_id,credited_uploaded,charged_downloaded," ++
-            "last_activity_at) VALUES(1,1,0,100,100);" ++
-            "INSERT INTO accounting_sessions(" ++
-            "id,process_epoch,private_session_tag,user_id,torrent_id," ++
-            "peer_fingerprint,announce_key,counter_epoch,last_sequence," ++
-            "last_uploaded,last_downloaded,last_left,first_seen_at," ++
-            "last_seen_at,state,session_incarnation" ++
-            ") VALUES(1,1,zeroblob(16),1,1,zeroblob(16),1,1,1," ++
-            "0,100,0,100,100,'seeder',1);" ++
-            "INSERT INTO snatches(" ++
-            "id,user_id,torrent_id,session_id,completed_at," ++
-            "downloaded_in_epoch,seed_seconds,obligation_state," ++
-            "deadline_at,required_seed_seconds,required_ratio_bp," ++
-            "grace_until,policy_generation,allowed_active_violations" ++
-            ") VALUES(1,1,1,1,100,100,0,'open',200,100,20000," ++
-            "150,1,0);",
-    );
-    var service: Service = .{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .store = &store,
-    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 1 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 100, .access = .private, .created_at = 1, .updated_at = 1 });
+            _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .credited_uploaded = 0, .charged_downloaded = 100, .last_activity_at = 100 });
+            _ = try model.Sessions.insert(tx, .{ .id = 1, .process_epoch = 1, .private_session_tag = @splat(0), .user_id = 1, .torrent_id = 1, .peer_fingerprint = @splat(0), .announce_key = 1, .counter_epoch = 1, .last_sequence = 1, .last_uploaded = 0, .last_downloaded = 100, .last_left = 0, .first_seen_at = 100, .last_seen_at = 100, .state = .seeder, .session_incarnation = 1 });
+            _ = try model.Snatches.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .session_id = 1, .completed_at = 100, .downloaded_in_epoch = 100, .seed_seconds = 0, .obligation_state = .open, .deadline_at = 200, .required_seed_seconds = 100, .required_ratio_bp = 20000, .grace_until = 150, .policy_generation = 1, .allowed_active_violations = 0 });
+        }
+    }.f);
+    var service = testService(store);
     var principal: AdminPrincipal = .{
         .admin_id = 1,
         .token_id = 1,
@@ -11010,10 +8329,11 @@ test "seeding obligation misses only at deadline and later recovery clears enfor
     try std.testing.expectEqual(@as(usize, 0), before.transitions);
     const missed = try service.evaluateSeedObligations(256, 200);
     try std.testing.expectEqual(@as(usize, 1), missed.transitions);
-    const missed_state = try store.database.queryTextAlloc(
-        std.testing.allocator,
-        "SELECT obligation_state FROM snatches WHERE id=1;",
-    );
+    const missed_state = try readText(store, struct {
+        fn f(tx: *Tx) ![]const u8 {
+            return @tagName((try model.Snatches.get(tx, .{one})).?.obligation_state);
+        }
+    }.f);
     defer std.testing.allocator.free(missed_state);
     try std.testing.expectEqualStrings("missed", missed_state);
     var waived = try service.mutateObligation(
@@ -11045,28 +8365,35 @@ test "seeding obligation misses only at deadline and later recovery clears enfor
     try std.testing.expectEqual(@as(usize, 1), missed_again.transitions);
     const restricted = try service.evaluateRatioEnforcement(256, 400);
     try std.testing.expectEqual(@as(usize, 1), restricted.transitions);
-    try store.database.exec(
-        std.testing.allocator,
-        "UPDATE snatches SET seed_seconds=100 WHERE id=1;",
-    );
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            var snatch = (try model.Snatches.get(tx, .{one})).?;
+            snatch.seed_seconds = 100;
+            try model.Snatches.update(tx, snatch);
+        }
+    }.f);
     const satisfied = try service.evaluateSeedObligations(256, 401);
     try std.testing.expectEqual(@as(usize, 1), satisfied.transitions);
     const cleared = try service.evaluateRatioEnforcement(256, 401);
     try std.testing.expectEqual(@as(usize, 1), cleared.transitions);
     try std.testing.expectEqual(
         @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM enforcement_actions " ++
-                "WHERE cleared_at IS NULL;",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return countIn(tx, model.EnforcementActions, struct {
+                    fn p(r: model.EnforcementActionRow) bool {
+                        return r.cleared_at == null;
+                    }
+                }.p);
+            }
+        }.f),
     );
     try std.testing.expectEqual(
         @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM audit_log WHERE operation IN (" ++
-                "'hit_and_run.waive','hit_and_run.reset');",
-        ),
+        try readInt(store, struct {
+            fn f(tx: *Tx) !i64 {
+                return auditCountTx(tx, &.{ "hit_and_run.waive", "hit_and_run.reset" });
+            }
+        }.f),
     );
 }

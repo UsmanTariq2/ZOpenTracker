@@ -19,23 +19,19 @@ pub fn main(init: std.process.Init) !void {
         .{&nonce_hex},
     );
     defer allocator.free(database_path);
-    const wal_path = try std.fmt.allocPrint(
+    // libmdbx keeps its reader table in a "-lck" file next to the data.
+    const lock_path = try std.fmt.allocPrint(
         allocator,
-        "{s}-wal",
+        "{s}-lck",
         .{database_path},
     );
-    defer allocator.free(wal_path);
-    const shm_path = try std.fmt.allocPrint(
-        allocator,
-        "{s}-shm",
-        .{database_path},
-    );
-    defer allocator.free(shm_path);
-    defer cleanup(init.io, database_path, wal_path, shm_path);
+    defer allocator.free(lock_path);
+    defer cleanup(init.io, database_path, lock_path);
 
     var initialized = try zt.control_store.ControlStore.initialize(
         allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -54,14 +50,21 @@ pub fn main(init: std.process.Init) !void {
         },
     );
     defer pipeline.deinit();
-    try pipeline.store.database.exec(
-        allocator,
-        "INSERT INTO users(id,name,created_at) " ++
-            "VALUES(1,'accounting-benchmark',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1,'private',1,1,1);",
-    );
+    {
+        const model = zt.control_store.model;
+        var tx = try pipeline.store.write();
+        defer tx.deinit();
+        _ = try model.createUser(&tx, .{ .id = 1, .name = "accounting-benchmark", .created_at = 1 });
+        _ = try model.Torrents.insert(&tx, .{
+            .id = 1,
+            .info_hash = @splat(0),
+            .size_bytes = 1,
+            .access = .private,
+            .created_at = 1,
+            .updated_at = 1,
+        });
+        try tx.commit();
+    }
 
     var tasks: std.Io.Group = .init;
     try tasks.concurrent(init.io, zt.accounting_pipeline.Pipeline.run, .{
@@ -119,9 +122,9 @@ pub fn main(init: std.process.Init) !void {
         \\commits: {d} batches, {d:.1} observations/batch
         \\commit latency bucket upper bounds: p50={d} us, p95={d} us, p99={d} us
         \\queue saturation retries: {d}
-        \\WAL: {d} bytes after shutdown, {d} checkpoints, {d} checkpoint failures
+        \\unsynced: {d} bytes after shutdown, {d} syncs, {d} sync failures
         \\database: {d} bytes
-        \\scope: queue, reducer, ledger/aggregate SQLite transactions, WAL, and durable drain; excludes network parsing, TLS, and in-memory swarm lookup
+        \\scope: queue, reducer, ledger/aggregate libmdbx transactions and durable drain; excludes network parsing, TLS, and in-memory swarm lookup
         \\
     , .{
         options.operations,
@@ -238,12 +241,10 @@ fn makeObservation(
 fn cleanup(
     io: std.Io,
     database_path: []const u8,
-    wal_path: []const u8,
-    shm_path: []const u8,
+    lock_path: []const u8,
 ) void {
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteFile(io, shm_path) catch {};
-    cwd.deleteFile(io, wal_path) catch {};
+    cwd.deleteFile(io, lock_path) catch {};
     cwd.deleteFile(io, database_path) catch {};
 }
 

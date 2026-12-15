@@ -1,6 +1,8 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const control_store = @import("../storage/control_store.zig");
+const model = control_store.model;
+const Tx = control_store.Tx;
 
 pub const UserState = enum {
     enabled,
@@ -114,18 +116,22 @@ pub const Snapshot = struct {
     ) !Snapshot {
         var result: Snapshot = .{ .allocator = allocator };
         errdefer result.deinit();
-        try result.loadDefaultLimits(store);
-        try result.loadUsers(store);
-        try result.loadUserGroups(store);
-        try result.loadUserLimits(store);
-        try result.loadCredentials(store, now);
-        try result.loadTorrents(store);
-        try result.loadTorrentGroups(store);
-        try result.loadSettings(store);
-        try result.loadBans(store, now);
-        try result.loadClientRules(store, now);
-        try result.loadEnforcement(store, now);
-        try result.loadHeuristicResponses(store, now);
+        // One read snapshot: the cache generation is self-consistent and
+        // never blocks (or is blocked by) the writer.
+        var tx = try store.read();
+        defer tx.deinit();
+        try result.loadDefaultLimits(&tx);
+        try result.loadUsers(&tx);
+        try result.loadUserGroups(&tx);
+        try result.loadUserLimits(&tx);
+        try result.loadCredentials(&tx, now);
+        try result.loadTorrents(&tx);
+        try result.loadTorrentGroups(&tx);
+        try result.loadSettings(&tx);
+        try result.loadBans(&tx, now);
+        try result.loadClientRules(&tx, now);
+        try result.loadEnforcement(&tx, now);
+        try result.loadHeuristicResponses(&tx, now);
         return result;
     }
 
@@ -151,79 +157,55 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 
-    fn loadUsers(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT id, state FROM users WHERE state <> 'deleted';",
-        );
-        defer query.finalize();
-        while (try query.step() == .row) {
-            const id: u64 = @intCast(query.columnInt(0));
-            const state = try parseEnum(UserState, try query.columnText(1));
-            try self.users.put(self.allocator, id, .{ .state = state });
+    fn loadUsers(self: *Snapshot, tx: *Tx) !void {
+        var rows = try model.Users.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |user| {
+            const state: UserState = switch (user.state) {
+                .deleted => continue,
+                .enabled => .enabled,
+                .disabled => .disabled,
+                .banned => .banned,
+            };
+            try self.users.put(self.allocator, try unsigned(user.id), .{ .state = state });
         }
     }
 
-    fn loadDefaultLimits(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT max_sessions,max_leech_torrents,max_seed_torrents," ++
-                "max_sessions_per_torrent,max_source_prefixes," ++
-                "requests_per_second,request_burst," ++
-                "minimum_announce_interval_seconds,generation " ++
-                "FROM limit_policies WHERE id=1;",
-        );
-        defer query.finalize();
-        if (try query.step() != .row) return error.LimitPolicyMissing;
-        self.default_limits = try limitsFromColumns(&query, 0);
-        self.generation = @max(
-            self.generation,
-            @as(u64, @intCast(query.columnInt(8))),
-        );
+    fn loadDefaultLimits(self: *Snapshot, tx: *Tx) !void {
+        const policy = try model.LimitPolicies.get(tx, .{@as(i64, 1)}) orelse
+            return error.LimitPolicyMissing;
+        const result: PrincipalLimits = .{
+            .max_sessions = try limitValue(policy.max_sessions),
+            .max_leech_torrents = try limitValue(policy.max_leech_torrents),
+            .max_seed_torrents = try limitValue(policy.max_seed_torrents),
+            .max_sessions_per_torrent = try limitValue(policy.max_sessions_per_torrent),
+            .max_source_prefixes = try limitValue(policy.max_source_prefixes),
+            .requests_per_second = try limitValue(policy.requests_per_second),
+            .request_burst = try limitValue(policy.request_burst),
+            .minimum_announce_interval_seconds = try limitValue(policy.minimum_announce_interval_seconds),
+        };
+        try validateLimits(result);
+        self.default_limits = result;
+        self.generation = @max(self.generation, try unsigned(policy.generation));
     }
 
-    fn loadUserLimits(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT user_id,max_sessions,max_leech_torrents," ++
-                "max_seed_torrents,max_sessions_per_torrent," ++
-                "max_source_prefixes,requests_per_second,request_burst," ++
-                "minimum_announce_interval_seconds " ++
-                "FROM user_limit_overrides;",
-        );
-        defer query.finalize();
-        while (try query.step() == .row) {
-            const user_id: u64 = @intCast(query.columnInt(0));
+    fn loadUserLimits(self: *Snapshot, tx: *Tx) !void {
+        var rows = try model.UserLimitOverrides.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |row| {
+            const user_id = try unsigned(row.user_id);
             if (!self.users.contains(user_id))
                 return error.InvalidLimitOverride;
             var limits = self.default_limits;
-            if (!query.columnIsNull(1))
-                limits.max_sessions = try limitColumn(&query, 1);
-            if (!query.columnIsNull(2))
-                limits.max_leech_torrents = try limitColumn(&query, 2);
-            if (!query.columnIsNull(3))
-                limits.max_seed_torrents = try limitColumn(&query, 3);
-            if (!query.columnIsNull(4))
-                limits.max_sessions_per_torrent =
-                    try limitColumn(&query, 4);
-            if (!query.columnIsNull(5))
-                limits.max_source_prefixes = try limitColumn(&query, 5);
-            if (!query.columnIsNull(6))
-                limits.requests_per_second = try limitColumn(&query, 6);
-            if (!query.columnIsNull(7))
-                limits.request_burst = try limitColumn(&query, 7);
-            if (!query.columnIsNull(8))
-                limits.minimum_announce_interval_seconds =
-                    try limitColumn(&query, 8);
+            if (row.max_sessions) |v| limits.max_sessions = try limitValue(v);
+            if (row.max_leech_torrents) |v| limits.max_leech_torrents = try limitValue(v);
+            if (row.max_seed_torrents) |v| limits.max_seed_torrents = try limitValue(v);
+            if (row.max_sessions_per_torrent) |v| limits.max_sessions_per_torrent = try limitValue(v);
+            if (row.max_source_prefixes) |v| limits.max_source_prefixes = try limitValue(v);
+            if (row.requests_per_second) |v| limits.requests_per_second = try limitValue(v);
+            if (row.request_burst) |v| limits.request_burst = try limitValue(v);
+            if (row.minimum_announce_interval_seconds) |v|
+                limits.minimum_announce_interval_seconds = try limitValue(v);
             try validateLimits(limits);
             try self.user_limits.put(self.allocator, user_id, limits);
         }
@@ -233,272 +215,178 @@ pub const Snapshot = struct {
         return self.user_limits.get(user_id) orelse self.default_limits;
     }
 
-    fn loadUserGroups(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT ug.user_id, g.hot_slot " ++
-                "FROM user_groups ug JOIN tracker_groups g ON g.id=ug.group_id " ++
-                "WHERE g.enabled=1 AND g.hot_slot IS NOT NULL;",
-        );
-        defer query.finalize();
-        while (try query.step() == .row) {
-            const id: u64 = @intCast(query.columnInt(0));
-            const slot: u6 = @intCast(query.columnInt(1));
-            if (self.users.getPtr(id)) |user| {
+    fn hotSlot(tx: *Tx, group_id: i64) !?u6 {
+        const group = try model.Groups.get(tx, .{group_id}) orelse return null;
+        if (!group.enabled) return null;
+        const slot = group.hot_slot orelse return null;
+        return std.math.cast(u6, slot) orelse error.InvalidGroupSlot;
+    }
+
+    fn loadUserGroups(self: *Snapshot, tx: *Tx) !void {
+        var rows = try model.UserGroups.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |membership| {
+            const slot = try hotSlot(tx, membership.group_id) orelse continue;
+            if (self.users.getPtr(try unsigned(membership.user_id))) |user| {
                 user.groups |= @as(u64, 1) << slot;
             }
         }
     }
 
-    fn loadCredentials(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-        now: i64,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT c.digest, c.id, c.user_id, c.scope,c.expires_at " ++
-                "FROM tracker_credentials c JOIN users u ON u.id=c.user_id " ++
-                "WHERE u.state='enabled' AND c.not_before<=?1 " ++
-                "AND (c.expires_at IS NULL OR c.expires_at>?1) " ++
-                "AND c.revoked_at IS NULL;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, now);
-        while (try query.step() == .row) {
-            const bytes = try query.columnBlob(0);
-            if (bytes.len != 32) return error.InvalidCredentialDigest;
-            const digest: [32]u8 = bytes[0..32].*;
-            try self.credentials.put(self.allocator, digest, .{
-                .id = @intCast(query.columnInt(1)),
-                .user_id = @intCast(query.columnInt(2)),
-                .scope = try parseEnum(
-                    CredentialScope,
-                    try query.columnText(3),
-                ),
+    fn loadCredentials(self: *Snapshot, tx: *Tx, now: i64) !void {
+        var rows = try model.Credentials.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |credential| {
+            if (credential.not_before > now or credential.revoked_at != null) continue;
+            if (credential.expires_at) |expires| if (expires <= now) continue;
+            const user = try model.Users.get(tx, .{credential.user_id}) orelse
+                return error.InvalidCredentialOwner;
+            if (user.state != .enabled) continue;
+            try self.credentials.put(self.allocator, credential.digest, .{
+                .id = try unsigned(credential.id),
+                .user_id = try unsigned(credential.user_id),
+                .scope = switch (credential.scope) {
+                    .http_tracker => .http_tracker,
+                    .udp_tracker => .udp_tracker,
+                    .legacy_shared => .legacy_shared,
+                },
             });
-            if (!query.columnIsNull(4))
-                self.noteExpiration(query.columnInt(4));
+            if (credential.expires_at) |expires| self.noteExpiration(expires);
         }
     }
 
-    fn loadTorrents(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT id, info_hash, access, enabled, completed_total, " ++
-                "upload_multiplier_bp, download_multiplier_bp FROM torrents;",
-        );
-        defer query.finalize();
-        while (try query.step() == .row) {
-            const bytes = try query.columnBlob(1);
-            if (bytes.len != 20) return error.InvalidInfoHash;
-            const hash: types.InfoHash = bytes[0..20].*;
-            const enabled = query.columnInt(3) == 1;
-            try self.torrents.put(self.allocator, hash, .{
-                .id = @intCast(query.columnInt(0)),
-                .access = if (enabled)
-                    try parseEnum(types.Access, try query.columnText(2))
-                else
-                    .denied,
-                .completed = @intCast(query.columnInt(4)),
-                .upload_multiplier_bp = @intCast(query.columnInt(5)),
-                .download_multiplier_bp = @intCast(query.columnInt(6)),
+    fn loadTorrents(self: *Snapshot, tx: *Tx) !void {
+        var rows = try model.Torrents.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |torrent| {
+            try self.torrents.put(self.allocator, torrent.info_hash, .{
+                .id = try unsigned(torrent.id),
+                .access = if (!torrent.enabled) .denied else switch (torrent.access) {
+                    .public => .public,
+                    .private => .private,
+                },
+                .completed = try unsigned(torrent.completed_total),
+                .upload_multiplier_bp = std.math.cast(u32, torrent.upload_multiplier_bp) orelse
+                    return error.InvalidMultiplier,
+                .download_multiplier_bp = std.math.cast(u32, torrent.download_multiplier_bp) orelse
+                    return error.InvalidMultiplier,
             });
         }
     }
 
-    fn loadTorrentGroups(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT t.info_hash, g.hot_slot " ++
-                "FROM torrent_groups tg " ++
-                "JOIN torrents t ON t.id=tg.torrent_id " ++
-                "JOIN tracker_groups g ON g.id=tg.group_id " ++
-                "WHERE g.enabled=1 AND g.hot_slot IS NOT NULL;",
-        );
-        defer query.finalize();
-        while (try query.step() == .row) {
-            const bytes = try query.columnBlob(0);
-            if (bytes.len != 20) return error.InvalidInfoHash;
-            const hash: types.InfoHash = bytes[0..20].*;
-            const slot: u6 = @intCast(query.columnInt(1));
-            if (self.torrents.getPtr(hash)) |torrent| {
-                torrent.groups |= @as(u64, 1) << slot;
+    fn loadTorrentGroups(self: *Snapshot, tx: *Tx) !void {
+        var rows = try model.TorrentGroups.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |membership| {
+            const slot = try hotSlot(tx, membership.group_id) orelse continue;
+            const torrent = try model.Torrents.get(tx, .{membership.torrent_id}) orelse continue;
+            if (self.torrents.getPtr(torrent.info_hash)) |entry| {
+                entry.groups |= @as(u64, 1) << slot;
             }
         }
     }
 
-    fn loadSettings(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT key, value, generation FROM settings;",
-        );
-        defer query.finalize();
-        while (try query.step() == .row) {
-            const key = try self.allocator.dupe(u8, try query.columnText(0));
+    fn loadSettings(self: *Snapshot, tx: *Tx) !void {
+        var rows = try model.Settings.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |setting| {
+            const key = try self.allocator.dupe(u8, setting.key);
             errdefer self.allocator.free(key);
-            const value = try self.allocator.dupe(u8, try query.columnText(1));
+            const value = try self.allocator.dupe(u8, setting.value);
             errdefer self.allocator.free(value);
             try self.settings.put(self.allocator, key, value);
-            self.generation = @max(
-                self.generation,
-                @as(u64, @intCast(query.columnInt(2))),
-            );
+            self.generation = @max(self.generation, try unsigned(setting.generation));
         }
     }
 
-    fn loadBans(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-        now: i64,
-    ) !void {
+    fn active(starts_at: i64, expires_at: ?i64, now: i64) bool {
+        if (starts_at > now) return false;
+        if (expires_at) |expires| return expires > now;
+        return true;
+    }
+
+    fn loadBans(self: *Snapshot, tx: *Tx, now: i64) !void {
         var list: std.ArrayList(Ban) = .empty;
         defer list.deinit(self.allocator);
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT subject_type, subject_value, starts_at, expires_at " ++
-                "FROM bans WHERE enabled=1 AND starts_at<=?1 " ++
-                "AND (expires_at IS NULL OR expires_at>?1);",
-        );
-        defer query.finalize();
-        try query.bindInt(1, now);
-        while (try query.step() == .row) {
-            const subject = try self.allocator.dupe(
-                u8,
-                try query.columnBlob(1),
-            );
+        errdefer for (list.items) |ban| self.allocator.free(ban.subject_value);
+        var rows = try model.Bans.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |ban| {
+            if (!ban.enabled or !active(ban.starts_at, ban.expires_at, now)) continue;
+            const subject = try self.allocator.dupe(u8, ban.subject_value);
             errdefer self.allocator.free(subject);
             try list.append(self.allocator, .{
-                .subject_type = try parseEnum(
-                    Ban.SubjectType,
-                    try query.columnText(0),
-                ),
+                .subject_type = switch (ban.subject_type) {
+                    inline else => |tag| @field(Ban.SubjectType, @tagName(tag)),
+                },
                 .subject_value = subject,
-                .starts_at = query.columnInt(2),
-                .expires_at = if (query.columnIsNull(3))
-                    null
-                else
-                    query.columnInt(3),
+                .starts_at = ban.starts_at,
+                .expires_at = ban.expires_at,
             });
-            if (!query.columnIsNull(3))
-                self.noteExpiration(query.columnInt(3));
+            if (ban.expires_at) |expires| self.noteExpiration(expires);
         }
         self.bans = try list.toOwnedSlice(self.allocator);
     }
 
-    fn loadClientRules(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-        now: i64,
-    ) !void {
+    fn loadClientRules(self: *Snapshot, tx: *Tx, now: i64) !void {
         var list: std.ArrayList(ClientRule) = .empty;
         defer list.deinit(self.allocator);
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT action, peer_id_prefix, user_agent_pattern, " ++
-                "starts_at, expires_at FROM client_rules " ++
-                "WHERE starts_at<=?1 AND (expires_at IS NULL OR expires_at>?1);",
-        );
-        defer query.finalize();
-        try query.bindInt(1, now);
-        while (try query.step() == .row) {
-            const peer_id_prefix = if (query.columnIsNull(1))
-                null
+        errdefer for (list.items) |rule| {
+            if (rule.peer_id_prefix) |value| self.allocator.free(value);
+            if (rule.user_agent_pattern) |value| self.allocator.free(value);
+        };
+        var rows = try model.ClientRules.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |rule| {
+            if (!active(rule.starts_at, rule.expires_at, now)) continue;
+            const peer_id_prefix = if (rule.peer_id_prefix) |value|
+                try self.allocator.dupe(u8, value)
             else
-                try self.allocator.dupe(u8, try query.columnBlob(1));
+                null;
             errdefer if (peer_id_prefix) |value| self.allocator.free(value);
-            const user_agent_pattern = if (query.columnIsNull(2))
-                null
+            const user_agent_pattern = if (rule.user_agent_pattern) |value|
+                try self.allocator.dupe(u8, value)
             else
-                try self.allocator.dupe(u8, try query.columnText(2));
+                null;
             errdefer if (user_agent_pattern) |value| self.allocator.free(value);
             try list.append(self.allocator, .{
-                .action = try parseEnum(
-                    ClientRule.Action,
-                    try query.columnText(0),
-                ),
+                .action = switch (rule.action) {
+                    inline else => |tag| @field(ClientRule.Action, @tagName(tag)),
+                },
                 .peer_id_prefix = peer_id_prefix,
                 .user_agent_pattern = user_agent_pattern,
-                .starts_at = query.columnInt(3),
-                .expires_at = if (query.columnIsNull(4))
-                    null
-                else
-                    query.columnInt(4),
+                .starts_at = rule.starts_at,
+                .expires_at = rule.expires_at,
             });
-            if (!query.columnIsNull(4))
-                self.noteExpiration(query.columnInt(4));
+            if (rule.expires_at) |expires| self.noteExpiration(expires);
         }
         self.client_rules = try list.toOwnedSlice(self.allocator);
     }
 
-    fn loadEnforcement(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-        now: i64,
-    ) !void {
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT user_id, action, expires_at FROM enforcement_actions " ++
-                "WHERE starts_at<=?1 AND (expires_at IS NULL OR expires_at>?1) " ++
-                "AND cleared_at IS NULL;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, now);
-        while (try query.step() == .row) {
-            const user_id: u64 = @intCast(query.columnInt(0));
-            const action = try query.columnText(1);
-            const entry = try self.enforcement.getOrPut(
-                self.allocator,
-                user_id,
-            );
+    fn loadEnforcement(self: *Snapshot, tx: *Tx, now: i64) !void {
+        var rows = try model.EnforcementActions.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |action| {
+            if (action.cleared_at != null or !active(action.starts_at, action.expires_at, now)) continue;
+            const entry = try self.enforcement.getOrPut(self.allocator, try unsigned(action.user_id));
             if (!entry.found_existing) entry.value_ptr.* = .{};
-            if (std.mem.eql(u8, action, "warn"))
-                entry.value_ptr.warn = true
-            else if (std.mem.eql(u8, action, "restrict_leech"))
-                entry.value_ptr.restrict_leech = true
-            else if (std.mem.eql(u8, action, "throttle"))
-                entry.value_ptr.throttle = true
-            else if (std.mem.eql(u8, action, "suspend"))
-                entry.value_ptr.@"suspend" = true
-            else if (std.mem.eql(u8, action, "ban"))
-                entry.value_ptr.ban = true
-            else
-                return error.InvalidEnforcementAction;
-            if (!query.columnIsNull(2))
-                self.noteExpiration(query.columnInt(2));
+            switch (action.action) {
+                .warn => entry.value_ptr.warn = true,
+                .restrict_leech => entry.value_ptr.restrict_leech = true,
+                .throttle => entry.value_ptr.throttle = true,
+                .@"suspend" => entry.value_ptr.@"suspend" = true,
+                .ban => entry.value_ptr.ban = true,
+            }
+            if (action.expires_at) |expires| self.noteExpiration(expires);
         }
     }
 
-    fn loadHeuristicResponses(
-        self: *Snapshot,
-        store: *control_store.ControlStore,
-        now: i64,
-    ) !void {
-        var policy_query = try store.database.prepare(
-            self.allocator,
-            "SELECT enabled,throttle_requests_per_second," ++
-                "throttle_request_burst," ++
-                "throttle_minimum_interval_seconds " ++
-                "FROM anomaly_response_policies WHERE id=1;",
-        );
-        defer policy_query.finalize();
-        if (try policy_query.step() != .row)
+    fn loadHeuristicResponses(self: *Snapshot, tx: *Tx, now: i64) !void {
+        const policy = try model.ResponsePolicies.get(tx, .{@as(i64, 1)}) orelse
             return error.HeuristicPolicyNotFound;
-        const requests = policy_query.columnInt(1);
-        const burst = policy_query.columnInt(2);
-        const interval = policy_query.columnInt(3);
+        const requests = policy.throttle_requests_per_second;
+        const burst = policy.throttle_request_burst;
+        const interval = policy.throttle_minimum_interval_seconds;
         if (requests <= 0 or requests > 1_000_000 or
             burst < requests or burst > 1_000_000 or
             interval <= 0 or interval > 86_400)
@@ -508,30 +396,16 @@ pub const Snapshot = struct {
             .request_burst = @intCast(burst),
             .minimum_announce_interval_seconds = @intCast(interval),
         };
-        if (policy_query.columnInt(0) == 0) return;
+        if (!policy.enabled) return;
 
-        var query = try store.database.prepare(
-            self.allocator,
-            "SELECT user_id,level,expires_at FROM heuristic_responses " ++
-                "WHERE level<>'observe' AND expires_at>?1;",
-        );
-        defer query.finalize();
-        try query.bindInt(1, now);
-        while (try query.step() == .row) {
-            const level = std.meta.stringToEnum(
-                enum {
-                    warn,
-                    throttle,
-                    hold_credit,
-                    quarantine,
-                    restrict_leech,
-                },
-                try query.columnText(1),
-            ) orelse return error.InvalidHeuristicResponse;
-            const entry = try self.enforcement.getOrPut(
-                self.allocator,
-                @intCast(query.columnInt(0)),
-            );
+        var rows = try model.HeuristicResponses.scan(tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |response| {
+            if (response.level == .observe) continue;
+            const expires = response.expires_at orelse continue;
+            if (expires <= now) continue;
+            const level = response.level;
+            const entry = try self.enforcement.getOrPut(self.allocator, try unsigned(response.user_id));
             if (!entry.found_existing) entry.value_ptr.* = .{};
             entry.value_ptr.warn = true;
             if (level != .warn) entry.value_ptr.throttle = true;
@@ -542,7 +416,7 @@ pub const Snapshot = struct {
                 entry.value_ptr.quarantine = true;
             if (level == .restrict_leech)
                 entry.value_ptr.restrict_leech = true;
-            self.noteExpiration(query.columnInt(2));
+            self.noteExpiration(expires);
         }
     }
 
@@ -553,36 +427,12 @@ pub const Snapshot = struct {
     }
 };
 
-fn parseEnum(comptime T: type, value: []const u8) !T {
-    return std.meta.stringToEnum(T, value) orelse error.InvalidDatabaseEnum;
+fn unsigned(value: i64) !u64 {
+    return std.math.cast(u64, value) orelse error.InvalidStoredValue;
 }
 
-fn limitColumn(query: *const control_store.Statement, column: c_int) !u32 {
-    const value = query.columnInt(column);
-    if (value < 0 or value > std.math.maxInt(u32))
-        return error.InvalidLimitPolicy;
-    return @intCast(value);
-}
-
-fn limitsFromColumns(
-    query: *const control_store.Statement,
-    first: c_int,
-) !PrincipalLimits {
-    const result: PrincipalLimits = .{
-        .max_sessions = try limitColumn(query, first),
-        .max_leech_torrents = try limitColumn(query, first + 1),
-        .max_seed_torrents = try limitColumn(query, first + 2),
-        .max_sessions_per_torrent = try limitColumn(query, first + 3),
-        .max_source_prefixes = try limitColumn(query, first + 4),
-        .requests_per_second = try limitColumn(query, first + 5),
-        .request_burst = try limitColumn(query, first + 6),
-        .minimum_announce_interval_seconds = try limitColumn(
-            query,
-            first + 7,
-        ),
-    };
-    try validateLimits(result);
-    return result;
+fn limitValue(value: i64) !u32 {
+    return std.math.cast(u32, value) orelse error.InvalidLimitPolicy;
 }
 
 fn validateLimits(limits: PrincipalLimits) !void {
@@ -600,51 +450,89 @@ fn validateLimits(limits: PrincipalLimits) !void {
 }
 
 test "cache builder publishes one self-contained immutable generation" {
-    var store = try control_store.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    const digest_hex = "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1" ++
-        "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1";
-    const hash_hex = "B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2";
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO admins(name,created_at) VALUES('root',1);" ++
-            "INSERT INTO users(name,created_at) VALUES('alice',2);" ++
-            "INSERT INTO tracker_groups(name,hot_slot) VALUES('members',3);" ++
-            "INSERT INTO user_groups VALUES(1,1);" ++
-            "INSERT INTO tracker_credentials(" ++
-            "user_id,scope,digest,created_at,not_before" ++
-            ") VALUES(1,'http_tracker',X'" ++ digest_hex ++ "',2,2);" ++
-            "INSERT INTO torrents(" ++
-            "info_hash,size_bytes,access,created_at,updated_at" ++
-            ") VALUES(X'" ++ hash_hex ++ "',100,'private',2,2);" ++
-            "INSERT INTO torrent_groups VALUES(1,1);" ++
-            "INSERT INTO settings VALUES('ratio.default','10000',7,2,1);" ++
-            "INSERT INTO bans(" ++
-            "subject_type,subject_value,starts_at,reason,created_by,created_at" ++
-            ") VALUES('user',X'01',2,'test',1,2);" ++
-            "INSERT INTO client_rules(" ++
-            "action,peer_id_prefix,starts_at,reason" ++
-            ") VALUES('warn',X'2D5554',2,'test');" ++
-            "INSERT INTO enforcement_actions(" ++
-            "user_id,action,starts_at,source,reason,policy_generation" ++
-            ") VALUES(1,'restrict_leech',2,'policy','ratio',7);" ++
-            "UPDATE limit_policies SET max_sessions=50,generation=8;" ++
-            "INSERT INTO user_limit_overrides(" ++
-            "user_id,max_sessions,requests_per_second,request_burst" ++
-            ") VALUES(1,5,2,4);" ++
-            "UPDATE anomaly_response_policies SET enabled=1," ++
-            "throttle_requests_per_second=3,throttle_request_burst=6," ++
-            "throttle_minimum_interval_seconds=90 WHERE id=1;" ++
-            "INSERT INTO heuristic_responses(" ++
-            "user_id,level,score,starts_at,expires_at," ++
-            "policy_generation,updated_at" ++
-            ") VALUES(1,'quarantine',40,2,20,8,2);",
-    );
+    var fixture = try control_store.TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        _ = try model.Admins.insert(&tx, .{ .name = "root", .created_at = 1 });
+        _ = try model.Users.insert(&tx, .{ .name = "alice", .created_at = 2 });
+        _ = try model.Groups.insert(&tx, .{ .name = "members", .hot_slot = 3 });
+        _ = try model.UserGroups.insert(&tx, .{ .user_id = 1, .group_id = 1 });
+        _ = try model.Credentials.insert(&tx, .{
+            .user_id = 1,
+            .scope = .http_tracker,
+            .digest = @splat(0xa1),
+            .created_at = 2,
+            .not_before = 2,
+        });
+        _ = try model.Torrents.insert(&tx, .{
+            .info_hash = @splat(0xb2),
+            .size_bytes = 100,
+            .access = .private,
+            .created_at = 2,
+            .updated_at = 2,
+        });
+        _ = try model.TorrentGroups.insert(&tx, .{ .torrent_id = 1, .group_id = 1 });
+        _ = try model.Settings.insert(&tx, .{
+            .key = "ratio.default",
+            .value = "10000",
+            .generation = 7,
+            .updated_at = 2,
+            .updated_by = 1,
+        });
+        _ = try model.Bans.insert(&tx, .{
+            .subject_type = .user,
+            .subject_value = &.{1},
+            .starts_at = 2,
+            .reason = "test",
+            .created_by = 1,
+            .created_at = 2,
+        });
+        _ = try model.ClientRules.insert(&tx, .{
+            .action = .warn,
+            .peer_id_prefix = "-UT",
+            .starts_at = 2,
+            .reason = "test",
+        });
+        _ = try model.EnforcementActions.insert(&tx, .{
+            .user_id = 1,
+            .action = .restrict_leech,
+            .starts_at = 2,
+            .source = .policy,
+            .reason = "ratio",
+            .policy_generation = 7,
+        });
+        var limits = (try model.LimitPolicies.get(&tx, .{@as(i64, 1)})).?;
+        limits.max_sessions = 50;
+        limits.generation = 8;
+        try model.LimitPolicies.update(&tx, limits);
+        _ = try model.UserLimitOverrides.insert(&tx, .{
+            .user_id = 1,
+            .max_sessions = 5,
+            .requests_per_second = 2,
+            .request_burst = 4,
+        });
+        var response = (try model.ResponsePolicies.get(&tx, .{@as(i64, 1)})).?;
+        response.enabled = true;
+        response.throttle_requests_per_second = 3;
+        response.throttle_request_burst = 6;
+        response.throttle_minimum_interval_seconds = 90;
+        try model.ResponsePolicies.update(&tx, response);
+        _ = try model.HeuristicResponses.insert(&tx, .{
+            .user_id = 1,
+            .level = .quarantine,
+            .score = 40,
+            .starts_at = 2,
+            .expires_at = 20,
+            .policy_generation = 8,
+            .updated_at = 2,
+        });
+        try tx.commit();
+    }
 
-    var snapshot = try Snapshot.build(std.testing.allocator, &store, 10);
+    var snapshot = try Snapshot.build(std.testing.allocator, store, 10);
     defer snapshot.deinit();
     try std.testing.expectEqual(@as(u64, 8), snapshot.generation);
     try std.testing.expectEqual(@as(usize, 1), snapshot.users.count());

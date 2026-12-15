@@ -1,0 +1,339 @@
+# Storage
+
+ZOpenTracker keeps all durable control-plane and accounting state in
+[libmdbx](https://sourcecraft.dev/dqdkfa/libmdbx) 0.14.4. libmdbx is an
+embedded, memory-mapped, copy-on-write B+tree with MVCC. It replaced SQLite
+3.55 in December 2026. This page covers why it was chosen, the on-disk layout,
+the invariants the Zig code enforces, recovery and migration, and how the
+vendored source is pinned.
+
+**Upgrading from SQLite.** Before 1.0 there is no import path. Stores written
+by the SQLite builds (`zopentracker.db` with `-wal`/`-shm` files) are not
+readable by this build. Re-initialise the data directory with `init`, then
+recreate administrators, users and policy through the management API. The
+tracker checks for the SQLite header before libmdbx opens the file and
+refuses it with `LegacySqliteDatabase`. The file is not modified and no lock
+file is created next to it.
+
+## Decision
+
+The store needs:
+
+- one writer (the accounting pipeline and management mutations share it) and
+  many concurrent readers (snapshot builds, list endpoints);
+- crash-safe, atomic multi-row transactions with no recovery step at startup;
+- consistent online backups;
+- a small, portable C footprint (Linux glibc and musl, Windows, aarch64)
+  with no runtime services, threads or background compaction;
+- a permissive licence and a source tree that can be pinned and verified
+  offline.
+
+SQL was not a requirement. Every query in the old code was a fixed, known
+access path, so a typed key/value layer in Zig with explicit indexes replaces
+the schema, triggers and planner.
+
+| Engine (version) | Model | Concurrency | Footprint in tracker | Licence | Verdict |
+| --- | --- | --- | ---: | --- | --- |
+| **libmdbx 0.14.4** | mmap CoW B+tree, MVCC | 1 writer, wait-free readers, multi-process | ~358 KB `.text` (`-Os`, x86_64) | Apache-2.0 | **Chosen** |
+| SQLite 3.55.0 (previous) | B-tree + WAL, SQL | 1 writer, WAL readers | ~700 KB (36% of the binary) | Public domain | Replaced: size, SQL layer unused beyond fixed queries, busy-timeout tuning |
+| LMDB 1.0.x | mmap CoW B+tree | 1 writer, readers | ~100 KB | OpenLDAP | 1.0 breaks the 0.9 file format; open downstream breakage ([FreeBSD 296530](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=296530), [Postfix/FreeBSD 296531](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=296531)); no auto-growing geometry, no online compacting copy with checks |
+| Turso v0.8.4 / libSQL | SQLite-compatible rewrite in Rust | MVCC experimental | ~+10.7 MB (Rust static lib) | MIT | Passed 197/200 of our SQL tests, but MVCC is not production-ready and the size is 15x SQLite |
+| RocksDB v11.14.0 | LSM | Many writers, background compaction | several MB, C++ runtime | Apache-2.0 / GPLv2 | Background threads and compaction tuning are wrong for a small control store |
+| LevelDB 1.23 | LSM | 1 process | ~300 KB, C++ | BSD-3 | Unmaintained feature-wise; C++ runtime; compaction threads |
+| TidesDB v10.2.2 | LSM in C | Multi-writer | ~200 KB | MPL-2.0 | Young format, frequent major versions |
+| WiredTiger | B-tree/LSM | Many | large | GPL-2/3 | Licence |
+| DuckDB v2.0.1 | Columnar OLAP | Single writer | ~20 MB+ | MIT | Analytical engine; wrong workload |
+| SurrealDB v4.0.2 | Multi-model server | n/a | very large | BSL 1.1 | Licence and size |
+| redb 5.0.1, fjall 3.1.13, sled 0.34.7 | Rust B-tree / LSM / Bw-tree | — | Rust toolchain | MIT/Apache | Would add a Rust toolchain to a Zig build; sled is effectively unmaintained |
+| TigerBeetle | Financial ledger DB (Zig) | Replicated cluster | separate service | Apache-2.0 | Service, fixed schema; not embeddable as a library |
+| ObjectBox | Object store | — | closed core | proprietary core | Licence |
+
+Sources: project release pages and changelogs for each version listed,
+the libmdbx [README](https://sourcecraft.dev/dqdkfa/libmdbx) and
+[API docs](https://libmdbx.dqdkfa.ru), the
+[SQLite file format](https://sqlite.org/fileformat2.html) and
+[WAL](https://sqlite.org/wal.html) documents, the
+[LMDB 1.0 announcement](https://www.openldap.org/lists/openldap-announce/),
+and the FreeBSD bug tracker entries linked above. Footprint figures for
+libmdbx and SQLite were measured in this repository (see
+[Binary size](binary-size.md)); Turso was measured by building it against our
+test suite.
+
+### Wider survey (2025–2026)
+
+- **Zig-native engines.** Several hobby and research B-tree and LSM stores
+  are written in Zig. None had a stable on-disk format, crash-recovery
+  testing or a Windows port when this was evaluated, so all were rejected as
+  experimental. "Nemo" could not be identified as a published engine.
+- **FrankenSQLite, PowDB and similar SQLite rewrites** are early-stage; none
+  offered a stable release with crash-consistency testing.
+- **Log-structured and io_uring designs.** An append-only log with an
+  in-memory index (Bitcask style) would fit the accounting ledger but needs
+  compaction and a startup index rebuild. io_uring-based engines are
+  Linux-only; the tracker also runs on Windows.
+- **libSQL** (the Turso fork of SQLite) keeps SQLite's size and adds
+  replication features the tracker does not use.
+
+### Why libmdbx
+
+- No recovery step: the file is always a consistent B-tree. A crash loses at
+  most uncommitted transactions; durable commits survive power loss.
+- Readers never block the writer and never block each other. List endpoints
+  and snapshot builds run against an MVCC snapshot.
+- Geometry grows and shrinks automatically within bounds, so no
+  administrator sizing is needed.
+- `mdbx_env_copy` gives a consistent, compacted online backup.
+- A single amalgamated C file with no threads or global constructors. It
+  builds unmodified with `zig cc` for every target the tracker ships.
+- It saved 348–406 KB per binary and the accounting pipeline is about 4.7x
+  faster (numbers below).
+
+Trade-offs accepted:
+
+- One writer. Writes from the management API and the accounting pipeline
+  serialise. The pipeline uses a bounded wait (see "Writer contention").
+- The data file is pre-allocated in 16 MiB growth steps, so a small store
+  occupies more disk than SQLite did (about 48 MiB after 100,000 ledger rows,
+  versus 11 MiB).
+- The upstream author distributes primary sources outside GitHub only
+  (see "Supply chain").
+
+## Measurements
+
+Binary size, stripped, `-Doptimize=small -Dtls-backend=mbedtls
+-Dhttp3=false`, same tree before and after:
+
+| Target | SQLite | libmdbx | Saved |
+| --- | ---: | ---: | ---: |
+| x86_64-linux | 1,842,472 | 1,494,312 | 348,160 (18.9%) |
+| aarch64-linux | 1,730,096 | 1,323,840 | 406,256 (23.5%) |
+| x86_64-windows | 2,241,024 | 1,854,464 | 386,560 (17.2%) |
+
+Accounting pipeline throughput, `zig build bench-accounting` (ReleaseFast,
+100,000 observations over 1,024 sessions, 4,000 observations per batch,
+durable commit per batch, one x86_64 Linux machine, three alternating runs):
+
+| Store | Admission (obs/s) | Durable (obs/s) | Commit latency p50 / p99 | File after run |
+| --- | ---: | ---: | --- | ---: |
+| SQLite 3.55, WAL | 39,306 – 39,426 | 37,039 – 37,136 | ≤131 ms / ≤131 ms | 11,669,504 |
+| libmdbx 0.14.4 | 183,433 – 186,120 | 173,108 – 175,522 | ≤33 ms / ≤33 ms | 50,331,648 |
+
+The benchmark covers the queue, reducer, ledger and aggregate writes and the
+durable drain. It excludes networking and TLS.
+
+## Layout
+
+One file, `zopentracker.db` in the data directory, opened with
+`MDBX_NOSUBDIR`. libmdbx keeps its reader table in `zopentracker.db-lck`
+next to it. The lock file holds no data and is recreated if deleted while no
+process has the store open.
+
+Environment flags: `MDBX_NOSUBDIR | MDBX_NOSTICKYTHREADS | MDBX_LIFORECLAIM`.
+Commits are durable (`fsync`) by default. Geometry: upper bound 64 GiB,
+growth step 16 MiB, shrink threshold 64 MiB, 256 reader slots.
+
+Everything lives in the unnamed main map. Keys start with a two-byte,
+big-endian space id:
+
+| Key | Value |
+| --- | --- |
+| `00 00 'm'` | Magic bytes identifying a ZOpenTracker store |
+| `00 00 'v'` | Format version, u32 little-endian (currently 1) |
+| `00 00 'c'` | Creation time, i64 little-endian |
+| `space ++ 00 ++ pk` | A row |
+| `space ++ (i+1) ++ index fields [++ pk]` | Secondary index `i`; the value is the encoded primary key |
+| `00 00 's' ++ space` | Auto-id sequence for the table |
+
+Space ids are fixed in [`src/storage/model.zig`](../src/storage/model.zig).
+There are 41 tables, for example users (4), credentials (5), torrents (8),
+sessions (16), ledger (18), audit (26) and idempotency results (27).
+
+**Key encoding** ([`codec.zig`](../src/storage/codec.zig)) preserves order:
+
+- signed integers are big-endian with the sign bit flipped;
+- byte strings escape `00` as `00 FF` and end with `00 00`;
+- fixed `[N]u8` arrays (info hashes, digests) are written raw;
+- optionals are `00` for null or `01` followed by the value;
+- enums use their integer tag.
+
+**Records** are a format byte followed by little-endian fields in
+declaration order. A record that ends early takes the declared defaults for
+the missing trailing fields, so appending a field with a default needs no
+migration.
+
+## Invariants
+
+SQLite enforced these with constraints and triggers. Each is now explicit
+Zig in [`table.zig`](../src/storage/table.zig), the model, or the callers,
+and covered by tests.
+
+- **Uniqueness.** A unique index key omits the primary key, so a second row
+  with the same values collides. All unique keys are checked before
+  anything is written, so a failed insert leaves no partial index entries.
+  As in SQL, an index value containing null never collides.
+- **Partial indexes.** `indexFilter` keeps an index entry only for rows that
+  match, for example ledger rows with seed time, or score contributions
+  above zero.
+- **CHECK constraints.** Each row type's `validate` runs on every insert and
+  update (ranges, non-negative counters, all-or-none option groups).
+- **Foreign keys** are checked at the insert sites that need them: the
+  accounting writer refuses observations for missing torrents with
+  `ForeignKeyViolation`.
+- **Cascades** are explicit. Users, torrents, groups and administrators are
+  disabled rather than deleted, as before, so the old `ON DELETE CASCADE`
+  rules had no live path. The hard deletes that do have dependants handle
+  them in the same transaction. For example, pruning an anomaly also removes
+  its score contribution. Creating a user also creates its totals row
+  (`model.createUser`).
+- **Reconciliation.** `reconcileAccounting` recomputes user and per-torrent
+  totals from the ledger and manual adjustments inside one read transaction
+  and reports any difference.
+- **Integrity check.** `Store.integrityCheck` (used by `database check`)
+  verifies the format record, that every index entry points at a row whose
+  re-encoded index key matches, and that no key belongs to an unknown space.
+
+Errors keep their old HTTP mapping. Unique, duplicate and check violations
+surface as `DatabaseConstraintOrWriteFailed` (409).
+
+## Transactions and concurrency
+
+- `Store.read()` opens an MVCC snapshot. Rows decoded from it live in the
+  transaction's arena until `deinit`.
+- `Store.write()` takes the single writer slot. Commit is atomic and durable.
+  `deinit` without `commit` aborts.
+- libmdbx forbids opening the same file twice in one process. A process-wide
+  registry shares one environment between every `Store` handle for a path
+  (the service, the pipeline and the snapshot builder), with reference
+  counting.
+
+### Writer contention
+
+The writer slot is shared across processes as well as threads. Management
+mutations block until it is free. The accounting pipeline sets
+`busy_timeout` from `accounting.database_busy_timeout_milliseconds` (default
+100 ms). If another writer holds the slot longer than that, the batch fails
+with `DatabaseBusy`, the pipeline counts a commit failure and degrades
+admission, as it did with SQLite's busy timeout. The batch stays pending and
+commits once the slot is free. The Windows management integration test holds
+the slot from a second process to prove this.
+
+The `wal_checkpoint_*` accounting options are accepted for compatibility.
+The periodic "checkpoint" now calls `mdbx_env_sync`, which is a no-op with
+durable commits, and the `wal_bytes` status field reports libmdbx's unsynced
+volume, which is 0 in the default mode.
+
+## Recovery
+
+- **Crash during any write.** The transaction is lost and the previous
+  commit is intact. No recovery runs at open. `posix-storage-fault` and
+  `windows-storage-fault` kill a helper inside a write and assert the row is
+  absent.
+- **Crash during initialisation.** The file exists with no keys. A normal open
+  refuses it (`SchemaNotInitialized`). `database migrate` completes it with
+  the current format and default policy rows, but no administrator. A file
+  that has any keys but no magic is never touched.
+- **Accounting.** Recovery semantics are unchanged from the SQLite design:
+  - Every observation carries a unique `source_observation_id`, so replaying
+    a batch after a crash cannot double-count it.
+  - Sessions persist their last cumulative counters. The next announce after
+    a restart computes the delta against the durable baseline.
+  - A stopped-cleanup transition that could not be persisted is recorded as
+    an incident.
+  - The seed-time union over coverage intervals keeps overlapping sessions
+    from double-crediting.
+- **Backup.** `backup create` uses `mdbx_env_copy` with compaction for a
+  consistent copy while the tracker runs, writes to a path that must not
+  exist, and then opens the copy read-only and runs the integrity check.
+  `backup verify` repeats that check. To restore, stop the tracker and
+  replace `zopentracker.db` with the backup. Delete any stale `-lck` file.
+
+## Format versions and migration
+
+The format record is a u32 (currently `1`). On open:
+
+| Stored format | Read-only open | Writable open |
+| --- | --- | --- |
+| No magic | `SchemaNotInitialized` | `SchemaNotInitialized` (`database migrate` completes an empty file only) |
+| Older than current | `SchemaUpgradeRequired` | Upgraded in one write transaction, then opened |
+| Current | Opened | Opened |
+| Newer than current | `SchemaTooNew` | `SchemaTooNew` (fail closed) |
+
+The upgrade hook is `upgrade(tx, from)` in
+[`store.zig`](../src/storage/store.zig). It runs each `from → from + 1` step in
+order inside one transaction, then writes the new format number. A crash
+during an upgrade leaves the old format intact.
+
+Rules for changing the format:
+
+- Appending a field with a default, adding a table, or adding an index on a
+  new table needs no version bump.
+- A new index on an existing table, a changed key encoding, or a renumbered
+  enum or space needs a version bump and an upgrade step that rewrites the
+  affected keys.
+- Never reuse a space id or an enum tag.
+
+## Supply chain
+
+| Item | Value |
+| --- | --- |
+| Upstream | <https://sourcecraft.dev/dqdkfa/libmdbx> (primary), mirrors on GitFlic and <https://github.com/Mithril-mine/libmdbx> |
+| Release | `v0.14.4`, amalgamated source |
+| Tag object / commit / tree | `6dae84f6…` / `a032e40c…` / `30fe845a…` |
+| `VERSION.json` source commit | `716ce9d5ae5458fa1de44097dc6e8f80ed1e4809` |
+| Archive | `https://github.com/Mithril-mine/libmdbx/archive/refs/tags/v0.14.4.tar.gz` |
+| Archive SHA-256 | `fb53f23ae6d9ed219b09792b1687b2f48598b95cfd12afb437d9d5e953052c21` |
+| Release signing key | `F48187AAF3D97BEF93EAB607518BD10B927E8686` (signature not yet verified) |
+| Vendored files | `mdbx.c`, `mdbx.h`, `mdbx-internals.h`, `LICENSE`, `NOTICE`, `COPYRIGHT`, `VERSION.json` in `vendor/libmdbx-0.14.4` |
+
+`tools/verify_vendor.py <archives-dir>` checks the archive digest, checks
+that `VERSION.json` names the reviewed commit, and compares every vendored
+file byte for byte. It also fails if the vendor directory contains any extra
+file. Run it on every update.
+
+To update:
+
+1. Download the new tag archive from the GitHub mirror and, independently,
+   from the primary repository.
+2. Check that both trees match.
+3. Verify the signed tag with the key above.
+4. Review the upstream ChangeLog.
+5. Update the pinned values in `tools/verify_vendor.py` and this page.
+6. Run `verify_vendor.py --install` into an empty `vendor/libmdbx-<version>`.
+7. Run all storage suites (`test`, `posix-storage-fault`,
+   `posix-integration`, Windows fault tests) and the cross-builds.
+
+GitHub tag archives are generated on demand. If the archive digest ever
+changes while the tag tree hash does not, verify the tree hash instead and
+re-pin the archive digest.
+
+### The glibc shim
+
+`src/storage/c/asm/cachectl.h` is an empty header on the include path for
+`mdbx.c`. Zig's generic glibc headers ship `sys/cachectl.h`, which includes
+the MIPS-only `asm/cachectl.h`. libmdbx includes `sys/cachectl.h` when it
+detects glibc, so the build fails without the shim. The empty header lets
+the upstream source compile unmodified. It is the only C file in the tree
+besides vendored code, and it holds no code.
+
+## Design note: sharded ledger writers (not implemented)
+
+libmdbx allows one writer per environment. If the accounting ledger ever
+needs more than one core of write throughput, the planned design is:
+
+- **N ledger environments** (`ledger-0.db` … `ledger-{N-1}.db`), sharded by
+  `user_id % N`, each with its own writer thread and queue. The control
+  store keeps users, credentials, torrents, policies and audit.
+- Announce workers route observations by user to the shard's queue. Per-user
+  ordering is preserved because one user maps to one shard.
+- Each shard holds that user's sessions, ledger, snatches, per-torrent
+  totals and seed coverage, so a batch commits in one shard transaction.
+- Cross-user aggregates (torrent completion counts) become per-shard partial
+  counts, summed when read.
+- Reconciliation runs per shard. A global reconcile reads every shard under
+  separate snapshots and reports per-shard drift.
+- Backup copies each environment. A manifest records the shard count and
+  each copy's last transaction id. Restoring needs a matching shard count.
+  Resharding is an offline rewrite.
+
+At the measured ~175,000 durable observations per second on one writer, this
+is not needed now.

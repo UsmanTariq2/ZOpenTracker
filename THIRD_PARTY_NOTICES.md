@@ -1,14 +1,5 @@
 # Third-party notices
 
-## SQLite 3.55.0
-
-[`vendor/sqlite-amalgamation-3550000`](vendor/sqlite-amalgamation-3550000)
-contains the SQLite implementation and headers from the
-[official amalgamation](https://sqlite.org/2026/sqlite-amalgamation-3550000.zip).
-SQLite is in the [public domain](https://sqlite.org/copyright.html).
-
-Archive SHA3-256 `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214`.
-
 ## libmdbx 0.14.4
 
 [`vendor/libmdbx-0.14.4`](vendor/libmdbx-0.14.4) contains the amalgamated
@@ -26,6 +17,7 @@ texts when distributing a binary.
 
 Archive SHA-256 for `libmdbx-v0.14.4.tar.gz` is
 `fb53f23ae6d9ed219b09792b1687b2f48598b95cfd12afb437d9d5e953052c21`.
+See [Storage](docs/storage.md) for provenance and the update procedure.
 
 ## Mbed TLS 4.3.0 and TF-PSA-Crypto 1.3.0
 

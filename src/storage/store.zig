@@ -1,0 +1,611 @@
+//! The control-plane store: one libmdbx environment per database file,
+//! shared by every `Store` handle in the process.
+//!
+//! Readers run on MVCC snapshots and never wait for the writer; libmdbx
+//! serializes write transactions. Every commit is durable (fsync) unless the
+//! store was opened with `.durability = .safe_nosync`.
+const std = @import("std");
+const mdbx = @import("mdbx.zig");
+const table = @import("table.zig");
+const codec = @import("codec.zig");
+pub const model = @import("model.zig");
+
+pub const Tx = table.Tx;
+
+/// On-disk format version of the key spaces and record layouts.
+pub const current_format: u32 = 1;
+const magic = "zopentracker-control-store";
+
+const magic_key = [_]u8{ 0, 0, 'm' };
+const format_key = [_]u8{ 0, 0, 'v' };
+const created_key = [_]u8{ 0, 0, 'c' };
+
+pub const OpenMode = enum {
+    /// Create a new, empty store; fails if the file already holds data.
+    create,
+    /// Open an existing store read-write and upgrade its format if needed.
+    existing,
+    /// Open an existing store read-only; refuses stores that need upgrade.
+    read_only,
+};
+
+const Shared = struct {
+    path: []u8,
+    env: mdbx.Env,
+    dbi: mdbx.Dbi,
+    read_only: bool,
+    references: usize,
+    next: ?*Shared,
+};
+
+/// Process-wide registry: libmdbx forbids opening one file twice per
+/// process, so handles to the same path share one environment.
+var registry_lock: std.atomic.Value(bool) = .init(false);
+var registry: ?*Shared = null;
+
+fn lockRegistry() void {
+    while (registry_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null)
+        std.atomic.spinLoopHint();
+}
+
+fn unlockRegistry() void {
+    registry_lock.store(false, .release);
+}
+
+pub const Store = struct {
+    allocator: std.mem.Allocator,
+    shared: *Shared,
+    /// When set, `write` waits at most this long for the single writer slot
+    /// and then fails with error.DatabaseBusy instead of blocking. The
+    /// accounting pipeline uses it so a stalled writer degrades admission
+    /// instead of stalling the commit loop (docs/storage.md).
+    busy_timeout: ?BusyTimeout = null,
+
+    pub const BusyTimeout = struct {
+        io: std.Io,
+        milliseconds: u32,
+    };
+
+    pub fn initialize(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
+        var store = try acquire(allocator, path, .create);
+        errdefer store.close();
+        var tx = try store.write();
+        defer tx.deinit();
+        if (try tx.getRaw(&magic_key) != null) return error.DatabaseAlreadyInitialized;
+        var it = try tx.txn.cursor(tx.dbi);
+        defer it.close();
+        if (try it.first() != null) return error.DatabaseNotEmpty;
+        try writeInitialFormat(&tx, now);
+        try tx.commit();
+        return store;
+    }
+
+    /// Fault-injection hook for tools/storage_fault.zig: creates a store,
+    /// writes the whole initialization transaction and exits the process
+    /// with `exit_code` before committing, as a crash would.
+    pub fn crashDuringInitialization(allocator: std.mem.Allocator, path: []const u8, exit_code: u8) !noreturn {
+        var store = try acquire(allocator, path, .create);
+        var tx = try store.write();
+        try writeInitialFormat(&tx, 0);
+        std.process.exit(exit_code);
+    }
+
+    /// Explicit `database migrate`: opens an existing store writable, which
+    /// upgrades older formats (migrate-on-open). A file whose initialization
+    /// transaction never committed holds no keys at all; it is completed
+    /// here with the current format and default policy rows (no
+    /// administrator, matching the state an interrupted SQLite migration
+    /// used to leave). Any other store without the magic is refused.
+    pub fn migrate(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
+        var store = try acquire(allocator, path, .existing);
+        errdefer store.close();
+        {
+            var tx = try store.write();
+            defer tx.deinit();
+            var it = try tx.txn.cursor(tx.dbi);
+            const empty = (try it.first()) == null;
+            it.close();
+            if (empty) {
+                try writeInitialFormat(&tx, now);
+                try tx.commit();
+            }
+        }
+        try store.checkFormat(true);
+        return store;
+    }
+
+    /// Opens an existing store. Writable opens upgrade older formats in
+    /// place, in one transaction, before returning.
+    pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) !Store {
+        var store = try acquire(allocator, path, if (read_only) .read_only else .existing);
+        errdefer store.close();
+        try store.checkFormat(!read_only);
+        return store;
+    }
+
+    pub fn close(self: *Store) void {
+        lockRegistry();
+        defer unlockRegistry();
+        self.shared.references -= 1;
+        if (self.shared.references == 0) {
+            var link = &registry;
+            while (link.*) |entry| : (link = &entry.next) {
+                if (entry == self.shared) {
+                    link.* = entry.next;
+                    break;
+                }
+            }
+            self.shared.env.close();
+            std.heap.page_allocator.free(self.shared.path);
+            std.heap.page_allocator.destroy(self.shared);
+        }
+        self.* = undefined;
+    }
+
+    fn acquire(allocator: std.mem.Allocator, path: []const u8, mode: OpenMode) !Store {
+        if (path.len == 0) return error.InvalidDatabasePath;
+        lockRegistry();
+        defer unlockRegistry();
+        var cursor = registry;
+        while (cursor) |entry| : (cursor = entry.next) {
+            if (std.mem.eql(u8, entry.path, path)) {
+                if (mode == .create) return error.DatabaseAlreadyOpen;
+                if (entry.read_only and mode != .read_only) return error.DatabaseOpenReadOnly;
+                entry.references += 1;
+                return .{ .allocator = allocator, .shared = entry };
+            }
+        }
+        if (mode != .create and isLegacySqlite(path)) return error.LegacySqliteDatabase;
+        if (mode == .existing) {
+            // libmdbx creates missing files on read-write open; probe with
+            // a read-only open first so a missing store is an error.
+            var probe = mdbx.Env.open(path, .{ .read_only = true }) catch |err| switch (err) {
+                error.FileNotFound => return error.DatabaseNotFound,
+                else => return err,
+            };
+            probe.close();
+        }
+        const shared = try std.heap.page_allocator.create(Shared);
+        errdefer std.heap.page_allocator.destroy(shared);
+        shared.* = .{
+            .path = try std.heap.page_allocator.dupe(u8, path),
+            .env = undefined,
+            .dbi = 0,
+            .read_only = mode == .read_only,
+            .references = 1,
+            .next = registry,
+        };
+        errdefer std.heap.page_allocator.free(shared.path);
+        shared.env = mdbx.Env.open(path, .{
+            .read_only = mode == .read_only,
+            .create = mode == .create,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return if (mode == .create) err else error.DatabaseNotFound,
+            else => return err,
+        };
+        errdefer shared.env.close();
+        {
+            var txn = try shared.env.begin(mode == .read_only);
+            errdefer txn.abort();
+            // The unnamed main map holds every key space.
+            shared.dbi = try txn.openDbi(null, false);
+            if (mode == .read_only) txn.abort() else try txn.commit();
+        }
+        registry = shared;
+        return .{ .allocator = allocator, .shared = shared };
+    }
+
+    fn checkFormat(self: *Store, writable: bool) !void {
+        {
+            var tx = try self.read();
+            defer tx.deinit();
+            const stored_magic = try tx.getRaw(&magic_key) orelse return error.SchemaNotInitialized;
+            if (!std.mem.eql(u8, stored_magic, magic)) return error.SchemaNotInitialized;
+            const version = try readFormat(&tx);
+            if (version > current_format) return error.SchemaTooNew;
+            if (version == current_format) return;
+            if (!writable) return error.SchemaUpgradeRequired;
+        }
+        var tx = try self.write();
+        defer tx.deinit();
+        const version = try readFormat(&tx);
+        if (version < current_format) {
+            try upgrade(&tx, version);
+            try tx.commit();
+        }
+    }
+
+    pub fn read(self: *Store) !Tx {
+        return .{
+            .txn = try self.shared.env.begin(true),
+            .dbi = self.shared.dbi,
+            .arena = .init(self.allocator),
+        };
+    }
+
+    pub fn write(self: *Store) !Tx {
+        if (self.shared.read_only) return error.DatabaseReadOnly;
+        const txn = if (self.busy_timeout) |limit|
+            try self.beginWriteWithin(limit)
+        else
+            try self.shared.env.begin(false);
+        return .{
+            .txn = txn,
+            .dbi = self.shared.dbi,
+            .arena = .init(self.allocator),
+        };
+    }
+
+    fn beginWriteWithin(self: *Store, limit: BusyTimeout) !mdbx.Txn {
+        const clock: std.Io.Clock = .awake;
+        const deadline = clock.now(limit.io).addDuration(.fromMilliseconds(limit.milliseconds));
+        while (true) {
+            return self.shared.env.tryBeginWrite() catch |err| switch (err) {
+                error.Busy => {
+                    if (clock.now(limit.io).nanoseconds >= deadline.nanoseconds)
+                        return error.DatabaseBusy;
+                    limit.io.sleep(.fromMilliseconds(1), .awake) catch return error.DatabaseBusy;
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    pub fn formatVersion(self: *Store) !u32 {
+        var tx = try self.read();
+        defer tx.deinit();
+        return readFormat(&tx);
+    }
+
+    /// Kept for callers that report a schema number.
+    pub fn schemaVersion(self: *Store, allocator: std.mem.Allocator) !i64 {
+        _ = allocator;
+        return try self.formatVersion();
+    }
+
+    pub fn sync(self: *Store) !void {
+        try self.shared.env.sync();
+    }
+
+    pub fn info(self: *Store) !mdbx.Env.Info {
+        return self.shared.env.info();
+    }
+
+    /// Walks every key space: record decoding, CHECK constraints, and the
+    /// bidirectional consistency of every secondary index.
+    pub fn integrityCheck(self: *Store, allocator: std.mem.Allocator) !void {
+        _ = allocator;
+        var tx = try self.read();
+        defer tx.deinit();
+        if (try readFormat(&tx) != current_format) return error.IntegrityCheckFailed;
+        inline for (model.all_tables) |T| {
+            _ = T.verify(&tx) catch return error.IntegrityCheckFailed;
+        }
+        // Every key must belong to the meta space or a declared table.
+        var cursor = try tx.txn.cursor(tx.dbi);
+        defer cursor.close();
+        var entry = try cursor.first();
+        while (entry) |current| : (entry = try cursor.next()) {
+            if (current.key.len < 3) return error.IntegrityCheckFailed;
+            const space = std.mem.readInt(u16, current.key[0..2], .big);
+            if (space == 0) continue;
+            var known = false;
+            inline for (model.all_tables) |T| {
+                if (T.space == space) known = true;
+            }
+            if (!known) return error.IntegrityCheckFailed;
+        }
+    }
+
+    /// Consistent online copy (compacted) to a path that must not exist.
+    pub fn backupTo(self: *Store, allocator: std.mem.Allocator, destination: []const u8) !void {
+        _ = allocator;
+        if (destination.len == 0) return error.InvalidBackupPath;
+        self.shared.env.copyTo(destination, true) catch |err| switch (err) {
+            error.FileExists => return error.BackupAlreadyExists,
+            else => return error.BackupFailed,
+        };
+    }
+
+    pub fn verifyBackup(allocator: std.mem.Allocator, path: []const u8) !void {
+        var backup = try Store.open(allocator, path, true);
+        defer backup.close();
+        try backup.integrityCheck(allocator);
+    }
+
+    pub fn createFirstAdmin(
+        self: *Store,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        token_digest: [32]u8,
+        now: i64,
+    ) !i64 {
+        _ = allocator;
+        if (name.len == 0 or name.len > 128) return error.InvalidAdminName;
+        var tx = try self.write();
+        defer tx.deinit();
+        var existing = try model.Admins.scan(&tx, .{}, .{});
+        defer existing.deinit();
+        if (try existing.nextEntry() != null) return error.AdminAlreadyExists;
+        const admin = try model.Admins.insert(&tx, .{ .name = name, .created_at = now });
+        _ = try model.AdminTokens.insert(&tx, .{
+            .admin_id = admin.id,
+            .digest = token_digest,
+            .created_at = now,
+            .label = "bootstrap",
+        });
+        _ = try model.Audit.insert(&tx, .{
+            .occurred_at = now,
+            .admin_id = admin.id,
+            .operation = "admin.bootstrap",
+            .target_type = "admin",
+            .target_id = admin.id,
+            .success = true,
+            .detail_json = "{}",
+        });
+        try tx.commit();
+        return admin.id;
+    }
+};
+
+/// True when `path` starts with the SQLite header, i.e. a store written by
+/// a pre-libmdbx build. Checked before libmdbx touches the file so such a
+/// file is reported clearly and left byte-for-byte (and lock-file) intact.
+/// SQLite stores cannot be imported; see docs/storage.md.
+fn isLegacySqlite(path: []const u8) bool {
+    var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= path_buffer.len) return false;
+    @memcpy(path_buffer[0..path.len], path);
+    path_buffer[path.len] = 0;
+    const file = std.c.fopen(@ptrCast(&path_buffer), "rb") orelse return false;
+    defer _ = std.c.fclose(file);
+    var header: [16]u8 = undefined;
+    if (std.c.fread(&header, 1, header.len, file) != header.len) return false;
+    return std.mem.eql(u8, &header, "SQLite format 3\x00");
+}
+
+fn writeInitialFormat(tx: *Tx, now: i64) !void {
+    try tx.putRaw(&magic_key, magic);
+    var version: [4]u8 = undefined;
+    std.mem.writeInt(u32, &version, current_format, .little);
+    try tx.putRaw(&format_key, &version);
+    var created: [8]u8 = undefined;
+    std.mem.writeInt(i64, &created, now, .little);
+    try tx.putRaw(&created_key, &created);
+    try seedDefaults(tx, now);
+}
+
+fn readFormat(tx: *Tx) !u32 {
+    const raw = try tx.getRaw(&format_key) orelse return error.SchemaNotInitialized;
+    if (raw.len != 4) return error.SchemaNotInitialized;
+    return std.mem.readInt(u32, raw[0..4], .little);
+}
+
+/// Upgrade hook. Format 1 is the first libmdbx format, so there is nothing
+/// to convert yet; a future format N adds a `from == N - 1` step here that
+/// rewrites affected key spaces inside this single write transaction.
+fn upgrade(tx: *Tx, from: u32) !void {
+    var version = from;
+    while (version < current_format) : (version += 1) {
+        switch (version) {
+            else => return error.UnsupportedSchemaVersion,
+        }
+    }
+    var out: [4]u8 = undefined;
+    std.mem.writeInt(u32, &out, current_format, .little);
+    try tx.putRaw(&format_key, &out);
+}
+
+fn seedDefaults(tx: *Tx, now: i64) !void {
+    _ = try model.RatioPolicies.insert(tx, .{
+        .name = "default",
+        .minimum_ratio_bp = 0,
+        .grace_download_bytes = 0,
+        .grace_seconds = 0,
+    });
+    _ = try model.BonusPolicies.insert(tx, .{ .updated_at = now });
+    _ = try model.LimitPolicies.insert(tx, .{ .updated_at = now });
+    _ = try model.AnomalyPolicies.insert(tx, .{ .updated_at = now });
+    _ = try model.ResponsePolicies.insert(tx, .{ .updated_at = now });
+    for (model.anomaly_kinds) |kind|
+        _ = try model.KindPolicies.insert(tx, .{ .kind = kind, .updated_at = now });
+}
+
+// ---------------------------------------------------------------- testing
+
+/// A store in a fresh temporary directory, for tests.
+pub const TestStore = struct {
+    directory: std.testing.TmpDir,
+    path: []u8,
+    store: Store,
+
+    pub fn init(allocator: std.mem.Allocator) !TestStore {
+        var directory = std.testing.tmpDir(.{});
+        errdefer directory.cleanup();
+        const path = try std.fmt.allocPrint(
+            allocator,
+            ".zig-cache/tmp/{s}/control.db",
+            .{&directory.sub_path},
+        );
+        errdefer allocator.free(path);
+        return .{
+            .directory = directory,
+            .path = path,
+            .store = try Store.initialize(allocator, path, 1),
+        };
+    }
+
+    pub fn deinit(self: *TestStore, allocator: std.mem.Allocator) void {
+        self.store.close();
+        allocator.free(self.path);
+        self.directory.cleanup();
+        self.* = undefined;
+    }
+
+    pub fn sibling(self: *const TestStore, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(
+            allocator,
+            ".zig-cache/tmp/{s}/{s}",
+            .{ &self.directory.sub_path, name },
+        );
+    }
+};
+
+test "store initializes, seeds defaults, verifies and refuses reinitialization" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    try std.testing.expectEqual(current_format, try fixture.store.formatVersion());
+    try fixture.store.integrityCheck(std.testing.allocator);
+    var tx = try fixture.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, model.anomaly_kinds.len), try model.KindPolicies.count(&tx));
+    try std.testing.expect((try model.LimitPolicies.get(&tx, .{@as(i64, 1)})) != null);
+    try std.testing.expectError(
+        error.DatabaseAlreadyOpen,
+        Store.initialize(std.testing.allocator, fixture.path, 1),
+    );
+}
+
+test "unique indexes, null-tolerant uniqueness and checks are enforced" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    var tx = try fixture.store.write();
+    defer tx.deinit();
+    const alice = try model.Users.insert(&tx, .{ .name = "alice", .created_at = 1 });
+    try std.testing.expectEqual(@as(i64, 1), alice.id);
+    try std.testing.expectError(
+        error.UniqueViolation,
+        model.Users.insert(&tx, .{ .name = "alice", .created_at = 2 }),
+    );
+    _ = try model.Groups.insert(&tx, .{ .name = "a" });
+    _ = try model.Groups.insert(&tx, .{ .name = "b" });
+    _ = try model.Groups.insert(&tx, .{ .name = "c", .hot_slot = 3 });
+    try std.testing.expectError(
+        error.UniqueViolation,
+        model.Groups.insert(&tx, .{ .name = "d", .hot_slot = 3 }),
+    );
+    try std.testing.expectError(
+        error.ConstraintViolation,
+        model.Groups.insert(&tx, .{ .name = "e", .hot_slot = 64 }),
+    );
+    var renamed = alice;
+    renamed.name = "alicia";
+    try model.Users.update(&tx, renamed);
+    try std.testing.expect((try model.Users.getUnique(&tx, 0, .{"alice"})) == null);
+    try std.testing.expectEqual(alice.id, (try model.Users.getUnique(&tx, 0, .{"alicia"})).?.id);
+    try tx.commit();
+    try fixture.store.integrityCheck(std.testing.allocator);
+}
+
+test "readers keep their snapshot while a writer commits" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    var reader = try fixture.store.read();
+    defer reader.deinit();
+    {
+        var writer = try fixture.store.write();
+        defer writer.deinit();
+        _ = try model.Users.insert(&writer, .{ .name = "bob", .created_at = 1 });
+        try writer.commit();
+    }
+    try std.testing.expectEqual(@as(u64, 0), try model.Users.count(&reader));
+    var fresh = try fixture.store.read();
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try model.Users.count(&fresh));
+}
+
+test "backup is a verified compact copy and never overwrites" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    {
+        var tx = try fixture.store.write();
+        defer tx.deinit();
+        _ = try model.Users.insert(&tx, .{ .name = "backup-user", .created_at = 100 });
+        try tx.commit();
+    }
+    const backup_path = try fixture.sibling(std.testing.allocator, "backup.db");
+    defer std.testing.allocator.free(backup_path);
+    try fixture.store.backupTo(std.testing.allocator, backup_path);
+    try Store.verifyBackup(std.testing.allocator, backup_path);
+    try std.testing.expectError(
+        error.BackupAlreadyExists,
+        fixture.store.backupTo(std.testing.allocator, backup_path),
+    );
+    var backup = try Store.open(std.testing.allocator, backup_path, true);
+    defer backup.close();
+    var tx = try backup.read();
+    defer tx.deinit();
+    try std.testing.expect((try model.Users.getUnique(&tx, 0, .{"backup-user"})) != null);
+}
+
+test "first administrator bootstrap stores only the digest once" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const digest: [32]u8 = @splat(0x5a);
+    try std.testing.expectEqual(@as(i64, 1), try fixture.store.createFirstAdmin(std.testing.allocator, "root", digest, 1234));
+    try std.testing.expectError(error.AdminAlreadyExists, fixture.store.createFirstAdmin(std.testing.allocator, "second", digest, 1235));
+    var tx = try fixture.store.read();
+    defer tx.deinit();
+    const token = (try model.AdminTokens.getUnique(&tx, 0, .{digest})).?;
+    try std.testing.expectEqual(@as(i64, 1), token.admin_id);
+}
+
+test "missing stores are reported and newer formats fail closed" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const missing = try fixture.sibling(std.testing.allocator, "missing.db");
+    defer std.testing.allocator.free(missing);
+    try std.testing.expectError(error.DatabaseNotFound, Store.open(std.testing.allocator, missing, false));
+    {
+        var tx = try fixture.store.write();
+        defer tx.deinit();
+        var out: [4]u8 = undefined;
+        std.mem.writeInt(u32, &out, current_format + 1, .little);
+        try tx.putRaw(&format_key, &out);
+        try tx.commit();
+    }
+    try std.testing.expectError(error.SchemaTooNew, fixture.store.checkFormat(true));
+}
+
+test "explicit migrate completes an interrupted initialization only" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const path = try fixture.sibling(std.testing.allocator, "interrupted.db");
+    defer std.testing.allocator.free(path);
+    {
+        // The environment exists but the initialization transaction never
+        // committed, as after a crash inside `initialize`.
+        var bare = try Store.acquire(std.testing.allocator, path, .create);
+        bare.close();
+    }
+    try std.testing.expectError(error.SchemaNotInitialized, Store.open(std.testing.allocator, path, false));
+    var store = try Store.migrate(std.testing.allocator, path, 77);
+    defer store.close();
+    try std.testing.expectEqual(current_format, try store.formatVersion());
+    try store.integrityCheck(std.testing.allocator);
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try model.Admins.count(&tx));
+    }
+    // A populated store is never re-seeded.
+    var again = try Store.migrate(std.testing.allocator, fixture.path, 78);
+    again.close();
+}
+
+test "pre-libmdbx SQLite stores are refused without being touched" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const path = try fixture.sibling(std.testing.allocator, "legacy.db");
+    defer std.testing.allocator.free(path);
+    var contents: [4096]u8 = @splat(0);
+    @memcpy(contents[0..16], "SQLite format 3\x00");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = &contents });
+    try std.testing.expectError(error.LegacySqliteDatabase, Store.open(std.testing.allocator, path, true));
+    try std.testing.expectError(error.LegacySqliteDatabase, Store.open(std.testing.allocator, path, false));
+    try std.testing.expectError(error.LegacySqliteDatabase, Store.migrate(std.testing.allocator, path, 1));
+    const lock = try fixture.sibling(std.testing.allocator, "legacy.db-lck");
+    defer std.testing.allocator.free(lock);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, lock, .{}));
+}

@@ -265,7 +265,7 @@ pub const Metrics = struct {
             \\# Accounting database batch commits that failed
             \\zopentracker_accounting_commit_failures_total {d}
             \\
-            \\# Accounting batches committed to SQLite
+            \\# Accounting batches committed to the store
             \\zopentracker_accounting_batches_total {d}
             \\
             \\# Number of observations in the most recently committed accounting batch
@@ -277,16 +277,16 @@ pub const Metrics = struct {
             \\# Seconds since the most recent accounting commit
             \\zopentracker_accounting_last_commit_age_seconds {d}
             \\
-            \\# Current size of the accounting SQLite write-ahead log in bytes
+            \\# Accounting bytes committed but not yet synced to disk (0 with durable commits)
             \\zopentracker_accounting_wal_bytes {d}
             \\
-            \\# Accounting WAL checkpoints completed successfully
+            \\# Accounting durable syncs completed successfully
             \\zopentracker_accounting_checkpoints_total {d}
             \\
-            \\# Accounting WAL checkpoint attempts that failed or remained busy
+            \\# Accounting durable sync attempts that failed
             \\zopentracker_accounting_checkpoint_failures_total {d}
             \\
-            \\# Seconds since the most recent successful accounting WAL checkpoint
+            \\# Seconds since the most recent successful accounting durable sync
             \\zopentracker_accounting_last_checkpoint_age_seconds {d}
             \\
             \\# Expired anomaly and source-history evidence rows removed

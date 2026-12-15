@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    addSqlite(b, mod, target, optimize);
+    addStorage(b, mod, target, optimize);
     addMbedTls(b, mod, target, optimize);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(mod);
@@ -58,7 +58,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
     });
-    addSqlite(b, benchmark_mod, target, .fast);
+    addStorage(b, benchmark_mod, target, .fast);
     addMbedTls(b, benchmark_mod, target, .fast);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(benchmark_mod);
@@ -400,7 +400,7 @@ pub fn build(b: *std.Build) void {
         storage_fault.addArtifactArg(storage_fault_helper);
         const windows_storage_fault = b.step(
             "windows-storage-fault",
-            "Run Windows SQLite migration/write interruption recovery tests",
+            "Run Windows storage migration/write interruption recovery tests",
         );
         windows_storage_fault.dependOn(&storage_fault.step);
 
@@ -435,7 +435,7 @@ pub fn build(b: *std.Build) void {
         ).step);
         const windows_storage_fault = b.step(
             "windows-storage-fault",
-            "Run Windows SQLite migration/write interruption recovery tests",
+            "Run Windows storage migration/write interruption recovery tests",
         );
         windows_storage_fault.dependOn(&b.addFail(
             "windows-storage-fault requires a native Windows build host and target",
@@ -530,7 +530,7 @@ pub fn build(b: *std.Build) void {
         storage_fault.addArtifactArg(storage_fault_helper);
         const posix_storage_fault = b.step(
             "posix-storage-fault",
-            "Run POSIX SQLite migration/write interruption recovery tests",
+            "Run POSIX storage migration/write interruption recovery tests",
         );
         posix_storage_fault.dependOn(&storage_fault.step);
     } else {
@@ -548,7 +548,7 @@ pub fn build(b: *std.Build) void {
         ).step);
         const posix_storage_fault = b.step(
             "posix-storage-fault",
-            "Run POSIX SQLite migration/write interruption recovery tests",
+            "Run POSIX storage migration/write interruption recovery tests",
         );
         posix_storage_fault.dependOn(&b.addFail(
             "posix-storage-fault requires a native POSIX build host and target",
@@ -592,7 +592,7 @@ fn addProfileBuildSteps(
             .target = target,
             .optimize = profile.optimize,
         });
-        addSqlite(b, profile_mod, target, profile.optimize);
+        addStorage(b, profile_mod, target, profile.optimize);
         addMbedTls(b, profile_mod, target, profile.optimize);
         if (target.result.os.tag == .windows)
             addWindowsSystemLibraries(profile_mod);
@@ -629,69 +629,53 @@ fn addProfileBuildSteps(
     }
 }
 
-fn addSqlite(
+/// libmdbx 0.14.4 (Apache-2.0), the embedded control-plane store.
+/// See docs/storage.md and tools/verify_vendor.py for provenance.
+fn addStorage(
     b: *std.Build,
     module: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
 ) void {
-    const sqlite_path = "vendor/sqlite-amalgamation-3550000";
-    const include = b.path(sqlite_path);
+    const mdbx_path = "vendor/libmdbx-0.14.4";
+    const include = b.path(mdbx_path);
+    // Zig's generic glibc headers expose sys/cachectl.h, which includes the
+    // MIPS-only asm/cachectl.h. An empty shim keeps the upstream source
+    // unmodified.
+    const shim = b.path("src/storage/c");
     const translate = b.addTranslateC(.{
-        .root_source_file = b.path(
-            sqlite_path ++ "/sqlite3.h",
-        ),
+        .root_source_file = b.path(mdbx_path ++ "/mdbx.h"),
         .target = target,
         .optimize = optimize,
     });
     translate.addIncludePath(include);
-    translate.defineCMacro("SQLITE_THREADSAFE", "1");
-    translate.defineCMacro("SQLITE_DEFAULT_FOREIGN_KEYS", "1");
-    translate.defineCMacro("SQLITE_DEFAULT_MEMSTATUS", "0");
-    translate.defineCMacro("SQLITE_DEFAULT_WAL_SYNCHRONOUS", "1");
-    translate.defineCMacro("SQLITE_DQS", "0");
-    translate.defineCMacro("SQLITE_ENABLE_API_ARMOR", "1");
-    translate.defineCMacro("SQLITE_OMIT_COMPILEOPTION_DIAGS", "1");
-    translate.defineCMacro("SQLITE_OMIT_COMPLETE", "1");
-    translate.defineCMacro("SQLITE_OMIT_DECLTYPE", "1");
-    translate.defineCMacro("SQLITE_OMIT_DEPRECATED", "1");
-    translate.defineCMacro("SQLITE_OMIT_DESERIALIZE", "1");
-    translate.defineCMacro("SQLITE_OMIT_GET_TABLE", "1");
-    translate.defineCMacro("SQLITE_OMIT_LOAD_EXTENSION", "1");
-    translate.defineCMacro("SQLITE_OMIT_PROGRESS_CALLBACK", "1");
-    translate.defineCMacro("SQLITE_OMIT_SHARED_CACHE", "1");
-    translate.defineCMacro("SQLITE_OMIT_TRACE", "1");
-    translate.defineCMacro("SQLITE_OMIT_UTF16", "1");
-    translate.defineCMacro("SQLITE_TEMP_STORE", "2");
-    module.addImport("sqlite", translate.createModule());
+    module.addImport("mdbx", translate.createModule());
 
     module.link_libc = true;
     module.addIncludePath(include);
-    module.addCSourceFile(.{ .file = b.path("src/storage/bind_copy.c") });
+    module.addIncludePath(shim);
+    const flags: []const []const u8 = &.{
+        "-std=gnu11",
+        "-DNDEBUG=1",
+        "-DMDBX_DEBUG=0",
+        "-DMDBX_BUILD_CXX=0",
+        "-DMDBX_BUILD_SHARED_LIBRARY=0",
+        "-DMDBX_BUILD_TIMESTAMP=\"unknown\"",
+        "-DMDBX_BUILD_FLAGS=\"zig\"",
+        "-DMDBX_BUILD_COMPILER=\"zig\"",
+        "-DMDBX_BUILD_TARGET=\"zig\"",
+        // libmdbx performs deliberate unaligned accesses on
+        // architectures that allow them (MDBX_UNALIGNED_OK).
+        "-fno-sanitize=alignment",
+    };
     module.addCSourceFile(.{
-        .file = b.path(sqlite_path ++ "/sqlite3.c"),
-        .flags = &.{
-            "-std=c99",
-            "-DSQLITE_THREADSAFE=1",
-            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
-            "-DSQLITE_DEFAULT_MEMSTATUS=0",
-            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-            "-DSQLITE_DQS=0",
-            "-DSQLITE_ENABLE_API_ARMOR=1",
-            "-DSQLITE_OMIT_COMPILEOPTION_DIAGS=1",
-            "-DSQLITE_OMIT_COMPLETE=1",
-            "-DSQLITE_OMIT_DECLTYPE=1",
-            "-DSQLITE_OMIT_DEPRECATED=1",
-            "-DSQLITE_OMIT_DESERIALIZE=1",
-            "-DSQLITE_OMIT_GET_TABLE=1",
-            "-DSQLITE_OMIT_LOAD_EXTENSION=1",
-            "-DSQLITE_OMIT_PROGRESS_CALLBACK=1",
-            "-DSQLITE_OMIT_SHARED_CACHE=1",
-            "-DSQLITE_OMIT_TRACE=1",
-            "-DSQLITE_OMIT_UTF16=1",
-            "-DSQLITE_TEMP_STORE=2",
-        },
+        .file = b.path(mdbx_path ++ "/mdbx.c"),
+        .flags = flags,
     });
+    if (target.result.os.tag == .windows) {
+        module.linkSystemLibrary("ntdll", .{});
+        module.linkSystemLibrary("advapi32", .{});
+    }
 }
 
 fn addWindowsSystemLibraries(module: *std.Build.Module) void {

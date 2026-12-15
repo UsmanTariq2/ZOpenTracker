@@ -2,6 +2,8 @@ const std = @import("std");
 const observation_mod = @import("observation.zig");
 const reducer = @import("reducer.zig");
 const storage = @import("../storage/control_store.zig");
+const model = storage.model;
+const Tx = storage.Tx;
 
 pub const max_batch_observations: usize = 4096;
 
@@ -29,102 +31,113 @@ pub const PruneResult = struct {
 /// Removes only expired, non-active evidence in a short bounded transaction.
 /// Open and reviewing anomaly cases are retained irrespective of age.
 pub fn pruneEvidence(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    store: *storage.Store,
     now: i64,
     maximum_rows: usize,
 ) !PruneResult {
     if (now < 0) return error.InvalidPruneTime;
     if (maximum_rows == 0 or maximum_rows > max_batch_observations)
         return error.InvalidPruneBatch;
-    var transaction = try storage.Transaction.begin(database, allocator);
-    defer transaction.deinit();
-    const retention = try database.queryInt(
-        allocator,
-        "SELECT retention_seconds FROM anomaly_policies WHERE id=1;",
-    );
+    var tx = try store.write();
+    defer tx.deinit();
+    const policy = try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)}) orelse
+        return error.AnomalyPolicyNotFound;
+    const retention = policy.retention_seconds;
     if (retention < 86_400 or retention > 31_536_000)
         return error.InvalidAnomalyPolicy;
     const cutoff = @max(@as(i64, 0), now - @min(now, retention));
     var result: PruneResult = .{};
 
-    var prune_anomalies = try database.prepare(
-        allocator,
-        "DELETE FROM anomalies WHERE id IN (" ++
-            "SELECT id FROM anomalies WHERE " ++
-            "state IN ('resolved','dismissed') AND last_seen_at<?1 " ++
-            "ORDER BY last_seen_at,id LIMIT ?2);",
-    );
-    defer prune_anomalies.finalize();
-    try prune_anomalies.bindInt(1, cutoff);
-    try prune_anomalies.bindInt(2, @intCast(maximum_rows));
-    try prune_anomalies.stepDone();
-    result.anomalies = @intCast(database.changes());
+    // Closed anomalies ordered by (last_seen_at, id) across both states.
+    var candidates: std.ArrayList(model.Anomaly) = .empty;
+    inline for (.{ model.AnomalyState.resolved, model.AnomalyState.dismissed }) |state| {
+        var rows = try model.Anomalies.scanIndex(&tx, 0, .{state}, .{});
+        defer rows.deinit();
+        var taken: usize = 0;
+        while (taken < maximum_rows) : (taken += 1) {
+            const row = try rows.next() orelse break;
+            if (row.last_seen_at >= cutoff) break;
+            try candidates.append(tx.allocator(), row);
+        }
+    }
+    std.mem.sort(model.Anomaly, candidates.items, {}, struct {
+        fn lessThan(_: void, a: model.Anomaly, b: model.Anomaly) bool {
+            if (a.last_seen_at != b.last_seen_at) return a.last_seen_at < b.last_seen_at;
+            return a.id < b.id;
+        }
+    }.lessThan);
+    for (candidates.items[0..@min(candidates.items.len, maximum_rows)]) |anomaly| {
+        // ON DELETE CASCADE: the anomaly's score contribution.
+        _ = try model.ScoreContributions.delete(&tx, .{anomaly.id});
+        try model.Anomalies.deleteRow(&tx, anomaly);
+        result.anomalies += 1;
+    }
 
     var remaining = maximum_rows - result.anomalies;
     if (remaining != 0) {
-        var prune_events = try database.prepare(
-            allocator,
-            "DELETE FROM anomaly_evidence_events WHERE observation_id IN (" ++
-                "SELECT observation_id FROM anomaly_evidence_events " ++
-                "WHERE observed_at<?1 ORDER BY observed_at,observation_id " ++
-                "LIMIT ?2);",
-        );
-        defer prune_events.finalize();
-        try prune_events.bindInt(1, cutoff);
-        try prune_events.bindInt(2, @intCast(remaining));
-        try prune_events.stepDone();
-        result.direct_events = @intCast(database.changes());
+        var expired: std.ArrayList(model.EvidenceEvent) = .empty;
+        var rows = try model.EvidenceEvents.scanIndex(&tx, 0, .{}, .{});
+        defer rows.deinit();
+        while (expired.items.len < remaining) {
+            const row = try rows.next() orelse break;
+            if (row.observed_at >= cutoff) break;
+            try expired.append(tx.allocator(), row);
+        }
+        for (expired.items) |row| try model.EvidenceEvents.deleteRow(&tx, row);
+        result.direct_events = expired.items.len;
         remaining -= result.direct_events;
     }
     if (remaining != 0) {
-        var prune_sources = try database.prepare(
-            allocator,
-            "DELETE FROM ip_history WHERE id IN (" ++
-                "SELECT id FROM ip_history WHERE last_seen_at<?1 " ++
-                "ORDER BY last_seen_at,id LIMIT ?2);",
-        );
-        defer prune_sources.finalize();
-        try prune_sources.bindInt(1, cutoff);
-        try prune_sources.bindInt(2, @intCast(remaining));
-        try prune_sources.stepDone();
-        result.source_history = @intCast(database.changes());
+        var expired: std.ArrayList(model.IpHistory) = .empty;
+        var rows = try model.IpHistoryTable.scanIndex(&tx, 2, .{}, .{});
+        defer rows.deinit();
+        while (expired.items.len < remaining) {
+            const row = try rows.next() orelse break;
+            if (row.last_seen_at >= cutoff) break;
+            try expired.append(tx.allocator(), row);
+        }
+        for (expired.items) |row| try model.IpHistoryTable.deleteRow(&tx, row);
+        result.source_history = expired.items.len;
     }
-    try transaction.commit();
+    try tx.commit();
     return result;
 }
 
 pub fn recordStoppedCleanupLoss(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    store: *storage.Store,
     count: u64,
     observed_at: i64,
 ) !void {
     if (count == 0 or count > std.math.maxInt(i64))
         return error.InvalidIncidentCount;
     if (observed_at < 0) return error.InvalidIncidentTime;
-    var statement = try database.prepare(
-        allocator,
-        "INSERT INTO accounting_incidents(" ++
-            "kind,first_seen_at,last_seen_at,count,evidence_json,state" ++
-            ") VALUES(" ++
-            "'stopped_cleanup_unpersisted',?1,?1,?2," ++
-            "'{\"detail\":\"accounting_queue_full\"}','open') " ++
-            "ON CONFLICT(kind) DO UPDATE SET " ++
-            "last_seen_at=max(last_seen_at,excluded.last_seen_at)," ++
-            "count=CASE WHEN count>9223372036854775807-excluded.count " ++
-            "THEN 9223372036854775807 ELSE count+excluded.count END," ++
-            "evidence_json=excluded.evidence_json,state='open'," ++
-            "resolved_at=NULL,resolution=NULL,resolved_by=NULL;",
-    );
-    defer statement.finalize();
-    try statement.bindInt(1, observed_at);
-    try statement.bindInt(2, @intCast(count));
-    try statement.stepDone();
+    var tx = try store.write();
+    defer tx.deinit();
+    const evidence = "{\"detail\":\"accounting_queue_full\"}";
+    if (try model.Incidents.get(&tx, .{model.IncidentKind.stopped_cleanup_unpersisted})) |existing| {
+        var row = existing;
+        row.last_seen_at = @max(row.last_seen_at, observed_at);
+        row.count = std.math.add(i64, row.count, @intCast(count)) catch std.math.maxInt(i64);
+        row.evidence_json = evidence;
+        row.state = .open;
+        row.resolved_at = null;
+        row.resolution = null;
+        row.resolved_by = null;
+        try model.Incidents.update(&tx, row);
+    } else {
+        _ = try model.Incidents.insert(&tx, .{
+            .kind = .stopped_cleanup_unpersisted,
+            .first_seen_at = observed_at,
+            .last_seen_at = observed_at,
+            .count = @intCast(count),
+            .evidence_json = evidence,
+        });
+    }
+    try tx.commit();
 }
 
 const LoadedSession = struct {
-    id: i64,
+    row: model.AccountingSession,
     user_id: u64,
     torrent_id: u64,
     state: reducer.SessionState,
@@ -147,9 +160,10 @@ const EvidencePolicy = struct {
     maximum_sources_per_credential: u32,
 };
 
+/// Applies a batch in one write transaction: either every observation is
+/// durable after return, or none is.
 pub fn applyBatch(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    store: *storage.Store,
     observations: []const observation_mod.Observation,
     options: reducer.Options,
     committed_at: i64,
@@ -157,14 +171,13 @@ pub fn applyBatch(
     if (observations.len > max_batch_observations)
         return error.AccountingBatchTooLarge;
     if (committed_at < 0) return error.InvalidCommitTime;
-    var transaction = try storage.Transaction.begin(database, allocator);
-    defer transaction.deinit();
-    const evidence_policy = try loadEvidencePolicy(allocator, database);
+    var tx = try store.write();
+    defer tx.deinit();
+    const evidence_policy = try loadEvidencePolicy(&tx);
     var result: BatchResult = .{};
     for (observations) |observation| {
         const disposition = try applyOne(
-            allocator,
-            database,
+            &tx,
             observation,
             options,
             evidence_policy,
@@ -195,7 +208,7 @@ pub fn applyBatch(
             },
         }
     }
-    try transaction.commit();
+    try tx.commit();
     return result;
 }
 
@@ -208,36 +221,37 @@ const Applied = union(enum) {
     evidence,
 };
 
+/// Foreign keys: every accounting row references an existing user and
+/// torrent.
+fn requireIdentity(tx: *Tx, observation: observation_mod.Observation) !void {
+    if (!try model.Users.exists(tx, .{try toI64(observation.principal_id)}))
+        return error.ForeignKeyViolation;
+    if (!try model.Torrents.exists(tx, .{try toI64(observation.torrent_id)}))
+        return error.ForeignKeyViolation;
+}
+
 fn applyOne(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     options: reducer.Options,
     evidence_policy: EvidencePolicy,
     committed_at: i64,
 ) !Applied {
     if (observation.flags.direct_evidence != .none)
-        return if (try recordDirectEvidence(
-            allocator,
-            database,
-            observation,
-        ))
+        return if (try recordDirectEvidence(tx, observation))
             .evidence
         else
             .duplicate;
-    if (try observationExists(allocator, database, observation.observation_id))
+    if (try model.Ledger.getUnique(tx, 0, .{observation.observation_id}) != null)
         return .duplicate;
+    try requireIdentity(tx, observation);
 
     const process_epoch = std.mem.readInt(
         u64,
         observation.observation_id[0..8],
         .big,
     );
-    const loaded = try loadSession(
-        allocator,
-        database,
-        observation.session_tag,
-    );
+    const loaded = try loadSession(tx, observation.session_tag);
     if (loaded) |existing| {
         if (existing.user_id != observation.principal_id or
             existing.torrent_id != observation.torrent_id)
@@ -251,30 +265,19 @@ fn applyOne(
     const session_seed_seconds = reduction.seed_seconds_delta;
     if (session_seed_seconds != 0) {
         reduction.seed_seconds_delta = try creditSeedCoverage(
-            allocator,
-            database,
+            tx,
             observation,
             process_epoch,
             session_seed_seconds,
         );
     }
 
-    var session_id: i64 = if (loaded) |existing| existing.id else 0;
+    var session_id: i64 = if (loaded) |existing| existing.row.id else 0;
     if (reduction.disposition != .stale) {
-        if (loaded == null) {
-            session_id = try insertSession(
-                allocator,
-                database,
-                observation,
-                reduction.next,
-            );
+        if (loaded) |existing| {
+            try updateSession(tx, existing.row, reduction.next);
         } else {
-            try updateSession(
-                allocator,
-                database,
-                session_id,
-                reduction.next,
-            );
+            session_id = try insertSession(tx, observation, reduction.next);
         }
     }
 
@@ -283,30 +286,12 @@ fn applyOne(
     else
         0;
     if (held_credit != 0) reduction.credited_upload_delta = 0;
-    try insertLedger(
-        allocator,
-        database,
-        observation,
-        session_id,
-        reduction,
-        committed_at,
-    );
+    try insertLedger(tx, observation, session_id, reduction, committed_at);
     if (held_credit != 0)
-        try recordHeldCredit(
-            allocator,
-            database,
-            observation,
-            held_credit,
-        );
-    try recordSource(
-        allocator,
-        database,
-        observation,
-        session_id,
-    );
+        try recordHeldCredit(tx, observation, held_credit);
+    try recordSource(tx, observation, session_id);
     try recordAnomalies(
-        allocator,
-        database,
+        tx,
         observation,
         session_id,
         if (loaded) |existing| existing.state else null,
@@ -315,8 +300,7 @@ fn applyOne(
     );
     if (reduction.disposition != .stale) {
         try updateAggregates(
-            allocator,
-            database,
+            tx,
             observation,
             session_id,
             reduction,
@@ -333,73 +317,34 @@ fn applyOne(
 }
 
 fn recordDirectEvidence(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
 ) !bool {
-    const kind = @tagName(observation.flags.direct_evidence);
-    var event = try database.prepare(
-        allocator,
-        "INSERT OR IGNORE INTO anomaly_evidence_events(" ++
-            "observation_id,user_id,torrent_id,credential_id,kind," ++
-            "peer_fingerprint,source_fingerprint,observed_at," ++
-            "policy_generation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9);",
-    );
-    defer event.finalize();
-    try event.bindBlob(1, &observation.observation_id);
-    try event.bindInt(2, try toI64(observation.principal_id));
-    try event.bindInt(3, try toI64(observation.torrent_id));
-    try event.bindInt(4, try toI64(observation.credential_id));
-    try event.bindText(5, kind);
-    try event.bindBlob(6, &observation.peer_fingerprint);
-    try event.bindBlob(7, &observation.source_fingerprint);
-    try event.bindInt(8, observation.observed_wall_seconds);
-    try event.bindInt(9, try toI64(observation.policy_generation));
-    try event.stepDone();
-    if (database.changes() == 0) return false;
-
-    const detail = directEvidenceDetail(observation.flags.direct_evidence);
-    var update = try database.prepare(
-        allocator,
-        "UPDATE anomalies SET severity=max(severity,?4)," ++
-            "evidence_json=?5,last_seen_at=max(last_seen_at,?3)," ++
-            "count=CASE WHEN count=9223372036854775807 THEN count " ++
-            "ELSE count+1 END,score_dirty=1 " ++
-            "WHERE id=(SELECT id FROM anomalies " ++
-            "WHERE user_id=?1 AND torrent_id=?2 AND session_id IS NULL " ++
-            "AND kind=?6 AND state='open' ORDER BY id DESC LIMIT 1);",
-    );
-    defer update.finalize();
-    try update.bindInt(1, try toI64(observation.principal_id));
-    try update.bindInt(2, try toI64(observation.torrent_id));
-    try update.bindInt(3, observation.observed_wall_seconds);
-    try update.bindInt(
-        4,
+    const kind_tag = @tagName(observation.flags.direct_evidence);
+    const kind = std.meta.stringToEnum(model.EvidenceKind, kind_tag) orelse
+        return error.InvalidEvidenceKind;
+    if (try model.EvidenceEvents.exists(tx, .{observation.observation_id}))
+        return false;
+    try requireIdentity(tx, observation);
+    _ = try model.EvidenceEvents.insert(tx, .{
+        .observation_id = observation.observation_id,
+        .user_id = try toI64(observation.principal_id),
+        .torrent_id = try toI64(observation.torrent_id),
+        .credential_id = try toI64(observation.credential_id),
+        .kind = kind,
+        .peer_fingerprint = observation.peer_fingerprint,
+        .source_fingerprint = observation.source_fingerprint,
+        .observed_at = observation.observed_wall_seconds,
+        .policy_generation = try toI64(observation.policy_generation),
+    });
+    try upsertAnomaly(
+        tx,
+        observation,
+        null,
+        kind_tag,
         directEvidenceSeverity(observation.flags.direct_evidence),
+        directEvidenceDetail(observation.flags.direct_evidence),
     );
-    try update.bindText(5, detail);
-    try update.bindText(6, kind);
-    try update.stepDone();
-    if (database.changes() != 0) return true;
-
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO anomalies(" ++
-            "user_id,torrent_id,session_id,kind,severity,evidence_json," ++
-            "first_seen_at,last_seen_at,count,state" ++
-            ") VALUES(?1,?2,NULL,?3,?4,?5,?6,?6,1,'open');",
-    );
-    defer insert.finalize();
-    try insert.bindInt(1, try toI64(observation.principal_id));
-    try insert.bindInt(2, try toI64(observation.torrent_id));
-    try insert.bindText(3, kind);
-    try insert.bindInt(
-        4,
-        directEvidenceSeverity(observation.flags.direct_evidence),
-    );
-    try insert.bindText(5, detail);
-    try insert.bindInt(6, observation.observed_wall_seconds);
-    try insert.stepDone();
     return true;
 }
 
@@ -431,406 +376,216 @@ fn directEvidenceDetail(evidence: observation_mod.DirectEvidence) []const u8 {
     };
 }
 
-fn observationExists(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
-    id: observation_mod.ObservationId,
-) !bool {
-    var query = try database.prepare(
-        allocator,
-        "SELECT 1 FROM accounting_ledger " ++
-            "WHERE source_observation_id=?1 LIMIT 1;",
-    );
-    defer query.finalize();
-    try query.bindBlob(1, &id);
-    return try query.step() == .row;
-}
-
-fn loadEvidencePolicy(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
-) !EvidencePolicy {
-    var query = try database.prepare(
-        allocator,
-        "SELECT maximum_upload_bytes_per_second," ++
-            "maximum_download_bytes_per_second,large_baseline_bytes," ++
-            "identity_window_seconds,maximum_keys_per_peer," ++
-            "maximum_sources_per_credential " ++
-            "FROM anomaly_policies WHERE id=1;",
-    );
-    defer query.finalize();
-    if (try query.step() != .row) return error.AnomalyPolicyNotFound;
+fn loadEvidencePolicy(tx: *Tx) !EvidencePolicy {
+    const policy = try model.AnomalyPolicies.get(tx, .{@as(i64, 1)}) orelse
+        return error.AnomalyPolicyNotFound;
     return .{
-        .maximum_upload_bytes_per_second = try fromI64(query.columnInt(0)),
-        .maximum_download_bytes_per_second = try fromI64(query.columnInt(1)),
-        .large_baseline_bytes = try fromI64(query.columnInt(2)),
-        .identity_window_seconds = try fromI64(query.columnInt(3)),
-        .maximum_keys_per_peer = std.math.cast(
-            u32,
-            query.columnInt(4),
-        ) orelse return error.InvalidAnomalyPolicy,
-        .maximum_sources_per_credential = std.math.cast(
-            u32,
-            query.columnInt(5),
-        ) orelse return error.InvalidAnomalyPolicy,
+        .maximum_upload_bytes_per_second = try fromI64(policy.maximum_upload_bytes_per_second),
+        .maximum_download_bytes_per_second = try fromI64(policy.maximum_download_bytes_per_second),
+        .large_baseline_bytes = try fromI64(policy.large_baseline_bytes),
+        .identity_window_seconds = try fromI64(policy.identity_window_seconds),
+        .maximum_keys_per_peer = std.math.cast(u32, policy.maximum_keys_per_peer) orelse
+            return error.InvalidAnomalyPolicy,
+        .maximum_sources_per_credential = std.math.cast(u32, policy.maximum_sources_per_credential) orelse
+            return error.InvalidAnomalyPolicy,
     };
 }
 
-fn loadSession(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
-    session_tag: [16]u8,
-) !?LoadedSession {
-    var query = try database.prepare(
-        allocator,
-        "SELECT id,user_id,torrent_id,process_epoch," ++
-            "session_incarnation,last_sequence," ++
-            "counter_epoch,last_uploaded,last_downloaded,last_left," ++
-            "last_monotonic_seconds,last_seen_at,completed_in_epoch," ++
-            "epoch_downloaded,state FROM accounting_sessions " ++
-            "WHERE private_session_tag=?1;",
-    );
-    defer query.finalize();
-    try query.bindBlob(1, &session_tag);
-    if (try query.step() == .done) return null;
-    const stored_tag = session_tag;
+fn loadSession(tx: *Tx, session_tag: [16]u8) !?LoadedSession {
+    const row = try model.Sessions.getUnique(tx, 0, .{session_tag}) orelse return null;
     return .{
-        .id = query.columnInt(0),
-        .user_id = try fromI64(query.columnInt(1)),
-        .torrent_id = try fromI64(query.columnInt(2)),
+        .row = row,
+        .user_id = try fromI64(row.user_id),
+        .torrent_id = try fromI64(row.torrent_id),
         .state = .{
-            .process_epoch = try fromI64(query.columnInt(3)),
-            .session_tag = stored_tag,
-            .session_incarnation = try fromI64(query.columnInt(4)),
-            .last_sequence = try fromI64(query.columnInt(5)),
-            .counter_epoch = try fromI64(query.columnInt(6)),
-            .last_uploaded = try fromI64(query.columnInt(7)),
-            .last_downloaded = try fromI64(query.columnInt(8)),
-            .last_left = try fromI64(query.columnInt(9)),
-            .last_monotonic_seconds = try fromI64(query.columnInt(10)),
-            .last_wall_seconds = query.columnInt(11),
-            .completed_in_epoch = query.columnInt(12) != 0,
-            .epoch_downloaded = try fromI64(query.columnInt(13)),
-            .stopped = std.mem.eql(
-                u8,
-                try query.columnText(14),
-                "stopped",
-            ),
+            .process_epoch = try fromI64(row.process_epoch),
+            .session_tag = session_tag,
+            .session_incarnation = try fromI64(row.session_incarnation),
+            .last_sequence = try fromI64(row.last_sequence),
+            .counter_epoch = try fromI64(row.counter_epoch),
+            .last_uploaded = try fromI64(row.last_uploaded),
+            .last_downloaded = try fromI64(row.last_downloaded),
+            .last_left = try fromI64(row.last_left),
+            .last_monotonic_seconds = try fromI64(row.last_monotonic_seconds),
+            .last_wall_seconds = row.last_seen_at,
+            .completed_in_epoch = row.completed_in_epoch,
+            .epoch_downloaded = try fromI64(row.epoch_downloaded),
+            .stopped = row.state == .stopped,
         },
     };
 }
 
+fn applySessionState(row: *model.AccountingSession, state: reducer.SessionState) !void {
+    row.process_epoch = try toI64(state.process_epoch);
+    row.session_incarnation = try toI64(state.session_incarnation);
+    row.counter_epoch = try toI64(state.counter_epoch);
+    row.last_sequence = try toI64(state.last_sequence);
+    row.last_uploaded = try toI64(state.last_uploaded);
+    row.last_downloaded = try toI64(state.last_downloaded);
+    row.last_left = try toI64(state.last_left);
+    row.last_seen_at = state.last_wall_seconds;
+    row.stopped_at = if (state.stopped) state.last_wall_seconds else null;
+    row.state = sessionState(state);
+    row.last_monotonic_seconds = try toI64(state.last_monotonic_seconds);
+    row.completed_in_epoch = state.completed_in_epoch;
+    row.epoch_downloaded = try toI64(state.epoch_downloaded);
+}
+
 fn insertSession(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     state: reducer.SessionState,
 ) !i64 {
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO accounting_sessions(" ++
-            "process_epoch,private_session_tag,user_id,torrent_id," ++
-            "peer_fingerprint,announce_key,counter_epoch,last_sequence," ++
-            "last_uploaded,last_downloaded,last_left,first_seen_at," ++
-            "last_seen_at,stopped_at,state,session_incarnation," ++
-            "last_monotonic_seconds,completed_in_epoch,epoch_downloaded" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13," ++
-            "?14,?15,?16,?17,?18,?19);",
-    );
-    defer insert.finalize();
-    try insert.bindInt(1, try toI64(state.process_epoch));
-    try insert.bindBlob(2, &state.session_tag);
-    try insert.bindInt(3, try toI64(observation.principal_id));
-    try insert.bindInt(4, try toI64(observation.torrent_id));
-    try insert.bindBlob(5, &observation.peer_fingerprint);
-    try insert.bindInt(6, observation.announce_key);
-    try insert.bindInt(7, try toI64(state.counter_epoch));
-    try insert.bindInt(8, try toI64(state.last_sequence));
-    try insert.bindInt(9, try toI64(state.last_uploaded));
-    try insert.bindInt(10, try toI64(state.last_downloaded));
-    try insert.bindInt(11, try toI64(state.last_left));
-    try insert.bindInt(12, state.last_wall_seconds);
-    try insert.bindInt(13, state.last_wall_seconds);
-    if (state.stopped)
-        try insert.bindInt(14, state.last_wall_seconds)
-    else
-        try insert.bindNull(14);
-    try insert.bindText(15, stateName(state));
-    try insert.bindInt(16, try toI64(state.session_incarnation));
-    try insert.bindInt(17, try toI64(state.last_monotonic_seconds));
-    try insert.bindInt(18, @intFromBool(state.completed_in_epoch));
-    try insert.bindInt(19, try toI64(state.epoch_downloaded));
-    try insert.stepDone();
-    return database.lastInsertRowId();
+    var row: model.AccountingSession = .{
+        .process_epoch = 0,
+        .private_session_tag = state.session_tag,
+        .user_id = try toI64(observation.principal_id),
+        .torrent_id = try toI64(observation.torrent_id),
+        .peer_fingerprint = observation.peer_fingerprint,
+        .announce_key = observation.announce_key,
+        .first_seen_at = state.last_wall_seconds,
+        .last_seen_at = state.last_wall_seconds,
+        .state = .leecher,
+    };
+    try applySessionState(&row, state);
+    const stored = try model.Sessions.insert(tx, row);
+    return stored.id;
 }
 
 fn updateSession(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
-    session_id: i64,
+    tx: *Tx,
+    existing: model.AccountingSession,
     state: reducer.SessionState,
 ) !void {
-    var update = try database.prepare(
-        allocator,
-        "UPDATE accounting_sessions SET process_epoch=?2," ++
-            "session_incarnation=?3,counter_epoch=?4,last_sequence=?5," ++
-            "last_uploaded=?6,last_downloaded=?7,last_left=?8," ++
-            "last_seen_at=?9,stopped_at=?10,state=?11," ++
-            "last_monotonic_seconds=?12,completed_in_epoch=?13," ++
-            "epoch_downloaded=?14 WHERE id=?1;",
-    );
-    defer update.finalize();
-    try update.bindInt(1, session_id);
-    try update.bindInt(2, try toI64(state.process_epoch));
-    try update.bindInt(3, try toI64(state.session_incarnation));
-    try update.bindInt(4, try toI64(state.counter_epoch));
-    try update.bindInt(5, try toI64(state.last_sequence));
-    try update.bindInt(6, try toI64(state.last_uploaded));
-    try update.bindInt(7, try toI64(state.last_downloaded));
-    try update.bindInt(8, try toI64(state.last_left));
-    try update.bindInt(9, state.last_wall_seconds);
-    if (state.stopped)
-        try update.bindInt(10, state.last_wall_seconds)
-    else
-        try update.bindNull(10);
-    try update.bindText(11, stateName(state));
-    try update.bindInt(12, try toI64(state.last_monotonic_seconds));
-    try update.bindInt(13, @intFromBool(state.completed_in_epoch));
-    try update.bindInt(14, try toI64(state.epoch_downloaded));
-    try update.stepDone();
+    var row = existing;
+    try applySessionState(&row, state);
+    try model.Sessions.update(tx, row);
 }
 
 fn insertLedger(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     session_id: i64,
     reduction: reducer.Reduction,
     committed_at: i64,
 ) !void {
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO accounting_ledger(" ++
-            "observed_at,committed_at,user_id,torrent_id,session_id,kind," ++
-            "raw_upload_delta,raw_download_delta,credited_upload_delta," ++
-            "charged_download_delta,seed_seconds_delta," ++
-            "source_observation_id,policy_generation,detail_code" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14);",
-    );
-    defer insert.finalize();
-    try insert.bindInt(1, observation.observed_wall_seconds);
-    try insert.bindInt(2, committed_at);
-    try insert.bindInt(3, try toI64(observation.principal_id));
-    try insert.bindInt(4, try toI64(observation.torrent_id));
-    try insert.bindInt(5, session_id);
-    try insert.bindText(6, ledgerKind(observation, reduction));
-    try insert.bindInt(7, try toI64(reduction.raw_upload_delta));
-    try insert.bindInt(8, try toI64(reduction.raw_download_delta));
-    try insert.bindInt(9, try toI64(reduction.credited_upload_delta));
-    try insert.bindInt(10, try toI64(reduction.charged_download_delta));
-    try insert.bindInt(11, try toI64(reduction.seed_seconds_delta));
-    try insert.bindBlob(12, &observation.observation_id);
-    try insert.bindInt(13, try toI64(observation.policy_generation));
-    if (reduction.counter_reset_anomaly)
-        try insert.bindText(14, "counter_reset")
-    else if (reduction.time_regression_anomaly)
-        try insert.bindText(14, "monotonic_time_regression")
-    else
-        try insert.bindNull(14);
-    try insert.stepDone();
+    _ = try model.Ledger.insert(tx, .{
+        .observed_at = observation.observed_wall_seconds,
+        .committed_at = committed_at,
+        .user_id = try toI64(observation.principal_id),
+        .torrent_id = try toI64(observation.torrent_id),
+        .session_id = if (session_id == 0) null else session_id,
+        .kind = ledgerKind(observation, reduction),
+        .raw_upload_delta = try toI64(reduction.raw_upload_delta),
+        .raw_download_delta = try toI64(reduction.raw_download_delta),
+        .credited_upload_delta = try toI64(reduction.credited_upload_delta),
+        .charged_download_delta = try toI64(reduction.charged_download_delta),
+        .seed_seconds_delta = try toI64(reduction.seed_seconds_delta),
+        .source_observation_id = observation.observation_id,
+        .policy_generation = try toI64(observation.policy_generation),
+        .detail_code = if (reduction.counter_reset_anomaly)
+            "counter_reset"
+        else if (reduction.time_regression_anomaly)
+            "monotonic_time_regression"
+        else
+            null,
+    });
 }
 
 fn recordHeldCredit(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     amount: u64,
 ) !void {
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO held_credits(" ++
-            "source_observation_id,user_id,torrent_id,amount," ++
-            "policy_generation,held_at,state" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,'held');",
-    );
-    defer insert.finalize();
-    try insert.bindBlob(1, &observation.observation_id);
-    try insert.bindInt(2, try toI64(observation.principal_id));
-    try insert.bindInt(3, try toI64(observation.torrent_id));
-    try insert.bindInt(4, try toI64(amount));
-    try insert.bindInt(5, try toI64(observation.policy_generation));
-    try insert.bindInt(6, observation.observed_wall_seconds);
-    try insert.stepDone();
+    _ = try model.HeldCredits.insert(tx, .{
+        .source_observation_id = observation.observation_id,
+        .user_id = try toI64(observation.principal_id),
+        .torrent_id = try toI64(observation.torrent_id),
+        .amount = try toI64(amount),
+        .policy_generation = try toI64(observation.policy_generation),
+        .held_at = observation.observed_wall_seconds,
+        .state = .held,
+    });
 }
 
 fn recordSource(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     session_id: i64,
 ) !void {
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO ip_history(" ++
-            "user_id,session_id,family,prefix,address_fingerprint," ++
-            "first_seen_at,last_seen_at,credential_id" ++
-            ") VALUES(?1,?2,?3,NULL,?4,?5,?5,?6) " ++
-            "ON CONFLICT(user_id,session_id,family,address_fingerprint) " ++
-            "DO UPDATE SET last_seen_at=" ++
-            "max(ip_history.last_seen_at,excluded.last_seen_at);",
-    );
-    defer insert.finalize();
-    try insert.bindInt(1, try toI64(observation.principal_id));
-    try insert.bindInt(2, session_id);
-    try insert.bindInt(3, if (observation.source_family == .v4) 4 else 6);
-    try insert.bindBlob(4, &observation.source_fingerprint);
-    try insert.bindInt(5, observation.observed_wall_seconds);
-    try insert.bindInt(6, try toI64(observation.credential_id));
-    try insert.stepDone();
+    const user_id = try toI64(observation.principal_id);
+    const session: ?i64 = if (session_id == 0) null else session_id;
+    const family: i64 = if (observation.source_family == .v4) 4 else 6;
+    if (session != null) {
+        if (try model.IpHistoryTable.getUnique(tx, 0, .{
+            user_id,
+            session,
+            family,
+            observation.source_fingerprint,
+        })) |existing| {
+            var row = existing;
+            row.last_seen_at = @max(row.last_seen_at, observation.observed_wall_seconds);
+            try model.IpHistoryTable.update(tx, row);
+            return;
+        }
+    }
+    _ = try model.IpHistoryTable.insert(tx, .{
+        .user_id = user_id,
+        .session_id = session,
+        .family = family,
+        .address_fingerprint = observation.source_fingerprint,
+        .first_seen_at = observation.observed_wall_seconds,
+        .last_seen_at = observation.observed_wall_seconds,
+        .credential_id = try toI64(observation.credential_id),
+    });
 }
 
 fn recordAnomalies(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     session_id: i64,
     previous: ?reducer.SessionState,
     reduction: reducer.Reduction,
     policy: EvidencePolicy,
 ) !void {
+    const session: ?i64 = session_id;
     if (reduction.counter_reset_anomaly)
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "counter_reset",
-            30,
-            "{\"detail\":\"counter_reset\"}",
-        );
+        try upsertAnomaly(tx, observation, session, "counter_reset", 30, "{\"detail\":\"counter_reset\"}");
     if (reduction.time_regression_anomaly)
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "monotonic_time_regression",
-            20,
-            "{\"detail\":\"monotonic_time_regression\"}",
-        );
+        try upsertAnomaly(tx, observation, session, "monotonic_time_regression", 20, "{\"detail\":\"monotonic_time_regression\"}");
     if (reduction.disposition == .stale)
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "stale_sequence",
-            15,
-            "{\"detail\":\"stale_session_sequence\"}",
-        );
+        try upsertAnomaly(tx, observation, session, "stale_sequence", 15, "{\"detail\":\"stale_session_sequence\"}");
     if (observation.client_classification == .warned)
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "client_claim_warning",
-            10,
-            "{\"detail\":\"spoofable_client_claim\"}",
-        );
+        try upsertAnomaly(tx, observation, session, "client_claim_warning", 10, "{\"detail\":\"spoofable_client_claim\"}");
     if (policy.large_baseline_bytes != 0 and
         reduction.disposition == .baseline and
         (observation.uploaded >= policy.large_baseline_bytes or
             observation.downloaded >= policy.large_baseline_bytes))
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "large_baseline",
-            20,
-            "{\"detail\":\"large_uncredited_baseline\"}",
-        );
+        try upsertAnomaly(tx, observation, session, "large_baseline", 20, "{\"detail\":\"large_uncredited_baseline\"}");
 
     if (previous) |prior| {
         if (observation.event == .started and !prior.stopped)
-            try upsertAnomaly(
-                allocator,
-                database,
-                observation,
-                session_id,
-                "unexpected_started",
-                10,
-                "{\"detail\":\"started_while_session_active\"}",
-            );
+            try upsertAnomaly(tx, observation, session, "unexpected_started", 10, "{\"detail\":\"started_while_session_active\"}");
         if (observation.event == .completed and
             prior.completed_in_epoch and !reduction.snatch)
-            try upsertAnomaly(
-                allocator,
-                database,
-                observation,
-                session_id,
-                "duplicate_completion",
-                10,
-                "{\"detail\":\"completion_already_recorded\"}",
-            );
+            try upsertAnomaly(tx, observation, session, "duplicate_completion", 10, "{\"detail\":\"completion_already_recorded\"}");
         if (prior.stopped and observation.event != .started and
             observation.event != .stopped)
-            try upsertAnomaly(
-                allocator,
-                database,
-                observation,
-                session_id,
-                "ghost_reappearance",
-                25,
-                "{\"detail\":\"stopped_session_reappeared\"}",
-            );
+            try upsertAnomaly(tx, observation, session, "ghost_reappearance", 25, "{\"detail\":\"stopped_session_reappeared\"}");
         if (reduction.disposition == .update and
             reduction.raw_download_delta != 0 and
             observation.left > prior.last_left)
-            try upsertAnomaly(
-                allocator,
-                database,
-                observation,
-                session_id,
-                "left_counter_mismatch",
-                20,
-                "{\"detail\":\"left_increased_with_download\"}",
-            );
+            try upsertAnomaly(tx, observation, session, "left_counter_mismatch", 20, "{\"detail\":\"left_increased_with_download\"}");
         if (reduction.disposition == .update and
             observation.observed_monotonic_seconds >
                 prior.last_monotonic_seconds)
         {
             const elapsed = observation.observed_monotonic_seconds -
                 prior.last_monotonic_seconds;
-            if (exceedsRate(
-                reduction.raw_upload_delta,
-                elapsed,
-                policy.maximum_upload_bytes_per_second,
-            ))
-                try upsertAnomaly(
-                    allocator,
-                    database,
-                    observation,
-                    session_id,
-                    "upload_speed_envelope",
-                    35,
-                    "{\"detail\":\"upload_delta_above_envelope\"}",
-                );
-            if (exceedsRate(
-                reduction.raw_download_delta,
-                elapsed,
-                policy.maximum_download_bytes_per_second,
-            ))
-                try upsertAnomaly(
-                    allocator,
-                    database,
-                    observation,
-                    session_id,
-                    "download_speed_envelope",
-                    35,
-                    "{\"detail\":\"download_delta_above_envelope\"}",
-                );
+            if (exceedsRate(reduction.raw_upload_delta, elapsed, policy.maximum_upload_bytes_per_second))
+                try upsertAnomaly(tx, observation, session, "upload_speed_envelope", 35, "{\"detail\":\"upload_delta_above_envelope\"}");
+            if (exceedsRate(reduction.raw_download_delta, elapsed, policy.maximum_download_bytes_per_second))
+                try upsertAnomaly(tx, observation, session, "download_speed_envelope", 35, "{\"detail\":\"download_delta_above_envelope\"}");
         }
     }
 
@@ -844,192 +599,146 @@ fn recordAnomalies(
     );
     if (policy.maximum_keys_per_peer != 0 and
         observation.flags.inserted_session and
-        try distinctPeerKeys(
-            allocator,
-            database,
-            observation,
-            cutoff,
-        ) > policy.maximum_keys_per_peer)
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "peer_key_churn",
-            25,
-            "{\"detail\":\"peer_exceeded_distinct_key_window\"}",
-        );
+        try distinctPeerKeys(tx, observation, cutoff) > policy.maximum_keys_per_peer)
+        try upsertAnomaly(tx, observation, session, "peer_key_churn", 25, "{\"detail\":\"peer_exceeded_distinct_key_window\"}");
     if (policy.maximum_sources_per_credential != 0 and
-        try distinctCredentialSources(
-            allocator,
-            database,
-            observation,
-            cutoff,
-        ) > policy.maximum_sources_per_credential)
-        try upsertAnomaly(
-            allocator,
-            database,
-            observation,
-            session_id,
-            "credential_source_churn",
-            30,
-            "{\"detail\":\"credential_exceeded_source_window\"}",
-        );
+        try distinctCredentialSources(tx, observation, cutoff) > policy.maximum_sources_per_credential)
+        try upsertAnomaly(tx, observation, session, "credential_source_churn", 30, "{\"detail\":\"credential_exceeded_source_window\"}");
 }
 
+/// Coalesces into the newest open anomaly of the same identity and kind,
+/// or opens a new case.
 fn upsertAnomaly(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
-    session_id: i64,
+    session_id: ?i64,
     kind: []const u8,
     severity: i64,
     evidence: []const u8,
 ) !void {
-    var update = try database.prepare(
-        allocator,
-        "UPDATE anomalies SET severity=max(severity,?5)," ++
-            "evidence_json=?6,last_seen_at=max(last_seen_at,?4)," ++
-            "count=CASE WHEN count=9223372036854775807 THEN count " ++
-            "ELSE count+1 END,score_dirty=1 " ++
-            "WHERE id=(SELECT id FROM anomalies " ++
-            "WHERE user_id=?1 AND torrent_id=?2 AND session_id=?3 " ++
-            "AND kind=?7 AND state='open' ORDER BY id DESC LIMIT 1);",
+    const user_id = try toI64(observation.principal_id);
+    const torrent_id: ?i64 = try toI64(observation.torrent_id);
+    var newest = try model.Anomalies.scanIndex(
+        tx,
+        2,
+        .{ user_id, torrent_id, session_id, kind, model.AnomalyState.open },
+        .{ .reverse = true },
     );
-    defer update.finalize();
-    try update.bindInt(1, try toI64(observation.principal_id));
-    try update.bindInt(2, try toI64(observation.torrent_id));
-    try update.bindInt(3, session_id);
-    try update.bindInt(4, observation.observed_wall_seconds);
-    try update.bindInt(5, severity);
-    try update.bindText(6, evidence);
-    try update.bindText(7, kind);
-    try update.stepDone();
-    if (database.changes() != 0) return;
-
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO anomalies(" ++
-            "user_id,torrent_id,session_id,kind,severity,evidence_json," ++
-            "first_seen_at,last_seen_at,count,state" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?7,1,'open');",
-    );
-    defer insert.finalize();
-    try insert.bindInt(1, try toI64(observation.principal_id));
-    try insert.bindInt(2, try toI64(observation.torrent_id));
-    try insert.bindInt(3, session_id);
-    try insert.bindText(4, kind);
-    try insert.bindInt(5, severity);
-    try insert.bindText(6, evidence);
-    try insert.bindInt(7, observation.observed_wall_seconds);
-    try insert.stepDone();
-}
-
-fn exceedsRate(delta: u64, elapsed: u64, maximum: u64) bool {
-    if (maximum == 0 or elapsed == 0) return false;
-    const envelope = std.math.mul(u64, elapsed, maximum) catch
-        std.math.maxInt(u64);
-    return delta > envelope;
+    defer newest.deinit();
+    if (try newest.next()) |existing| {
+        var row = existing;
+        row.severity = @max(row.severity, severity);
+        row.evidence_json = evidence;
+        row.last_seen_at = @max(row.last_seen_at, observation.observed_wall_seconds);
+        if (row.count != std.math.maxInt(i64)) row.count += 1;
+        row.score_dirty = true;
+        try model.Anomalies.update(tx, row);
+        return;
+    }
+    _ = try model.Anomalies.insert(tx, .{
+        .user_id = user_id,
+        .torrent_id = torrent_id,
+        .session_id = session_id,
+        .kind = kind,
+        .severity = severity,
+        .evidence_json = evidence,
+        .first_seen_at = observation.observed_wall_seconds,
+        .last_seen_at = observation.observed_wall_seconds,
+        .state = .open,
+    });
 }
 
 fn distinctPeerKeys(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     cutoff: i64,
 ) !u32 {
-    var query = try database.prepare(
-        allocator,
-        "SELECT count(DISTINCT announce_key) FROM accounting_sessions " ++
-            "WHERE user_id=?1 AND torrent_id=?2 AND " ++
-            "peer_fingerprint=?3 AND last_seen_at>=?4;",
+    const user_id = try toI64(observation.principal_id);
+    const torrent_id = try toI64(observation.torrent_id);
+    var keys: std.AutoHashMapUnmanaged(i64, void) = .empty;
+    var rows = try model.Sessions.scanIndexFrom(
+        tx,
+        2,
+        .{ user_id, torrent_id, observation.peer_fingerprint },
+        .{ user_id, torrent_id, observation.peer_fingerprint, cutoff },
+        .{},
     );
-    defer query.finalize();
-    try query.bindInt(1, try toI64(observation.principal_id));
-    try query.bindInt(2, try toI64(observation.torrent_id));
-    try query.bindBlob(3, &observation.peer_fingerprint);
-    try query.bindInt(4, cutoff);
-    if (try query.step() != .row) return error.EvidenceQueryFailed;
-    return std.math.cast(u32, query.columnInt(0)) orelse
-        error.InvalidEvidenceCount;
+    defer rows.deinit();
+    while (try rows.next()) |row| try keys.put(tx.allocator(), row.announce_key, {});
+    return std.math.cast(u32, keys.count()) orelse error.InvalidEvidenceCount;
 }
 
 fn distinctCredentialSources(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     cutoff: i64,
 ) !u32 {
-    var query = try database.prepare(
-        allocator,
-        "SELECT count(DISTINCT address_fingerprint) FROM ip_history " ++
-            "WHERE credential_id=?1 AND last_seen_at>=?2;",
+    const credential: ?i64 = try toI64(observation.credential_id);
+    var sources: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    var rows = try model.IpHistoryTable.scanIndexFrom(
+        tx,
+        1,
+        .{credential},
+        .{ credential, cutoff },
+        .{},
     );
-    defer query.finalize();
-    try query.bindInt(1, try toI64(observation.credential_id));
-    try query.bindInt(2, cutoff);
-    if (try query.step() != .row) return error.EvidenceQueryFailed;
-    return std.math.cast(u32, query.columnInt(0)) orelse
-        error.InvalidEvidenceCount;
+    defer rows.deinit();
+    while (try rows.next()) |row| try sources.put(tx.allocator(), row.address_fingerprint, {});
+    return std.math.cast(u32, sources.count()) orelse error.InvalidEvidenceCount;
+}
+
+fn addTotal(value: i64, delta: u64) !i64 {
+    return std.math.add(i64, value, try toI64(delta)) catch error.AccountingValueOutOfRange;
 }
 
 fn updateAggregates(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     session_id: i64,
     reduction: reducer.Reduction,
     session_seed_seconds: u64,
 ) !void {
-    const snatch_delta: i64 = @intFromBool(reduction.snatch);
-    var user = try database.prepare(
-        allocator,
-        "UPDATE user_totals SET raw_uploaded=raw_uploaded+?2," ++
-            "raw_downloaded=raw_downloaded+?3," ++
-            "credited_uploaded=credited_uploaded+?4," ++
-            "charged_downloaded=charged_downloaded+?5," ++
-            "seed_seconds=seed_seconds+?6,snatches=snatches+?7," ++
-            "updated_at=?8 WHERE user_id=?1;",
-    );
-    defer user.finalize();
-    try bindDeltas(&user, observation, reduction, snatch_delta);
-    try user.stepDone();
+    const user_id = try toI64(observation.principal_id);
+    const torrent_id = try toI64(observation.torrent_id);
+    const snatch_delta: u64 = @intFromBool(reduction.snatch);
+    if (try model.UserTotalsTable.get(tx, .{user_id})) |existing| {
+        var totals = existing;
+        totals.raw_uploaded = try addTotal(totals.raw_uploaded, reduction.raw_upload_delta);
+        totals.raw_downloaded = try addTotal(totals.raw_downloaded, reduction.raw_download_delta);
+        totals.credited_uploaded = try addTotal(totals.credited_uploaded, reduction.credited_upload_delta);
+        totals.charged_downloaded = try addTotal(totals.charged_downloaded, reduction.charged_download_delta);
+        totals.seed_seconds = try addTotal(totals.seed_seconds, reduction.seed_seconds_delta);
+        totals.snatches = try addTotal(totals.snatches, snatch_delta);
+        totals.updated_at = observation.observed_wall_seconds;
+        try model.UserTotalsTable.update(tx, totals);
+    }
 
-    var torrent = try database.prepare(
-        allocator,
-        "INSERT INTO user_torrent_totals(" ++
-            "user_id,torrent_id,raw_uploaded,raw_downloaded," ++
-            "credited_uploaded,charged_downloaded,seed_seconds,snatches," ++
-            "last_activity_at" ++
-            ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) " ++
-            "ON CONFLICT(user_id,torrent_id) DO UPDATE SET " ++
-            "raw_uploaded=raw_uploaded+excluded.raw_uploaded," ++
-            "raw_downloaded=raw_downloaded+excluded.raw_downloaded," ++
-            "credited_uploaded=credited_uploaded+excluded.credited_uploaded," ++
-            "charged_downloaded=charged_downloaded+" ++
-            "excluded.charged_downloaded," ++
-            "seed_seconds=seed_seconds+excluded.seed_seconds," ++
-            "snatches=snatches+excluded.snatches," ++
-            "last_activity_at=excluded.last_activity_at;",
-    );
-    defer torrent.finalize();
-    try torrent.bindInt(1, try toI64(observation.principal_id));
-    try torrent.bindInt(2, try toI64(observation.torrent_id));
-    try torrent.bindInt(3, try toI64(reduction.raw_upload_delta));
-    try torrent.bindInt(4, try toI64(reduction.raw_download_delta));
-    try torrent.bindInt(5, try toI64(reduction.credited_upload_delta));
-    try torrent.bindInt(6, try toI64(reduction.charged_download_delta));
-    try torrent.bindInt(7, try toI64(reduction.seed_seconds_delta));
-    try torrent.bindInt(8, snatch_delta);
-    try torrent.bindInt(9, observation.observed_wall_seconds);
-    try torrent.stepDone();
+    if (try model.UserTorrentTotalsTable.get(tx, .{ user_id, torrent_id })) |existing| {
+        var totals = existing;
+        totals.raw_uploaded = try addTotal(totals.raw_uploaded, reduction.raw_upload_delta);
+        totals.raw_downloaded = try addTotal(totals.raw_downloaded, reduction.raw_download_delta);
+        totals.credited_uploaded = try addTotal(totals.credited_uploaded, reduction.credited_upload_delta);
+        totals.charged_downloaded = try addTotal(totals.charged_downloaded, reduction.charged_download_delta);
+        totals.seed_seconds = try addTotal(totals.seed_seconds, reduction.seed_seconds_delta);
+        totals.snatches = try addTotal(totals.snatches, snatch_delta);
+        totals.last_activity_at = observation.observed_wall_seconds;
+        try model.UserTorrentTotalsTable.update(tx, totals);
+    } else {
+        _ = try model.UserTorrentTotalsTable.insert(tx, .{
+            .user_id = user_id,
+            .torrent_id = torrent_id,
+            .raw_uploaded = try toI64(reduction.raw_upload_delta),
+            .raw_downloaded = try toI64(reduction.raw_download_delta),
+            .credited_uploaded = try toI64(reduction.credited_upload_delta),
+            .charged_downloaded = try toI64(reduction.charged_download_delta),
+            .seed_seconds = try toI64(reduction.seed_seconds_delta),
+            .snatches = try toI64(snatch_delta),
+            .last_activity_at = observation.observed_wall_seconds,
+        });
+    }
 
     if (reduction.snatch) {
-        const seed_policy = try loadSeedPolicy(
-            allocator,
-            database,
-            observation.torrent_id,
-        );
+        const seed_policy = try loadSeedPolicy(tx, observation.torrent_id);
         const has_obligation = if (seed_policy) |selected|
             selected.required_seed_seconds != 0 or
                 selected.minimum_ratio_bp != 0
@@ -1052,99 +761,67 @@ fn updateAggregates(
             )
         else
             null;
-        var snatch = try database.prepare(
-            allocator,
-            "INSERT INTO snatches(" ++
-                "user_id,torrent_id,session_id,completed_at," ++
-                "downloaded_in_epoch,seed_seconds,obligation_state," ++
-                "deadline_at,required_seed_seconds,required_ratio_bp," ++
-                "grace_until,policy_generation,allowed_active_violations" ++
-                ") VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10,?11,?12);",
-        );
-        defer snatch.finalize();
-        try snatch.bindInt(1, try toI64(observation.principal_id));
-        try snatch.bindInt(2, try toI64(observation.torrent_id));
-        try snatch.bindInt(3, session_id);
-        try snatch.bindInt(4, observation.observed_wall_seconds);
-        try snatch.bindInt(5, try toI64(reduction.next.epoch_downloaded));
-        try snatch.bindText(6, if (has_obligation) "open" else "none");
-        if (deadline_at) |value|
-            try snatch.bindInt(7, value)
-        else
-            try snatch.bindNull(7);
-        try snatch.bindInt(
-            8,
-            if (seed_policy) |selected|
+        _ = try model.Snatches.insert(tx, .{
+            .user_id = user_id,
+            .torrent_id = torrent_id,
+            .session_id = session_id,
+            .completed_at = observation.observed_wall_seconds,
+            .downloaded_in_epoch = try toI64(reduction.next.epoch_downloaded),
+            .obligation_state = if (has_obligation) .open else .none,
+            .deadline_at = deadline_at,
+            .required_seed_seconds = if (seed_policy) |selected|
                 try toI64(selected.required_seed_seconds)
             else
                 0,
-        );
-        try snatch.bindInt(
-            9,
-            if (seed_policy) |selected| selected.minimum_ratio_bp else 0,
-        );
-        if (grace_until) |value|
-            try snatch.bindInt(10, value)
-        else
-            try snatch.bindNull(10);
-        try snatch.bindInt(11, try toI64(observation.policy_generation));
-        try snatch.bindInt(
-            12,
-            if (seed_policy) |selected|
+            .required_ratio_bp = if (seed_policy) |selected| selected.minimum_ratio_bp else 0,
+            .grace_until = grace_until,
+            .policy_generation = try toI64(observation.policy_generation),
+            .allowed_active_violations = if (seed_policy) |selected|
                 selected.allowed_active_violations
             else
                 0,
-        );
-        try snatch.stepDone();
+        });
     }
     if (session_seed_seconds != 0) {
-        var seed = try database.prepare(
-            allocator,
-            "UPDATE snatches SET seed_seconds=seed_seconds+?2 " ++
-                "WHERE id=(SELECT id FROM snatches WHERE session_id=?1 " ++
-                "ORDER BY id DESC LIMIT 1);",
-        );
-        defer seed.finalize();
-        try seed.bindInt(1, session_id);
-        try seed.bindInt(2, try toI64(session_seed_seconds));
-        try seed.stepDone();
+        // The newest snatch of this session accrues the session's seeding.
+        var latest: ?model.Snatch = null;
+        var rows = try model.Snatches.scanIndex(tx, 0, .{session_id}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |row| {
+            if (latest == null or row.id > latest.?.id) latest = row;
+        }
+        if (latest) |found| {
+            var row = found;
+            row.seed_seconds = try addTotal(row.seed_seconds, session_seed_seconds);
+            try model.Snatches.update(tx, row);
+        }
     }
 }
 
-fn loadSeedPolicy(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
-    torrent_id: u64,
-) !?SeedPolicySnapshot {
-    var query = try database.prepare(
-        allocator,
-        "SELECT p.required_seed_seconds,p.minimum_ratio_bp," ++
-            "p.completion_grace_seconds,p.deadline_seconds," ++
-            "p.allowed_active_violations FROM torrent_seed_policies t " ++
-            "JOIN seed_policies p ON p.id=t.policy_id " ++
-            "WHERE t.torrent_id=?1 AND p.enabled=1;",
-    );
-    defer query.finalize();
-    try query.bindInt(1, try toI64(torrent_id));
-    if (try query.step() != .row) return null;
-    const required_seed_seconds = query.columnInt(0);
-    const minimum_ratio_bp = query.columnInt(1);
-    const completion_grace_seconds = query.columnInt(2);
-    const deadline_seconds = query.columnInt(3);
-    const allowed_active_violations = query.columnInt(4);
-    if (required_seed_seconds < 0 or minimum_ratio_bp < 0 or
-        minimum_ratio_bp > std.math.maxInt(u32) or
-        completion_grace_seconds < 0 or deadline_seconds < 0 or
-        allowed_active_violations < 0 or
-        allowed_active_violations > std.math.maxInt(u32))
+fn loadSeedPolicy(tx: *Tx, torrent_id: u64) !?SeedPolicySnapshot {
+    const link = try model.TorrentSeedPolicies.get(tx, .{try toI64(torrent_id)}) orelse return null;
+    const policy = try model.SeedPolicies.get(tx, .{link.policy_id}) orelse return null;
+    if (!policy.enabled) return null;
+    if (policy.required_seed_seconds < 0 or policy.minimum_ratio_bp < 0 or
+        policy.minimum_ratio_bp > std.math.maxInt(u32) or
+        policy.completion_grace_seconds < 0 or policy.deadline_seconds < 0 or
+        policy.allowed_active_violations < 0 or
+        policy.allowed_active_violations > std.math.maxInt(u32))
         return error.InvalidSeedPolicyRecord;
     return .{
-        .required_seed_seconds = @intCast(required_seed_seconds),
-        .minimum_ratio_bp = @intCast(minimum_ratio_bp),
-        .completion_grace_seconds = @intCast(completion_grace_seconds),
-        .deadline_seconds = @intCast(deadline_seconds),
-        .allowed_active_violations = @intCast(allowed_active_violations),
+        .required_seed_seconds = @intCast(policy.required_seed_seconds),
+        .minimum_ratio_bp = @intCast(policy.minimum_ratio_bp),
+        .completion_grace_seconds = @intCast(policy.completion_grace_seconds),
+        .deadline_seconds = @intCast(policy.deadline_seconds),
+        .allowed_active_violations = @intCast(policy.allowed_active_violations),
     };
+}
+
+fn exceedsRate(delta: u64, elapsed: u64, maximum: u64) bool {
+    if (maximum == 0 or elapsed == 0) return false;
+    const envelope = std.math.mul(u64, elapsed, maximum) catch
+        std.math.maxInt(u64);
+    return delta > envelope;
 }
 
 fn addWallSeconds(now: i64, seconds: u64) !i64 {
@@ -1154,9 +831,11 @@ fn addWallSeconds(now: i64, seconds: u64) !i64 {
         return error.AccountingValueOutOfRange;
 }
 
+/// Merges the new seeding interval with every stored interval it overlaps
+/// or touches and returns only the newly covered seconds, so overlapping
+/// sessions of one principal never double-credit seed time.
 fn creditSeedCoverage(
-    allocator: std.mem.Allocator,
-    database: *storage.Database,
+    tx: *Tx,
     observation: observation_mod.Observation,
     process_epoch: u64,
     session_seconds: u64,
@@ -1164,66 +843,34 @@ fn creditSeedCoverage(
     const end_seconds = observation.observed_monotonic_seconds;
     if (session_seconds > end_seconds)
         return error.InvalidSeedInterval;
-    var merged_start = end_seconds - session_seconds;
+    const start_seconds = end_seconds - session_seconds;
+    var merged_start = start_seconds;
     var merged_end = end_seconds;
     var existing_coverage: u64 = 0;
-    var query = try database.prepare(
-        allocator,
-        "SELECT start_monotonic_seconds,end_monotonic_seconds " ++
-            "FROM seed_coverage_intervals " ++
-            "WHERE process_epoch=?1 AND user_id=?2 AND torrent_id=?3 " ++
-            "AND end_monotonic_seconds>=?4 " ++
-            "AND start_monotonic_seconds<=?5 " ++
-            "ORDER BY start_monotonic_seconds;",
-    );
-    defer query.finalize();
-    try query.bindInt(1, try toI64(process_epoch));
-    try query.bindInt(2, try toI64(observation.principal_id));
-    try query.bindInt(3, try toI64(observation.torrent_id));
-    try query.bindInt(4, try toI64(merged_start));
-    try query.bindInt(5, try toI64(merged_end));
-    while (try query.step() == .row) {
-        const start = try fromI64(query.columnInt(0));
-        const end = try fromI64(query.columnInt(1));
+    const epoch = try toI64(process_epoch);
+    const user_id = try toI64(observation.principal_id);
+    const torrent_id = try toI64(observation.torrent_id);
+    var overlapping: std.ArrayList(model.SeedCoverageInterval) = .empty;
+    var rows = try model.SeedCoverage.scan(tx, .{ epoch, user_id, torrent_id }, .{});
+    defer rows.deinit();
+    while (try rows.next()) |row| {
+        const start = try fromI64(row.start_monotonic_seconds);
+        const end = try fromI64(row.end_monotonic_seconds);
         if (end <= start) return error.InvalidStoredSeedInterval;
-        existing_coverage = try std.math.add(
-            u64,
-            existing_coverage,
-            end - start,
-        );
+        if (end < start_seconds or start > end_seconds) continue;
+        existing_coverage = try std.math.add(u64, existing_coverage, end - start);
         merged_start = @min(merged_start, start);
         merged_end = @max(merged_end, end);
+        try overlapping.append(tx.allocator(), row);
     }
-
-    var remove = try database.prepare(
-        allocator,
-        "DELETE FROM seed_coverage_intervals " ++
-            "WHERE process_epoch=?1 AND user_id=?2 AND torrent_id=?3 " ++
-            "AND end_monotonic_seconds>=?4 " ++
-            "AND start_monotonic_seconds<=?5;",
-    );
-    defer remove.finalize();
-    try remove.bindInt(1, try toI64(process_epoch));
-    try remove.bindInt(2, try toI64(observation.principal_id));
-    try remove.bindInt(3, try toI64(observation.torrent_id));
-    try remove.bindInt(4, try toI64(merged_start));
-    try remove.bindInt(5, try toI64(merged_end));
-    try remove.stepDone();
-
-    var insert = try database.prepare(
-        allocator,
-        "INSERT INTO seed_coverage_intervals(" ++
-            "process_epoch,user_id,torrent_id," ++
-            "start_monotonic_seconds,end_monotonic_seconds" ++
-            ") VALUES(?1,?2,?3,?4,?5);",
-    );
-    defer insert.finalize();
-    try insert.bindInt(1, try toI64(process_epoch));
-    try insert.bindInt(2, try toI64(observation.principal_id));
-    try insert.bindInt(3, try toI64(observation.torrent_id));
-    try insert.bindInt(4, try toI64(merged_start));
-    try insert.bindInt(5, try toI64(merged_end));
-    try insert.stepDone();
+    for (overlapping.items) |row| try model.SeedCoverage.deleteRow(tx, row);
+    _ = try model.SeedCoverage.insert(tx, .{
+        .process_epoch = epoch,
+        .user_id = user_id,
+        .torrent_id = torrent_id,
+        .start_monotonic_seconds = try toI64(merged_start),
+        .end_monotonic_seconds = try toI64(merged_end),
+    });
 
     const merged_coverage = merged_end - merged_start;
     if (existing_coverage > merged_coverage)
@@ -1231,25 +878,9 @@ fn creditSeedCoverage(
     return merged_coverage - existing_coverage;
 }
 
-fn bindDeltas(
-    statement: *storage.Statement,
-    observation: observation_mod.Observation,
-    reduction: reducer.Reduction,
-    snatch_delta: i64,
-) !void {
-    try statement.bindInt(1, try toI64(observation.principal_id));
-    try statement.bindInt(2, try toI64(reduction.raw_upload_delta));
-    try statement.bindInt(3, try toI64(reduction.raw_download_delta));
-    try statement.bindInt(4, try toI64(reduction.credited_upload_delta));
-    try statement.bindInt(5, try toI64(reduction.charged_download_delta));
-    try statement.bindInt(6, try toI64(reduction.seed_seconds_delta));
-    try statement.bindInt(7, snatch_delta);
-    try statement.bindInt(8, observation.observed_wall_seconds);
-}
-
-fn stateName(state: reducer.SessionState) []const u8 {
-    if (state.stopped) return "stopped";
-    return if (state.last_left == 0) "seeder" else "leecher";
+fn sessionState(state: reducer.SessionState) model.SessionState {
+    if (state.stopped) return .stopped;
+    return if (state.last_left == 0) .seeder else .leecher;
 }
 
 fn ledgerKind(
@@ -1316,30 +947,64 @@ fn fixture(
     };
 }
 
+const testing_options: reducer.Options = .{
+    .announce_interval_seconds = 1800,
+    .seed_grace_seconds = 120,
+};
+
+/// Test fixture: user 1 and torrent 1 (all-zero info hash).
+fn seedIdentity(store: *storage.Store, name: []const u8) !void {
+    var tx = try store.write();
+    defer tx.deinit();
+    _ = try model.createUser(&tx, .{ .name = name, .created_at = 1 });
+    _ = try model.Torrents.insert(&tx, .{
+        .info_hash = @splat(0),
+        .size_bytes = 1000,
+        .access = .private,
+        .created_at = 1,
+        .updated_at = 1,
+    });
+    try tx.commit();
+}
+
+fn countAnomalies(tx: *Tx, kind: ?[]const u8, state: ?model.AnomalyState) !i64 {
+    var total: i64 = 0;
+    var rows = try model.Anomalies.scan(tx, .{}, .{});
+    defer rows.deinit();
+    while (try rows.next()) |row| {
+        if (kind) |wanted| if (!std.mem.eql(u8, row.kind, wanted)) continue;
+        if (state) |wanted| if (row.state != wanted) continue;
+        total += 1;
+    }
+    return total;
+}
+
+fn anomalyCount(tx: *Tx, kind: []const u8) !i64 {
+    var rows = try model.Anomalies.scan(tx, .{}, .{});
+    defer rows.deinit();
+    while (try rows.next()) |row| if (std.mem.eql(u8, row.kind, kind)) return row.count;
+    return error.TestExpectedAnomaly;
+}
+
 test "batch writer is cumulative, idempotent, ordered, and transactional" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'alice',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);" ++
-            "INSERT INTO seed_policies(" ++
-            "id,name,required_seed_seconds,deadline_seconds," ++
-            "minimum_ratio_bp,completion_grace_seconds," ++
-            "allowed_active_violations" ++
-            ") VALUES(1,'writer-test',3600,1000,20000,100,2);" ++
-            "INSERT INTO torrent_seed_policies(torrent_id,policy_id) " ++
-            "VALUES(1,1);",
-    );
-    const options: reducer.Options = .{
-        .announce_interval_seconds = 1800,
-        .seed_grace_seconds = 120,
-    };
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "alice");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        _ = try model.SeedPolicies.insert(&tx, .{
+            .name = "writer-test",
+            .required_seed_seconds = 3600,
+            .deadline_seconds = 1000,
+            .minimum_ratio_bp = 20000,
+            .completion_grace_seconds = 100,
+            .allowed_active_violations = 2,
+        });
+        _ = try model.TorrentSeedPolicies.insert(&tx, .{ .torrent_id = 1, .policy_id = 1 });
+        try tx.commit();
+    }
 
     var baseline_observation = fixture(1, 1);
     baseline_observation.event = .started;
@@ -1359,23 +1024,11 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
     completion.observed_monotonic_seconds = 120;
     completion.observed_wall_seconds = 1020;
 
-    const first = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{ baseline_observation, update, completion },
-        options,
-        1030,
-    );
+    const first = try applyBatch(store, &.{ baseline_observation, update, completion }, testing_options, 1030);
     try std.testing.expectEqual(@as(usize, 3), first.committed);
     try std.testing.expectEqual(@as(usize, 1), first.snatches);
 
-    const duplicate = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{completion},
-        options,
-        1040,
-    );
+    const duplicate = try applyBatch(store, &.{completion}, testing_options, 1040);
     try std.testing.expectEqual(@as(usize, 1), duplicate.duplicates);
     try std.testing.expectEqual(@as(usize, 0), duplicate.committed);
 
@@ -1401,74 +1054,41 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
     stopped.flags.removed_session = true;
     stopped.observed_monotonic_seconds = 4010;
     stopped.observed_wall_seconds = 1060;
-    const second = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{ stale, seeding, reset, stopped },
-        options,
-        1070,
-    );
+    const second = try applyBatch(store, &.{ stale, seeding, reset, stopped }, testing_options, 1070);
     try std.testing.expectEqual(@as(usize, 1), second.stale);
     try std.testing.expectEqual(@as(usize, 4), second.committed);
     try std.testing.expectEqual(@as(usize, 1), second.resets);
 
-    var totals = try store.database.prepare(
-        std.testing.allocator,
-        "SELECT raw_uploaded,raw_downloaded,credited_uploaded," ++
-            "charged_downloaded,seed_seconds,snatches FROM user_totals " ++
-            "WHERE user_id=1;",
-    );
-    defer totals.finalize();
-    try totals.stepRow();
-    try std.testing.expectEqual(@as(i64, 110), totals.columnInt(0));
-    try std.testing.expectEqual(@as(i64, 100), totals.columnInt(1));
-    try std.testing.expectEqual(@as(i64, 220), totals.columnInt(2));
-    try std.testing.expectEqual(@as(i64, 50), totals.columnInt(3));
-    try std.testing.expectEqual(@as(i64, 1925), totals.columnInt(4));
-    try std.testing.expectEqual(@as(i64, 1), totals.columnInt(5));
-    try std.testing.expectEqual(
-        @as(i64, 7),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_ledger;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM snatches " ++
-                "WHERE downloaded_in_epoch=100 AND seed_seconds=1925 " ++
-                "AND obligation_state='open' " ++
-                "AND required_seed_seconds=3600 " ++
-                "AND required_ratio_bp=20000 AND grace_until=1120 " ++
-                "AND deadline_at=2020 AND policy_generation=1 " ++
-                "AND allowed_active_violations=2;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_sessions " ++
-                "WHERE state='stopped' AND last_sequence=6;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM ip_history;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies " ++
-                "WHERE kind='counter_reset' AND state='open';",
-        ),
-    );
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+        try std.testing.expectEqual(@as(i64, 110), totals.raw_uploaded);
+        try std.testing.expectEqual(@as(i64, 100), totals.raw_downloaded);
+        try std.testing.expectEqual(@as(i64, 220), totals.credited_uploaded);
+        try std.testing.expectEqual(@as(i64, 50), totals.charged_downloaded);
+        try std.testing.expectEqual(@as(i64, 1925), totals.seed_seconds);
+        try std.testing.expectEqual(@as(i64, 1), totals.snatches);
+        try std.testing.expectEqual(@as(u64, 7), try model.Ledger.count(&tx));
+        const snatches = try model.Snatches.collect(&tx, .{});
+        try std.testing.expectEqual(@as(usize, 1), snatches.len);
+        const snatch = snatches[0];
+        try std.testing.expectEqual(@as(i64, 100), snatch.downloaded_in_epoch);
+        try std.testing.expectEqual(@as(i64, 1925), snatch.seed_seconds);
+        try std.testing.expectEqual(model.ObligationState.open, snatch.obligation_state);
+        try std.testing.expectEqual(@as(i64, 3600), snatch.required_seed_seconds);
+        try std.testing.expectEqual(@as(i64, 20000), snatch.required_ratio_bp);
+        try std.testing.expectEqual(@as(?i64, 1120), snatch.grace_until);
+        try std.testing.expectEqual(@as(?i64, 2020), snatch.deadline_at);
+        try std.testing.expectEqual(@as(i64, 1), snatch.policy_generation);
+        try std.testing.expectEqual(@as(i64, 2), snatch.allowed_active_violations);
+        const sessions = try model.Sessions.collect(&tx, .{});
+        try std.testing.expectEqual(@as(usize, 1), sessions.len);
+        try std.testing.expectEqual(model.SessionState.stopped, sessions[0].state);
+        try std.testing.expectEqual(@as(i64, 6), sessions[0].last_sequence);
+        try std.testing.expectEqual(@as(u64, 1), try model.IpHistoryTable.count(&tx));
+        try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, "counter_reset", .open));
+    }
 
     var valid = fixture(10, 1);
     valid.session_tag = @splat(10);
@@ -1478,46 +1098,31 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
     invalid.session_incarnation = 3;
     invalid.torrent_id = 999;
     try std.testing.expectError(
-        error.DatabaseConstraintOrWriteFailed,
-        applyBatch(
-            std.testing.allocator,
-            &store.database,
-            &.{ valid, invalid },
-            options,
-            1080,
-        ),
+        error.ForeignKeyViolation,
+        applyBatch(store, &.{ valid, invalid }, testing_options, 1080),
     );
-    try std.testing.expectEqual(
-        @as(i64, 7),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_ledger;",
-        ),
-    );
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, 7), try model.Ledger.count(&tx));
 }
 
 test "evidence policy coalesces fixed traffic identity and claim anomalies" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'evidence',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);" ++
-            "UPDATE anomaly_policies SET " ++
-            "maximum_upload_bytes_per_second=100," ++
-            "maximum_download_bytes_per_second=100," ++
-            "large_baseline_bytes=500,maximum_keys_per_peer=1," ++
-            "maximum_sources_per_credential=1 WHERE id=1;",
-    );
-    const options: reducer.Options = .{
-        .announce_interval_seconds = 1800,
-        .seed_grace_seconds = 120,
-    };
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "evidence");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        var policy = (try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)})).?;
+        policy.maximum_upload_bytes_per_second = 100;
+        policy.maximum_download_bytes_per_second = 100;
+        policy.large_baseline_bytes = 500;
+        policy.maximum_keys_per_peer = 1;
+        policy.maximum_sources_per_credential = 1;
+        try model.AnomalyPolicies.update(&tx, policy);
+        try tx.commit();
+    }
     var baseline_observation = fixture(1, 1);
     baseline_observation.event = .started;
     baseline_observation.flags.inserted_session = true;
@@ -1539,28 +1144,11 @@ test "evidence policy coalesces fixed traffic identity and claim anomalies" {
     churn.flags.inserted_session = true;
     churn.source_fingerprint = @splat(8);
     churn.observed_wall_seconds = 1002;
-    _ = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{ baseline_observation, update, stale, churn },
-        options,
-        1010,
-    );
-    try std.testing.expectEqual(
-        @as(i64, 8),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies WHERE state='open';",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 3),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count FROM anomalies " ++
-                "WHERE kind='client_claim_warning';",
-        ),
-    );
+    _ = try applyBatch(store, &.{ baseline_observation, update, stale, churn }, testing_options, 1010);
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(i64, 8), try countAnomalies(&tx, null, .open));
+    try std.testing.expectEqual(@as(i64, 3), try anomalyCount(&tx, "client_claim_warning"));
     for ([_][]const u8{
         "large_baseline",
         "upload_speed_envelope",
@@ -1570,185 +1158,112 @@ test "evidence policy coalesces fixed traffic identity and claim anomalies" {
         "peer_key_churn",
         "credential_source_churn",
     }) |kind| {
-        var query = try store.database.prepare(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies WHERE kind=?1;",
-        );
-        defer query.finalize();
-        try query.bindText(1, kind);
-        try query.stepRow();
-        try std.testing.expectEqual(@as(i64, 1), query.columnInt(0));
+        try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, kind, null));
     }
 }
 
 test "evidence pruning is bounded and preserves active anomaly cases" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'retention',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);" ++
-            "UPDATE anomaly_policies SET retention_seconds=86400 " ++
-            "WHERE id=1;" ++
-            "INSERT INTO anomalies(" ++
-            "id,user_id,torrent_id,kind,severity,evidence_json," ++
-            "first_seen_at,last_seen_at,state" ++
-            ") VALUES" ++
-            "(1,1,1,'open-old',10,'{}',1,1000,'open')," ++
-            "(2,1,1,'review-old',10,'{}',1,1000,'reviewing')," ++
-            "(3,1,1,'resolved-old',10,'{}',1,1000,'resolved')," ++
-            "(4,1,1,'dismissed-old',10,'{}',1,1000,'dismissed')," ++
-            "(5,1,1,'resolved-new',10,'{}',190000,190000,'resolved');" ++
-            "INSERT INTO ip_history(" ++
-            "id,user_id,family,address_fingerprint," ++
-            "first_seen_at,last_seen_at" ++
-            ") VALUES" ++
-            "(1,1,6,zeroblob(16),1,1000)," ++
-            "(2,1,6,zeroblob(16),1,1001)," ++
-            "(3,1,6,zeroblob(16),190000,190000);",
-    );
-    const first = try pruneEvidence(
-        std.testing.allocator,
-        &store.database,
-        200_000,
-        3,
-    );
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "retention");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        var policy = (try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)})).?;
+        policy.retention_seconds = 86400;
+        try model.AnomalyPolicies.update(&tx, policy);
+        const cases = [_]struct { []const u8, i64, model.AnomalyState }{
+            .{ "open-old", 1000, .open },
+            .{ "review-old", 1000, .reviewing },
+            .{ "resolved-old", 1000, .resolved },
+            .{ "dismissed-old", 1000, .dismissed },
+            .{ "resolved-new", 190000, .resolved },
+        };
+        for (cases) |case| {
+            const anomaly = try model.Anomalies.insert(&tx, .{
+                .user_id = 1,
+                .torrent_id = 1,
+                .kind = case[0],
+                .severity = 10,
+                .evidence_json = "{}",
+                .first_seen_at = 1,
+                .last_seen_at = case[1],
+                .state = case[2],
+            });
+            _ = try model.ScoreContributions.insert(&tx, .{
+                .anomaly_id = anomaly.id,
+                .user_id = 1,
+                .decayed_at = 1,
+                .updated_at = 1,
+            });
+        }
+        for ([_][2]i64{ .{ 1, 1000 }, .{ 1, 1001 }, .{ 190000, 190000 } }) |times| {
+            _ = try model.IpHistoryTable.insert(&tx, .{
+                .user_id = 1,
+                .family = 6,
+                .address_fingerprint = @splat(0),
+                .first_seen_at = times[0],
+                .last_seen_at = times[1],
+            });
+        }
+        try tx.commit();
+    }
+    const first = try pruneEvidence(store, 200_000, 3);
     try std.testing.expectEqual(@as(usize, 2), first.anomalies);
     try std.testing.expectEqual(@as(usize, 1), first.source_history);
     try std.testing.expectEqual(@as(usize, 3), first.total());
-    try std.testing.expectEqual(
-        @as(i64, 3),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomalies WHERE " ++
-                "state IN ('open','reviewing');",
-        ),
-    );
-    const second = try pruneEvidence(
-        std.testing.allocator,
-        &store.database,
-        200_000,
-        1,
-    );
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 3), try model.Anomalies.count(&tx));
+        try std.testing.expectEqual(@as(u64, 3), try model.ScoreContributions.count(&tx));
+        try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, null, .open));
+        try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, null, .reviewing));
+    }
+    const second = try pruneEvidence(store, 200_000, 1);
     try std.testing.expectEqual(@as(usize, 1), second.source_history);
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM ip_history;",
-        ),
-    );
-    try std.testing.expectError(
-        error.InvalidPruneBatch,
-        pruneEvidence(
-            std.testing.allocator,
-            &store.database,
-            200_000,
-            0,
-        ),
-    );
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 1), try model.IpHistoryTable.count(&tx));
+    }
+    try std.testing.expectError(error.InvalidPruneBatch, pruneEvidence(store, 200_000, 0));
+    try store.integrityCheck(std.testing.allocator);
 }
 
 test "rejected announce evidence is durable idempotent and not accounting" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'rejected',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);",
-    );
-    const options: reducer.Options = .{
-        .announce_interval_seconds = 1800,
-        .seed_grace_seconds = 120,
-    };
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "rejected");
     var rejected = fixture(1, 1);
     rejected.flags.direct_evidence = .principal_session_limit;
-    const first = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{ rejected, rejected },
-        options,
-        1010,
-    );
+    const first = try applyBatch(store, &.{ rejected, rejected }, testing_options, 1010);
     try std.testing.expectEqual(@as(usize, 1), first.evidence);
     try std.testing.expectEqual(@as(usize, 1), first.duplicates);
-    try std.testing.expectEqual(
-        @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_ledger;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_sessions;",
-        ),
-    );
-
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try model.Ledger.count(&tx));
+        try std.testing.expectEqual(@as(u64, 0), try model.Sessions.count(&tx));
+    }
     var repeated = rejected;
     std.mem.writeInt(u64, repeated.observation_id[8..16], 2, .big);
     repeated.observed_wall_seconds += 1;
-    const second = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{repeated},
-        options,
-        1011,
-    );
+    const second = try applyBatch(store, &.{repeated}, testing_options, 1011);
     try std.testing.expectEqual(@as(usize, 1), second.evidence);
-    try std.testing.expectEqual(
-        @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM anomaly_evidence_events;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 2),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count FROM anomalies WHERE " ++
-                "kind='principal_session_limit';",
-        ),
-    );
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try model.EvidenceEvents.count(&tx));
+    try std.testing.expectEqual(@as(i64, 2), try anomalyCount(&tx, "principal_session_limit"));
 }
 
 test "heuristic hold preserves raw traffic and withholds only credited upload" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'held',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);",
-    );
-    const options: reducer.Options = .{
-        .announce_interval_seconds = 1800,
-        .seed_grace_seconds = 120,
-    };
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "held");
     var baseline = fixture(1, 1);
     baseline.event = .started;
     baseline.flags.inserted_session = true;
@@ -1757,70 +1272,29 @@ test "heuristic hold preserves raw traffic and withholds only credited upload" {
     update.observed_monotonic_seconds = 101;
     update.observed_wall_seconds = 1001;
     update.flags.hold_credit = true;
-    _ = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{ baseline, update },
-        options,
-        1010,
-    );
-    try std.testing.expectEqual(
-        @as(i64, 100),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT raw_uploaded FROM user_totals WHERE user_id=1;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT credited_uploaded FROM user_totals WHERE user_id=1;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 200),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT amount FROM held_credits WHERE state='held';",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 0),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT sum(credited_upload_delta) FROM accounting_ledger;",
-        ),
-    );
+    _ = try applyBatch(store, &.{ baseline, update }, testing_options, 1010);
+    var tx = try store.read();
+    defer tx.deinit();
+    const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(@as(i64, 100), totals.raw_uploaded);
+    try std.testing.expectEqual(@as(i64, 0), totals.credited_uploaded);
+    const held = try model.HeldCredits.collect(&tx, .{});
+    try std.testing.expectEqual(@as(usize, 1), held.len);
+    try std.testing.expectEqual(@as(i64, 200), held[0].amount);
+    try std.testing.expectEqual(model.HeldCreditState.held, held[0].state);
+    for (try model.Ledger.collect(&tx, .{})) |entry|
+        try std.testing.expectEqual(@as(i64, 0), entry.credited_upload_delta);
 }
 
 test "new process reconnects to one durable session and recovers byte delta" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'recovery',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);",
-    );
-    const options: reducer.Options = .{
-        .announce_interval_seconds = 1800,
-        .seed_grace_seconds = 120,
-    };
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "recovery");
     var baseline_observation = fixture(1, 1);
     baseline_observation.event = .started;
     baseline_observation.left = 0;
-    _ = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{baseline_observation},
-        options,
-        1000,
-    );
+    _ = try applyBatch(store, &.{baseline_observation}, testing_options, 1000);
 
     var recovered = fixture(1, 1);
     std.mem.writeInt(u64, recovered.observation_id[0..8], 88, .big);
@@ -1829,59 +1303,25 @@ test "new process reconnects to one durable session and recovers byte delta" {
     recovered.left = 0;
     recovered.observed_monotonic_seconds = 10_000;
     recovered.observed_wall_seconds = 2000;
-    _ = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{recovered},
-        options,
-        2000,
-    );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_sessions;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 88),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT process_epoch FROM accounting_sessions;",
-        ),
-    );
-    var totals = try store.database.prepare(
-        std.testing.allocator,
-        "SELECT raw_uploaded,raw_downloaded,credited_uploaded," ++
-            "charged_downloaded,seed_seconds FROM user_totals " ++
-            "WHERE user_id=1;",
-    );
-    defer totals.finalize();
-    try totals.stepRow();
-    try std.testing.expectEqual(@as(i64, 75), totals.columnInt(0));
-    try std.testing.expectEqual(@as(i64, 50), totals.columnInt(1));
-    try std.testing.expectEqual(@as(i64, 150), totals.columnInt(2));
-    try std.testing.expectEqual(@as(i64, 25), totals.columnInt(3));
-    try std.testing.expectEqual(@as(i64, 0), totals.columnInt(4));
+    _ = try applyBatch(store, &.{recovered}, testing_options, 2000);
+    var tx = try store.read();
+    defer tx.deinit();
+    const sessions = try model.Sessions.collect(&tx, .{});
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqual(@as(i64, 88), sessions[0].process_epoch);
+    const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(@as(i64, 75), totals.raw_uploaded);
+    try std.testing.expectEqual(@as(i64, 50), totals.raw_downloaded);
+    try std.testing.expectEqual(@as(i64, 150), totals.credited_uploaded);
+    try std.testing.expectEqual(@as(i64, 25), totals.charged_downloaded);
+    try std.testing.expectEqual(@as(i64, 0), totals.seed_seconds);
 }
 
 test "overlapping sessions credit only the user-torrent seed-time union" {
-    var store = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        ":memory:",
-    );
-    defer store.close();
-    try store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'seed-union',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1000,'private',1,1,1);",
-    );
-    const options: reducer.Options = .{
-        .announce_interval_seconds = 1800,
-        .seed_grace_seconds = 120,
-    };
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "seed-union");
     var first_a = fixture(1, 1);
     first_a.event = .started;
     first_a.left = 0;
@@ -1900,36 +1340,16 @@ test "overlapping sessions credit only the user-torrent seed-time union" {
     next_b.session_tag = @splat(2);
     next_b.session_incarnation = 2;
     next_b.observed_monotonic_seconds = 250;
-
-    _ = try applyBatch(
-        std.testing.allocator,
-        &store.database,
-        &.{ first_a, first_b, next_a, next_b },
-        options,
-        1100,
-    );
-    try std.testing.expectEqual(
-        @as(i64, 150),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT seed_seconds FROM user_torrent_totals " ++
-                "WHERE user_id=1 AND torrent_id=1;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM seed_coverage_intervals " ++
-                "WHERE start_monotonic_seconds=100 " ++
-                "AND end_monotonic_seconds=250;",
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(i64, 150),
-        try store.database.queryInt(
-            std.testing.allocator,
-            "SELECT sum(seed_seconds_delta) FROM accounting_ledger;",
-        ),
-    );
+    _ = try applyBatch(store, &.{ first_a, first_b, next_a, next_b }, testing_options, 1100);
+    var tx = try store.read();
+    defer tx.deinit();
+    const totals = (try model.UserTorrentTotalsTable.get(&tx, .{ @as(i64, 1), @as(i64, 1) })).?;
+    try std.testing.expectEqual(@as(i64, 150), totals.seed_seconds);
+    const intervals = try model.SeedCoverage.collect(&tx, .{});
+    try std.testing.expectEqual(@as(usize, 1), intervals.len);
+    try std.testing.expectEqual(@as(i64, 100), intervals[0].start_monotonic_seconds);
+    try std.testing.expectEqual(@as(i64, 250), intervals[0].end_monotonic_seconds);
+    var seed_total: i64 = 0;
+    for (try model.Ledger.collect(&tx, .{})) |entry| seed_total += entry.seed_seconds_delta;
+    try std.testing.expectEqual(@as(i64, 150), seed_total);
 }

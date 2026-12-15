@@ -39,7 +39,6 @@ pub const management_client = @import("management/client.zig");
 pub const management_profile = @import("management/profile.zig");
 pub const management_output = @import("management/output.zig");
 pub const control_cache = @import("control/cache.zig");
-pub const control_schema = @import("storage/schema.zig");
 pub const tls = @import("tls/mbedtls.zig");
 
 test {
@@ -83,5 +82,4 @@ test {
     _ = management_profile;
     _ = management_output;
     _ = control_cache;
-    _ = control_schema;
 }

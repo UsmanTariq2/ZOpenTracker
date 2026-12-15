@@ -18,10 +18,18 @@ pub const Options = struct {
     queue_capacity: usize = 4096,
     maximum_batch: usize = 4096,
     commit_interval_milliseconds: u32 = 100,
+    /// Unused since the libmdbx store: writers are serialized by the
+    /// environment's write lock and wait rather than fail. Kept so
+    /// existing configuration files remain valid.
     database_busy_timeout_milliseconds: u32 = 100,
     announce_interval_seconds: u64 = 1800,
     seed_grace_seconds: u64 = 120,
     history_key_file: ?[]const u8 = null,
+    /// Store flush policy (legacy names from the SQLite WAL era): the
+    /// store is flushed with `Store.sync` once this many committed bytes
+    /// are not yet on stable storage, or after the interval. In the
+    /// default durable mode every commit is already fsynced and the
+    /// flush is a cheap no-op; see docs/storage.md.
     wal_checkpoint_bytes: u64 = 64 * 1024 * 1024,
     wal_checkpoint_interval_seconds: u32 = 60,
     evidence_prune_interval_seconds: u32 = 3600,
@@ -34,7 +42,6 @@ pub const Pipeline = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     store: storage.ControlStore,
-    wal_path: []u8,
     queues: []queue_mod.Queue,
     batch_buffer: []observation.Observation,
     options: Options,
@@ -54,6 +61,8 @@ pub const Pipeline = struct {
     last_commit_wall_seconds: std.atomic.Value(i64) = .init(0),
     commit_latency_buckets: [commit_latency_bucket_count]std.atomic.Value(u64) =
         @splat(.init(0)),
+    /// Committed bytes not yet flushed to stable storage (reported under
+    /// the legacy `wal_bytes` metric name).
     wal_bytes: std.atomic.Value(u64) = .init(0),
     checkpoint_total: std.atomic.Value(u64) = .init(0),
     checkpoint_failure_total: std.atomic.Value(u64) = .init(0),
@@ -168,19 +177,12 @@ pub const Pipeline = struct {
             false,
         );
         errdefer store.close();
-        const wal_path = try std.fmt.allocPrint(
-            allocator,
-            "{s}-wal",
-            .{database_path},
-        );
-        errdefer allocator.free(wal_path);
-        const busy_sql = try std.fmt.allocPrint(
-            allocator,
-            "PRAGMA busy_timeout={d};",
-            .{options.database_busy_timeout_milliseconds},
-        );
-        defer allocator.free(busy_sql);
-        try store.database.exec(allocator, busy_sql);
+        // Another writer holding the slot past this bound fails the batch,
+        // which degrades admission rather than stalling the commit loop.
+        store.busy_timeout = .{
+            .io = io,
+            .milliseconds = options.database_busy_timeout_milliseconds,
+        };
 
         const queues = try allocator.alloc(queue_mod.Queue, worker_count);
         errdefer allocator.free(queues);
@@ -213,7 +215,6 @@ pub const Pipeline = struct {
             .io = io,
             .allocator = allocator,
             .store = store,
-            .wal_path = wal_path,
             .queues = queues,
             .batch_buffer = batch_buffer,
             .options = options,
@@ -227,7 +228,6 @@ pub const Pipeline = struct {
         self.allocator.free(self.queues);
         self.allocator.free(self.batch_buffer);
         self.store.close();
-        self.allocator.free(self.wal_path);
         self.* = undefined;
     }
 
@@ -384,8 +384,7 @@ pub const Pipeline = struct {
                     self.unpersisted_stops_total.load(.acquire);
                 if (unpersisted_stops > reported_unpersisted_stops) {
                     writer.recordStoppedCleanupLoss(
-                        self.allocator,
-                        &self.store.database,
+                        &self.store,
                         unpersisted_stops - reported_unpersisted_stops,
                         std.Io.Clock.real.now(self.io).toSeconds(),
                     ) catch {
@@ -435,8 +434,7 @@ pub const Pipeline = struct {
                             self.options.evidence_prune_interval_seconds)))
             {
                 const pruned = writer.pruneEvidence(
-                    self.allocator,
-                    &self.store.database,
+                    &self.store,
                     wall_now,
                     self.options.evidence_prune_batch,
                 ) catch {
@@ -480,8 +478,7 @@ pub const Pipeline = struct {
                 const commit_started = std.Io.Clock.awake.now(self.io);
                 const committed_at = std.Io.Clock.real.now(self.io).toSeconds();
                 const applied = writer.applyBatch(
-                    self.allocator,
-                    &self.store.database,
+                    &self.store,
                     self.batch_buffer[0..batch_len],
                     .{
                         .announce_interval_seconds = self.options.announce_interval_seconds,
@@ -577,35 +574,19 @@ pub const Pipeline = struct {
     }
 
     fn checkpoint(self: *Pipeline, now: i64) void {
-        const result = self.store.checkpointTruncate() catch {
+        self.store.sync() catch {
             _ = self.checkpoint_failure_total.fetchAdd(1, .monotonic);
             return;
         };
-        if (!result.busy) {
-            _ = self.checkpoint_total.fetchAdd(1, .monotonic);
-            self.last_checkpoint_wall_seconds.store(now, .release);
-        } else {
-            _ = self.checkpoint_failure_total.fetchAdd(1, .monotonic);
-        }
+        _ = self.checkpoint_total.fetchAdd(1, .monotonic);
+        self.last_checkpoint_wall_seconds.store(now, .release);
         _ = self.refreshWalBytes();
     }
 
     fn refreshWalBytes(self: *Pipeline) u64 {
-        const file = std.Io.Dir.cwd().statFile(
-            self.io,
-            self.wal_path,
-            .{},
-        ) catch |err| switch (err) {
-            error.FileNotFound => {
-                self.wal_bytes.store(0, .monotonic);
-                return 0;
-            },
-            else => {
-                return self.wal_bytes.load(.monotonic);
-            },
-        };
-        self.wal_bytes.store(file.size, .monotonic);
-        return file.size;
+        const info = self.store.info() catch return self.wal_bytes.load(.monotonic);
+        self.wal_bytes.store(info.unsynced_bytes, .monotonic);
+        return info.unsynced_bytes;
     }
 };
 
@@ -671,6 +652,30 @@ fn fixture(id: observation.ObservationId) observation.Observation {
     };
 }
 
+fn seedTestIdentity(store: *storage.Store, name: []const u8, with_torrent: bool) !void {
+    var tx = try store.write();
+    defer tx.deinit();
+    _ = try storage.model.createUser(&tx, .{ .name = name, .created_at = 1 });
+    if (with_torrent) _ = try storage.model.Torrents.insert(&tx, .{
+        .info_hash = @splat(0),
+        .size_bytes = 1,
+        .access = .private,
+        .created_at = 1,
+        .updated_at = 1,
+    });
+    try tx.commit();
+}
+
+fn stoppedCleanupLoss(store: *storage.Store) !i64 {
+    var tx = try store.read();
+    defer tx.deinit();
+    const row = (try storage.model.Incidents.get(
+        &tx,
+        .{storage.model.IncidentKind.stopped_cleanup_unpersisted},
+    )) orelse return 0;
+    return row.count;
+}
+
 test "pipeline allocates one bounded producer queue per worker" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -683,6 +688,7 @@ test "pipeline allocates one bounded producer queue per worker" {
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -723,6 +729,7 @@ test "a full producer queue rejects reservations within its exact bound" {
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -761,6 +768,7 @@ test "pipeline drains a published reservation and stops after durable commit" {
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -776,13 +784,7 @@ test "pipeline drains a published reservation and stops after durable commit" {
         },
     );
     defer pipeline.deinit();
-    try pipeline.store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'pipeline',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1,'private',1,1,1);",
-    );
+    try seedTestIdentity(&pipeline.store, "pipeline", true);
 
     var reserved = (try pipeline.reserve(0)).?;
     reserved.publish(fixture(reserved.observation_id));
@@ -820,13 +822,9 @@ test "pipeline drains a published reservation and stops after durable commit" {
         @as(u64, 0),
         pipeline.wal_bytes.load(.monotonic),
     );
-    try std.testing.expectEqual(
-        @as(i64, 1),
-        try pipeline.store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count(*) FROM accounting_ledger;",
-        ),
-    );
+    var tx = try pipeline.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try storage.model.Ledger.count(&tx));
 }
 
 test "reconciliation barrier fences admission and waits for a durable cut" {
@@ -841,6 +839,7 @@ test "reconciliation barrier fences admission and waits for a durable cut" {
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -856,13 +855,7 @@ test "reconciliation barrier fences admission and waits for a durable cut" {
         },
     );
     defer pipeline.deinit();
-    try pipeline.store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'barrier',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1,'private',1,1,1);",
-    );
+    try seedTestIdentity(&pipeline.store, "barrier", true);
 
     var entered_before_barrier = (try pipeline.reserve(0)).?;
     var barrier = try pipeline.beginReconciliation();
@@ -912,6 +905,7 @@ test "writer persists coalesced stopped-cleanup loss evidence before a cut" {
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -930,27 +924,13 @@ test "writer persists coalesced stopped-cleanup loss evidence before a cut" {
     var first_cut = try pipeline.beginReconciliation();
     try first_cut.waitUntilDrained(2);
     first_cut.deinit();
-    try std.testing.expectEqual(
-        @as(i64, 3),
-        try pipeline.store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count FROM accounting_incidents " ++
-                "WHERE kind='stopped_cleanup_unpersisted';",
-        ),
-    );
+    try std.testing.expectEqual(@as(i64, 3), try stoppedCleanupLoss(&pipeline.store));
 
     _ = pipeline.unpersisted_stops_total.fetchAdd(2, .release);
     var second_cut = try pipeline.beginReconciliation();
     try second_cut.waitUntilDrained(2);
     second_cut.deinit();
-    try std.testing.expectEqual(
-        @as(i64, 5),
-        try pipeline.store.database.queryInt(
-            std.testing.allocator,
-            "SELECT count FROM accounting_incidents " ++
-                "WHERE kind='stopped_cleanup_unpersisted';",
-        ),
-    );
+    try std.testing.expectEqual(@as(i64, 5), try stoppedCleanupLoss(&pipeline.store));
 
     pipeline.requestStop();
     try tasks.await(std.testing.io);
@@ -973,6 +953,7 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
         database_path,
+        1,
     );
     initialized.close();
 
@@ -988,14 +969,9 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
         },
     );
     defer pipeline.deinit();
-    try pipeline.store.database.exec(
-        std.testing.allocator,
-        "INSERT INTO users(id,name,created_at) VALUES(1,'failure',1);" ++
-            "INSERT INTO torrents(" ++
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at" ++
-            ") VALUES(1,zeroblob(20),1,'private',1,1,1);" ++
-            "DROP TABLE accounting_ledger;",
-    );
+    // No torrent row: every batch fails its foreign-key check, which
+    // stands in for any durable write failure.
+    try seedTestIdentity(&pipeline.store, "failure", false);
     var reserved = (try pipeline.reserve(0)).?;
     reserved.publish(fixture(reserved.observation_id));
 
