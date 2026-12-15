@@ -294,17 +294,32 @@ pub const Service = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     store: *control_store.ControlStore,
+    /// Protects the evaluator scan cursors below and nothing else. Reads use
+    /// one MVCC read transaction and mutations are serialised by libmdbx's
+    /// writer slot, so neither takes it: a request must never queue behind a
+    /// holder that is waiting for the writer.
     gate: std.Io.Mutex = .init,
     ratio_scan_cursor: i64 = 0,
     obligation_scan_cursor: i64 = 0,
+    /// Longest wait of a management mutation for the writer slot before it
+    /// fails with error.DatabaseBusy (HTTP 503).
+    write_timeout_milliseconds: u32 = 1000,
+    /// The same bound for the periodic evaluators, which retry next tick.
+    background_write_timeout_milliseconds: u32 = 100,
+
+    fn beginWrite(self: *Service) !Tx {
+        return self.store.writeWithin(self.io, self.write_timeout_milliseconds);
+    }
+
+    fn beginBackgroundWrite(self: *Service) !Tx {
+        return self.store.writeWithin(self.io, self.background_write_timeout_milliseconds);
+    }
 
     pub fn buildSnapshot(
         self: *Service,
         allocator: std.mem.Allocator,
         now: i64,
     ) !control_cache.Snapshot {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         return control_cache.Snapshot.build(allocator, self.store, now);
     }
 
@@ -317,8 +332,6 @@ pub const Service = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(raw_token, &digest, .{});
 
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const token = try model.AdminTokens.getUnique(&tx, 0, .{digest}) orelse return null;
@@ -343,8 +356,6 @@ pub const Service = struct {
         now: i64,
     ) !IdempotencyResult {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const stored = try findIdempotencyLocked(self, &tx, admin_id, request_id, request_digest, now) orelse
@@ -369,9 +380,7 @@ pub const Service = struct {
             !std.mem.eql(u8, operation, "service.shutdown") and
             !std.mem.eql(u8, operation, "service.reload"))
             return error.InvalidOperationalMutation;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -425,8 +434,6 @@ pub const Service = struct {
     }
 
     fn listAdminsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -457,8 +464,6 @@ pub const Service = struct {
     }
 
     fn listAdminTokensPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -498,9 +503,7 @@ pub const Service = struct {
         try validateDisplayName(name);
         const expires_at = try expirationFromDuration(now, expires_in_seconds);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -552,9 +555,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateDisplayName(name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -611,9 +612,7 @@ pub const Service = struct {
         if (label) |value| try validateDisplayName(value);
         const expires_at = try expirationFromDuration(now, expires_in_seconds);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -675,9 +674,7 @@ pub const Service = struct {
     ) !MutationResponse {
         if (token_id > std.math.maxInt(i64)) return error.InvalidAdminTokenId;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -716,9 +713,7 @@ pub const Service = struct {
         if (old_token_id > std.math.maxInt(i64))
             return error.InvalidAdminTokenId;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -784,9 +779,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateDisplayName(name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -849,9 +842,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateDisplayName(user_name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -910,8 +901,6 @@ pub const Service = struct {
     }
 
     fn listPasskeysPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -962,9 +951,7 @@ pub const Service = struct {
             @intCast(grace_seconds),
         ) catch return error.TimestampOverflow;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -1063,9 +1050,7 @@ pub const Service = struct {
         if (credential_id > std.math.maxInt(i64))
             return error.InvalidCredentialId;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -1108,9 +1093,7 @@ pub const Service = struct {
             expires_in_seconds,
         )).?;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -1144,8 +1127,6 @@ pub const Service = struct {
     }
 
     fn listUsersPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -1174,8 +1155,6 @@ pub const Service = struct {
         identifier: []const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, identifier);
@@ -1230,9 +1209,7 @@ pub const Service = struct {
             download_charge_delta,
             reason,
         );
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -1309,8 +1286,6 @@ pub const Service = struct {
         user_identifier: ?[]const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const user_id = if (user_identifier) |identifier|
@@ -1361,8 +1336,6 @@ pub const Service = struct {
         user_identifier: ?[]const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const user_id = if (user_identifier) |identifier|
@@ -1417,8 +1390,6 @@ pub const Service = struct {
         self: *Service,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const row = try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)}) orelse
@@ -1452,8 +1423,6 @@ pub const Service = struct {
         self: *Service,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const policy_value = try loadHeuristicPolicy(&tx);
@@ -1520,8 +1489,6 @@ pub const Service = struct {
     }
 
     fn listAnomaliesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -1569,8 +1536,6 @@ pub const Service = struct {
         output: []u8,
     ) ![]const u8 {
         if (anomaly_id <= 0) return error.InvalidAnomalyIdentifier;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const anomaly = try model.Anomalies.get(&tx, .{anomaly_id}) orelse return error.AnomalyNotFound;
@@ -1621,8 +1586,6 @@ pub const Service = struct {
     }
 
     fn listHeldCreditsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -1669,9 +1632,7 @@ pub const Service = struct {
             return error.InvalidPrivateIdentity;
         const torrent_id = std.math.cast(i64, target.torrent_id) orelse
             return error.InvalidPrivateIdentity;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         const evidence = "{\"detail\":\"tcp_connect_failed\"}";
         var latest: ?model.Anomaly = null;
@@ -1714,8 +1675,6 @@ pub const Service = struct {
         user_identifier: []const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, user_identifier);
@@ -1761,8 +1720,6 @@ pub const Service = struct {
     }
 
     pub fn showBonusPolicy(self: *Service, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const row = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
@@ -1849,9 +1806,7 @@ pub const Service = struct {
                     balance_cap_micropoints))
             return error.InvalidBonusPolicy;
 
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -1969,9 +1924,7 @@ pub const Service = struct {
         reason: []const u8,
         now: i64,
     ) !MutationResponse {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2056,9 +2009,7 @@ pub const Service = struct {
     ) !MutationResponse {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         try validateManagedLimits(limits);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2123,9 +2074,7 @@ pub const Service = struct {
         now: i64,
     ) !MutationResponse {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2161,9 +2110,7 @@ pub const Service = struct {
     ) !MutationResponse {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         try validateAnomalyPolicy(anomaly_policy);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2201,9 +2148,7 @@ pub const Service = struct {
     ) !MutationResponse {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         try validateHeuristicPolicy(policy_value);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2262,9 +2207,7 @@ pub const Service = struct {
             points > contribution_cap or
             (enabled and (points == 0 or contribution_cap < points)))
             return error.InvalidAnomalyKindPolicy;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2300,9 +2243,7 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         if (anomaly_id <= 0) return error.InvalidAnomalyIdentifier;
         try validateReason(reason);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2361,9 +2302,7 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         if (held_credit_id <= 0) return error.InvalidHeldCreditIdentifier;
         try validateReason(reason);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2426,9 +2365,20 @@ pub const Service = struct {
         if (maximum_anomalies == 0 or maximum_anomalies > 256 or
             maximum_decay == 0 or maximum_decay > 256 or now < 0)
             return error.InvalidHeuristicEvaluation;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        {
+            // Most ticks have nothing to score; find out without the writer.
+            var tx = try self.store.read();
+            defer tx.deinit();
+            const response_policy = try loadHeuristicPolicy(&tx);
+            try validateHeuristicPolicy(response_policy);
+            if (!try heuristicWorkPending(&tx, response_policy, now)) return .{
+                .anomalies_examined = 0,
+                .contributions_decayed = 0,
+                .response_transitions = 0,
+                .generation = null,
+            };
+        }
+        var tx = try self.beginBackgroundWrite();
         defer tx.deinit();
         const response_policy = try loadHeuristicPolicy(&tx);
         try validateHeuristicPolicy(response_policy);
@@ -2614,9 +2564,7 @@ pub const Service = struct {
                     restriction_seconds.? > std.math.maxInt(i64))) or
             (!seed_only_recovery and restriction_seconds == null))
             return error.InvalidRatioPolicy;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -2697,7 +2645,7 @@ pub const Service = struct {
         if (transitions != 0) {
             // Re-evaluate inside the write transaction so the transitions
             // applied are exactly those of the committed snapshot.
-            var tx = try self.store.write();
+            var tx = try self.beginBackgroundWrite();
             defer tx.deinit();
             scan = try collectRatioCandidates(&tx, self.ratio_scan_cursor, maximum_users, now, &candidates);
             transitions = countRatioTransitions(candidates[0..scan.count]);
@@ -2771,7 +2719,7 @@ pub const Service = struct {
         }
         var transitions: usize = 0;
         if (scan.planned != 0) {
-            var tx = try self.store.write();
+            var tx = try self.beginBackgroundWrite();
             defer tx.deinit();
             scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum_snatches, now, &candidates);
             for (candidates[0..scan.count]) |candidate| {
@@ -2810,8 +2758,6 @@ pub const Service = struct {
             .automatic_redemptions = 0,
         };
         const cutoff = std.math.sub(i64, now, settlement) catch return empty;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
 
         {
             var tx = try self.store.read();
@@ -2824,7 +2770,7 @@ pub const Service = struct {
                 return empty;
         }
 
-        var tx = try self.store.write();
+        var tx = try self.beginBackgroundWrite();
         defer tx.deinit();
         const bonus_policy = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
             return error.BonusPolicyMissing;
@@ -2965,8 +2911,6 @@ pub const Service = struct {
         identifier: []const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const torrent_id = try resolveTorrentIdentifier(&tx, identifier);
@@ -3023,8 +2967,6 @@ pub const Service = struct {
         torrent_identifier: []const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, user_identifier);
@@ -3073,8 +3015,6 @@ pub const Service = struct {
     }
 
     fn listAccountingSessionsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -3130,8 +3070,6 @@ pub const Service = struct {
     }
 
     fn listAccountingSnatchesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -3195,9 +3133,7 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         if (snatch_id <= 0 or now < 0) return error.InvalidObligation;
         try validateReason(reason);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3266,8 +3202,6 @@ pub const Service = struct {
         pending_observations: usize,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const report = try reconcile(&tx);
@@ -3317,9 +3251,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateDisplayName(user_name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3351,8 +3283,6 @@ pub const Service = struct {
     }
 
     fn listGroupsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -3379,8 +3309,6 @@ pub const Service = struct {
     }
 
     fn listSettingsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -3414,8 +3342,6 @@ pub const Service = struct {
     }
 
     fn listAuditPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -3476,9 +3402,7 @@ pub const Service = struct {
         if (!validRequestId(request_id))
             return error.InvalidIdempotencyKey;
         if (now < 0) return error.InvalidTimestamp;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3511,9 +3435,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateSetting(key, value);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3548,9 +3470,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateDisplayName(name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3589,9 +3509,7 @@ pub const Service = struct {
     ) !MutationResponse {
         try validateDisplayName(name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3622,9 +3540,7 @@ pub const Service = struct {
         try validateDisplayName(user_name);
         try validateDisplayName(group_name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3658,8 +3574,6 @@ pub const Service = struct {
     }
 
     fn listTorrentsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -3703,8 +3617,6 @@ pub const Service = struct {
         identifier: []const u8,
         output: []u8,
     ) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         const torrent_id = try resolveTorrentIdentifier(&tx, identifier);
@@ -3769,9 +3681,7 @@ pub const Service = struct {
         const info_hash = try policy.decodeHex(20, info_hash_hex);
         if (size_bytes > std.math.maxInt(i64)) return error.InvalidTorrentSize;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3804,9 +3714,7 @@ pub const Service = struct {
     ) !MutationResponse {
         const info_hash = try policy.decodeHex(20, info_hash_hex);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3833,9 +3741,7 @@ pub const Service = struct {
         now: i64,
     ) !MutationResponse {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3868,9 +3774,7 @@ pub const Service = struct {
         const info_hash = try policy.decodeHex(20, info_hash_hex);
         try validateDisplayName(group_name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3915,9 +3819,7 @@ pub const Service = struct {
         if (upload_bp > 1_000_000 or download_bp > 1_000_000)
             return error.InvalidMultiplier;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -3956,9 +3858,7 @@ pub const Service = struct {
             deadline_seconds > std.math.maxInt(i64))
             return error.InvalidSeedPolicy;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -4015,8 +3915,6 @@ pub const Service = struct {
     }
 
     fn listBansPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -4064,9 +3962,7 @@ pub const Service = struct {
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         try validateReason(reason);
         const expires_at = try expirationFromDuration(now, expires_in_seconds);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -4101,9 +3997,7 @@ pub const Service = struct {
         if (ban_id == 0 or ban_id > std.math.maxInt(i64))
             return error.InvalidBanId;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -4119,8 +4013,6 @@ pub const Service = struct {
     }
 
     fn listClientRulesPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
@@ -4173,9 +4065,7 @@ pub const Service = struct {
         try validateClientRule(peer_id_prefix, user_agent_pattern);
         try validateReason(reason);
         const expires_at = try expirationFromDuration(now, expires_in_seconds);
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -4205,9 +4095,7 @@ pub const Service = struct {
         if (rule_id == 0 or rule_id > std.math.maxInt(i64))
             return error.InvalidClientRuleId;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        self.gate.lockUncancelable(self.io);
-        defer self.gate.unlock(self.io);
-        var tx = try self.store.write();
+        var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
@@ -4444,6 +4332,21 @@ fn validateAnomalyPolicy(anomaly_policy: AnomalyPolicy) !void {
         anomaly_policy.retention_seconds > 31_536_000)
         return error.InvalidAnomalyPolicy;
 }
+/// Whether an evaluation would examine a dirty anomaly or a contribution due
+/// for decay: the two scans that drive `evaluateHeuristicResponses`.
+fn heuristicWorkPending(tx: *Tx, response_policy: HeuristicPolicy, now: i64) !bool {
+    {
+        var it = try model.Anomalies.scanIndex(tx, 1, .{true}, .{});
+        defer it.deinit();
+        if (try it.next() != null) return true;
+    }
+    const interval: i64 = @intCast(response_policy.decay_interval_seconds);
+    var it = try model.ScoreContributions.scanIndex(tx, 0, .{}, .{});
+    defer it.deinit();
+    const oldest = try it.next() orelse return false;
+    return oldest.decayed_at +| interval <= now;
+}
+
 fn loadHeuristicPolicy(tx: *Tx) !HeuristicPolicy {
     const row = try model.ResponsePolicies.get(tx, .{@as(i64, 1)}) orelse
         return error.HeuristicPolicyNotFound;
@@ -8396,4 +8299,70 @@ test "seeding obligation misses only at deadline and later recovery clears enfor
             }
         }.f),
     );
+}
+
+test "reads never wait on the writer and mutations fail within their bound" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    const io = std.testing.io;
+    const principal = try testAdmin(store, test_root_token, 100);
+    const user = try testUser(store, "alice", 100);
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            // A dirty anomaly makes the heuristic evaluator need the writer.
+            _ = try model.Anomalies.insert(tx, .{
+                .user_id = 1,
+                .kind = "counter_reset",
+                .severity = 20,
+                .evidence_json = "{}",
+                .first_seen_at = 100,
+                .last_seen_at = 100,
+                .state = .open,
+            });
+        }
+    }.f);
+    try std.testing.expectEqual(@as(i64, 1), user);
+    var service = testService(store);
+    service.write_timeout_milliseconds = 50;
+    // Long enough that a read queued behind the evaluator is unmistakable.
+    service.background_write_timeout_milliseconds = 3000;
+
+    // Stands in for another process holding the single writer slot.
+    var holder = try store.write();
+    var held = true;
+    defer if (held) holder.deinit();
+    const Evaluator = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        result: ?anyerror = null,
+        fn run(self: *@This(), target: *Service) void {
+            _ = target.evaluateHeuristicResponses(256, 256, 200) catch |err| {
+                self.result = err;
+            };
+            self.done.store(true, .release);
+        }
+    };
+    var evaluator: Evaluator = .{};
+    const thread = try std.Thread.spawn(.{}, Evaluator.run, .{ &evaluator, &service });
+    defer thread.join();
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    // The path of GET /admin/v1/status, a list and the snapshot build.
+    try std.testing.expect((try service.authenticate(test_root_token, 201)) != null);
+    var output: [4096]u8 = undefined;
+    _ = try service.listUsers(&output);
+    var snapshot = try service.buildSnapshot(std.testing.allocator, 201);
+    snapshot.deinit();
+    try std.testing.expectError(
+        error.DatabaseBusy,
+        service.addUser(principal, "busy-user", @splat(0x77), "bob", false, 202),
+    );
+    // All of that finished while the evaluator still waited for the writer.
+    try std.testing.expect(!evaluator.done.load(.acquire));
+
+    holder.deinit();
+    held = false;
+    var added = try service.addUser(principal, "busy-user", @splat(0x77), "bob", false, 203);
+    defer added.deinit();
+    try std.testing.expect(!added.replayed);
 }

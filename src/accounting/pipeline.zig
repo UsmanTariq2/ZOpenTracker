@@ -574,7 +574,10 @@ pub const Pipeline = struct {
     }
 
     fn checkpoint(self: *Pipeline, now: i64) void {
-        self.store.sync() catch {
+        self.store.sync() catch |err| {
+            // Another writer is active. Never wait for it here (the state
+            // would stay healthy meanwhile); the next commit retries.
+            if (err == error.Busy) return;
             _ = self.checkpoint_failure_total.fetchAdd(1, .monotonic);
             return;
         };
@@ -998,4 +1001,52 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
     pipeline.requestStop();
     try tasks.await(std.testing.io);
     try std.testing.expectEqual(State.failed, pipeline.state());
+}
+
+test "a held writer slot keeps accounting degraded until a commit succeeds" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, 1, .{
+        .queue_capacity = 64,
+        .maximum_batch = 64,
+        .commit_interval_milliseconds = 10,
+        .database_busy_timeout_milliseconds = 10,
+    });
+    defer pipeline.deinit();
+    try seedTestIdentity(&database.store, "held-writer", true);
+    var holder = try database.store.write();
+    var held = true;
+    defer if (held) holder.deinit();
+    var reserved = (try pipeline.reserve(0)).?;
+    reserved.publish(fixture(reserved.observation_id));
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    defer tasks.cancel(io);
+
+    var waited: usize = 0;
+    while (pipeline.state() != .degraded) : (waited += 1) {
+        if (waited == 2000) return error.AccountingDegradedTimeout;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Several retries fail; none of them may report healthy.
+    waited = 0;
+    while (pipeline.commit_failure_total.load(.monotonic) < 4) : (waited += 1) {
+        if (waited == 5000) return error.AccountingRetryTimeout;
+        try std.testing.expectEqual(State.degraded, pipeline.state());
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(State.degraded, pipeline.state());
+    try std.testing.expectEqual(@as(u64, 0), pipeline.committed_total.load(.monotonic));
+
+    holder.deinit();
+    held = false;
+    waited = 0;
+    while (pipeline.state() != .healthy) : (waited += 1) {
+        if (waited == 2000) return error.AccountingRecoveryTimeout;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(@as(u64, 1), pipeline.committed_total.load(.monotonic));
+    pipeline.requestStop();
+    try tasks.await(io);
 }

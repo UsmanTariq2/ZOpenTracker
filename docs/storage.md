@@ -91,7 +91,7 @@ test suite.
 Trade-offs accepted:
 
 - One writer. Writes from the management API and the accounting pipeline
-  serialise. The pipeline uses a bounded wait (see "Writer contention").
+  serialise. Both use a bounded wait (see "Writer contention").
 - The data file is pre-allocated in 16 MiB growth steps, so a small store
   occupies more disk than SQLite did (about 48 MiB after 100,000 ledger rows,
   versus 11 MiB).
@@ -208,19 +208,30 @@ surface as `DatabaseConstraintOrWriteFailed` (409).
 
 ### Writer contention
 
-The writer slot is shared across processes as well as threads. Management
-mutations block until it is free. The accounting pipeline sets
+The writer slot is shared across processes as well as threads, so no request
+or maintenance path waits for it without a limit:
+
+- Reads (admin authentication, status, lists, snapshot builds) use one read
+  transaction and take no lock that a writer holds.
+- Management mutations wait at most 1 second, then fail with `DatabaseBusy`,
+  which the API returns as `503`. Retry with the same idempotency key.
+- The periodic evaluators first check for work in a read transaction. If there
+  is any, they wait at most 100 ms and try again on the next tick.
+
+The accounting pipeline sets
 `busy_timeout` from `accounting.database_busy_timeout_milliseconds` (default
 100 ms). If another writer holds the slot longer than that, the batch fails
 with `DatabaseBusy`, the pipeline counts a commit failure and degrades
 admission, as it did with SQLite's busy timeout. The batch stays pending and
-commits once the slot is free. The Windows management integration test holds
+commits once the slot is free. The state stays `degraded` until a commit
+succeeds. The Windows management integration test holds
 the slot from a second process to prove this.
 
 The `wal_checkpoint_*` accounting options are accepted for compatibility.
-The periodic "checkpoint" now calls `mdbx_env_sync`, which is a no-op with
-durable commits, and the `wal_bytes` status field reports libmdbx's unsynced
-volume, which is 0 in the default mode.
+The periodic "checkpoint" now calls a non-blocking `mdbx_env_sync`, which is a
+no-op with durable commits and is skipped while another writer is active. The
+`wal_bytes` status field reports libmdbx's unsynced volume, which is 0 in the
+default mode.
 
 ## Recovery
 

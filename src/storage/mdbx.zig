@@ -118,8 +118,10 @@ pub const Env = struct {
         self.* = undefined;
     }
 
+    /// Flushes commits to stable storage. Non-blocking: error.Busy when the
+    /// flush would have to wait for another writer.
     pub fn sync(self: *Env) !void {
-        try check(c.mdbx_env_sync_ex(self.handle, true, false));
+        try check(c.mdbx_env_sync_ex(self.handle, true, true));
     }
 
     pub fn begin(self: *Env, read_only: bool) !Txn {

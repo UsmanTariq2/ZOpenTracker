@@ -236,6 +236,19 @@ pub const Store = struct {
         };
     }
 
+    /// Like `write`, but waits at most `milliseconds` for the writer slot
+    /// regardless of `busy_timeout`, then fails with error.DatabaseBusy.
+    /// Request and control paths use this so they never block indefinitely
+    /// behind another writer (thread or process).
+    pub fn writeWithin(self: *Store, io: std.Io, milliseconds: u32) !Tx {
+        if (self.shared.read_only) return error.DatabaseReadOnly;
+        return .{
+            .txn = try self.beginWriteWithin(.{ .io = io, .milliseconds = milliseconds }),
+            .dbi = self.shared.dbi,
+            .arena = .init(self.allocator),
+        };
+    }
+
     fn beginWriteWithin(self: *Store, limit: BusyTimeout) !mdbx.Txn {
         const clock: std.Io.Clock = .awake;
         const deadline = clock.now(limit.io).addDuration(.fromMilliseconds(limit.milliseconds));
@@ -608,4 +621,33 @@ test "pre-libmdbx SQLite stores are refused without being touched" {
     const lock = try fixture.sibling(std.testing.allocator, "legacy.db-lck");
     defer std.testing.allocator.free(lock);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, lock, .{}));
+}
+
+test "bounded writes fail with DatabaseBusy while another writer holds the slot" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    var holder = try fixture.store.write();
+    const Waiter = struct {
+        fn run(store: *Store, result: *?anyerror) void {
+            var tx = store.writeWithin(std.testing.io, 50) catch |err| {
+                result.* = err;
+                return;
+            };
+            tx.deinit();
+            result.* = null;
+        }
+    };
+    var result: ?anyerror = null;
+    // A different thread: libmdbx's writer slot is per environment.
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{ &fixture.store, &result });
+    thread.join();
+    try std.testing.expectEqual(@as(?anyerror, error.DatabaseBusy), result);
+    // Readers never wait on the writer.
+    {
+        var reader = try fixture.store.read();
+        reader.deinit();
+    }
+    holder.deinit();
+    var after = try fixture.store.writeWithin(std.testing.io, 50);
+    after.deinit();
 }

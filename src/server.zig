@@ -1778,11 +1778,35 @@ pub const Server = struct {
         };
     }
 
+    /// Counts and logs an evaluator error. Returns true for DatabaseBusy: the
+    /// evaluator retries next tick, so only the start of contention is logged.
+    fn retryEvaluation(
+        self: *Server,
+        contention: *WriterContention,
+        comptime name: []const u8,
+        err: anyerror,
+    ) bool {
+        switch (contention.note(err)) {
+            .started => log.warn(
+                name ++ " postponed: another process or thread holds the database writer; retrying every tick",
+                .{},
+            ),
+            .ongoing => {},
+            .unrelated => {
+                _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
+                log.err(name ++ " failed: {s}", .{@errorName(err)});
+                return false;
+            },
+        }
+        return true;
+    }
+
     fn sweepTask(self: *Server) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         var previous_time = nowSeconds(self.io);
         var previous_http = self.metrics.http_announces.load(.monotonic);
         var previous_udp = self.metrics.udp_announces.load(.monotonic);
+        var contention: WriterContention = .{};
         while (true) {
             try self.io.sleep(.fromSeconds(1), .awake);
             const now = nowSeconds(self.io);
@@ -1806,67 +1830,44 @@ pub const Server = struct {
                 _ = limiter.prune(now -| 600, 128);
             const wall_now = realNowSeconds(self.io);
             if (self.management) |service| {
+                // A busy writer must not skip the rest of the tick: an already
+                // committed generation and expirations still get published.
+                contention.begin();
                 _ = service.evaluateBonusAccrual(
                     256,
                     wall_now,
                     @as(u64, self.config.tracker.announce_interval_seconds) +
                         self.config.accounting.seed_grace_seconds,
                 ) catch |err| {
-                    _ = self.metrics.reload_failure.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    log.err(
-                        "bonus accrual evaluation failed: {s}",
-                        .{@errorName(err)},
-                    );
+                    _ = self.retryEvaluation(&contention, "bonus accrual evaluation", err);
                 };
                 _ = service.evaluateSeedObligations(
                     256,
                     wall_now,
                 ) catch |err| {
-                    _ = self.metrics.reload_failure.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    log.err(
-                        "seeding obligation evaluation failed: {s}",
-                        .{@errorName(err)},
-                    );
-                    continue;
+                    if (!self.retryEvaluation(&contention, "seeding obligation evaluation", err)) continue;
                 };
-                const heuristic_evaluation =
-                    service.evaluateHeuristicResponses(
+                const heuristic_generation: ?u64 =
+                    if (service.evaluateHeuristicResponses(
                         256,
                         256,
                         wall_now,
-                    ) catch |err| {
-                        _ = self.metrics.reload_failure.fetchAdd(
-                            1,
-                            .monotonic,
-                        );
-                        log.err(
-                            "heuristic response evaluation failed: {s}",
-                            .{@errorName(err)},
-                        );
-                        continue;
+                    )) |evaluation| evaluation.generation else |err| busy: {
+                        if (!self.retryEvaluation(&contention, "heuristic response evaluation", err)) continue;
+                        break :busy null;
                     };
-                const evaluation = service.evaluateRatioEnforcement(
-                    256,
-                    wall_now,
-                ) catch |err| {
-                    _ = self.metrics.reload_failure.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    log.err(
-                        "ratio enforcement evaluation failed: {s}",
-                        .{@errorName(err)},
-                    );
-                    continue;
-                };
-                if (heuristic_evaluation.generation != null or
-                    evaluation.generation != null or
+                const ratio_generation: ?u64 =
+                    if (service.evaluateRatioEnforcement(
+                        256,
+                        wall_now,
+                    )) |evaluation| evaluation.generation else |err| busy: {
+                        if (!self.retryEvaluation(&contention, "ratio enforcement evaluation", err)) continue;
+                        break :busy null;
+                    };
+                if (contention.finish())
+                    log.info("database writer contention cleared; evaluations resumed", .{});
+                if (heuristic_generation != null or
+                    ratio_generation != null or
                     !self.control_ready.load(.acquire))
                 {
                     self.publishControlState() catch |err| {
@@ -5995,6 +5996,53 @@ pub const Server = struct {
         try stream.writeAll(self.io, body, deadline);
     }
 };
+
+/// Tracks DatabaseBusy across maintenance ticks so that contention is reported
+/// once when it starts and once when a whole tick completes without it.
+const WriterContention = struct {
+    active: bool = false,
+    busy_this_tick: bool = false,
+
+    const Note = enum { unrelated, started, ongoing };
+
+    fn begin(self: *WriterContention) void {
+        self.busy_this_tick = false;
+    }
+
+    fn note(self: *WriterContention, err: anyerror) Note {
+        if (err != error.DatabaseBusy) return .unrelated;
+        self.busy_this_tick = true;
+        if (self.active) return .ongoing;
+        self.active = true;
+        return .started;
+    }
+
+    /// Call once every evaluator has run; true when contention just cleared.
+    fn finish(self: *WriterContention) bool {
+        if (!self.active or self.busy_this_tick) return false;
+        self.active = false;
+        return true;
+    }
+};
+
+test "writer contention is reported once per start and clear" {
+    var contention: WriterContention = .{};
+    contention.begin();
+    try std.testing.expectEqual(.unrelated, contention.note(error.DatabaseError));
+    try std.testing.expect(!contention.finish());
+    for (0..3) |tick| {
+        contention.begin();
+        const first: WriterContention.Note = if (tick == 0) .started else .ongoing;
+        try std.testing.expectEqual(first, contention.note(error.DatabaseBusy));
+        try std.testing.expectEqual(.ongoing, contention.note(error.DatabaseBusy));
+        try std.testing.expect(!contention.finish());
+    }
+    contention.begin();
+    try std.testing.expect(contention.finish());
+    contention.begin();
+    try std.testing.expect(!contention.finish());
+    try std.testing.expectEqual(.started, contention.note(error.DatabaseBusy));
+}
 
 fn decodeManagementPathSegment(
     encoded: []const u8,
