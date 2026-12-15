@@ -86,7 +86,7 @@ test "remote management over TLS" {
                     ready = true;
                     break;
                 }
-            } else |_| {}
+            } else |err| try t.tolerate(err);
             t.sleepMs(h.io, 100);
         }
         try t.check(ready, "remote listener did not become ready", .{});
@@ -134,7 +134,7 @@ test "remote management over TLS" {
         try t.check(reached, "established management connections did not reach capacity", .{});
         if (h.tlsGet(management_port, certificate, "/admin/v1/health", null)) |_| {
             return t.fail("management accepted a connection above capacity", .{});
-        } else |_| {}
+        } else |err| try t.tolerate(err);
         try t.check(try metric(try local.get("metrics"), "zopentracker_management_connection_rejected_total") >= 1, "management capacity rejection was not counted", .{});
         // The held sessions still complete a request after the rejection.
         for (held) |session| {
@@ -153,10 +153,13 @@ test "remote management over TLS" {
     // The wrong trust anchor is refused.
     if (h.tlsGet(management_port, wrong_certificate, "/admin/v1/health", null)) |_| {
         return t.fail("remote management accepted the wrong certificate authority", .{});
-    } else |_| {}
+    } else |err| try t.tolerate(err);
     // Plaintext HTTP on the TLS port gets no HTTP reply.
     {
-        const raw = h.httpRaw(.ip6, management_port, "GET /admin/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 3000) catch "";
+        const raw = h.httpRaw(.ip6, management_port, "GET /admin/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 3000) catch |err| refused: {
+            try t.tolerate(err);
+            break :refused "";
+        };
         try t.check(!t.startsWith(raw, "HTTP/"), "remote listener accepted plaintext", .{});
     }
 

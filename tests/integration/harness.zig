@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const options = @import("integration_options");
+const afd = @import("afd.zig");
 
 const Io = std.Io;
 const net = Io.net;
@@ -205,14 +206,21 @@ fn contentLength(head: []const u8) ?usize {
 }
 
 /// Reads one HTTP response: the header block plus Content-Length bytes, or
-/// everything until the peer closes. A timeout or reset returns what arrived.
-fn readHttp(gpa: Allocator, reader: *Io.Reader) ![]u8 {
+/// everything until the peer closes. A timeout or reset returns what arrived;
+/// any other read error is reported. `tls` is set when `reader` is its
+/// plaintext side.
+fn readHttp(gpa: Allocator, reader: *Io.Reader, socket: *const TimedReader, tls: ?*const std.crypto.tls.Client) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     var want: ?usize = null;
     while (true) {
         if (want) |n| if (out.items.len >= n) break;
         const chunk = reader.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream, error.ReadFailed => break,
+            error.EndOfStream => break,
+            error.ReadFailed => {
+                try socket.checkError();
+                if (tls) |client| if (client.read_err) |cause| return unexpectedRead(cause);
+                break;
+            },
         };
         try out.appendSlice(gpa, chunk);
         reader.toss(chunk.len);
@@ -223,6 +231,17 @@ fn readHttp(gpa: Allocator, reader: *Io.Reader) ![]u8 {
         }
     }
     return out.items;
+}
+
+fn unexpectedRead(cause: anyerror) error{UnexpectedReadError} {
+    std.debug.print("integration failure: unexpected read error: {t}\n", .{cause});
+    return error.UnexpectedReadError;
+}
+
+/// For probes and refusal checks, where a failed exchange is a valid outcome:
+/// passes on the one error that never is.
+pub fn tolerate(err: anyerror) error{UnexpectedReadError}!void {
+    if (err == error.UnexpectedReadError) return error.UnexpectedReadError;
 }
 
 /// `std.Io.Reader` over a stream in which every read honours one deadline.
@@ -247,6 +266,15 @@ pub const TimedReader = struct {
         };
     }
 
+    /// After a failed read: fails unless its cause was the deadline or a reset.
+    pub fn checkError(r: *const TimedReader) error{UnexpectedReadError}!void {
+        const cause = r.err orelse return;
+        switch (cause) {
+            error.Timeout, error.ConnectionResetByPeer => {},
+            else => return unexpectedRead(cause),
+        }
+    }
+
     fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
         const dest = limit.slice(try io_w.writableSliceGreedy(1));
         var data: [1][]u8 = .{dest};
@@ -259,23 +287,27 @@ pub const TimedReader = struct {
         const r: *TimedReader = @alignCast(@fieldParentPtr("interface", io_r));
         var iovecs: [8][]u8 = undefined;
         const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
-        const result = r.io.operateTimeout(.{ .net_read = .{
-            .socket_handle = r.stream.socket.handle,
-            .data = iovecs[0..dest_n],
-        } }, .{ .deadline = r.deadline }) catch |err| {
+        r.err = null;
+        const n = r.receive(iovecs[0..dest_n]) catch |err| {
             r.err = err;
             return error.ReadFailed;
         };
-        const read = result.net_read catch |err| {
-            r.err = err;
-            return error.ReadFailed;
-        };
-        if (read.data_len == 0) return error.EndOfStream;
-        if (read.data_len > data_size) {
-            io_r.end += read.data_len - data_size;
+        if (n == 0) return error.EndOfStream;
+        if (n > data_size) {
+            io_r.end += n - data_size;
             return data_size;
         }
-        return read.data_len;
+        return n;
+    }
+
+    fn receive(r: *TimedReader, data: [][]u8) !usize {
+        const handle = r.stream.socket.handle;
+        if (comptime is_windows) return afd.read(r.io, handle, data, r.deadline);
+        const result = try r.io.operateTimeout(.{ .net_read = .{
+            .socket_handle = handle,
+            .data = data,
+        } }, .{ .deadline = r.deadline });
+        return (try result.net_read).data_len;
     }
 };
 
@@ -776,7 +808,8 @@ pub const Harness = struct {
         const deadline = nowMs(h.io) + 8000;
         while (nowMs(h.io) < deadline) {
             if (p.exited()) return fail("{s} exited during startup: {f}", .{ p.name, p.term });
-            const raw = h.httpRaw(.ip6, port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 500) catch {
+            const raw = h.httpRaw(.ip6, port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 500) catch |err| {
+                try tolerate(err);
                 sleepMs(h.io, 50);
                 continue;
             };
@@ -793,7 +826,7 @@ pub const Harness = struct {
             if (p.exited()) return fail("{s} exited during startup: {f}", .{ p.name, p.term });
             if (api.call("GET", "health", null, null)) |response| {
                 if (response.status == 200) return;
-            } else |_| {}
+            } else |err| try tolerate(err);
             sleepMs(h.io, 50);
         }
         return fail("{s} management did not become healthy", .{p.name});
@@ -806,7 +839,7 @@ pub const Harness = struct {
         const deadline = nowMs(h.io) + 8000;
         while (nowMs(h.io) < deadline) {
             if (p.exited()) return fail("{s} exited during startup: {f}", .{ p.name, p.term });
-            if (udp.connectTimeout(port, 0x12345678, 250)) |_| return else |_| {}
+            if (udp.connectTimeout(port, 0x12345678, 250)) |_| return else |err| try tolerate(err);
         }
         return fail("{s} did not answer BEP 15 connect within 8 seconds", .{p.name});
     }
@@ -832,7 +865,7 @@ pub const Harness = struct {
         try writer.interface.flush();
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader: TimedReader = .init(stream, h.io, &read_buffer, deadlineMs(h.io, timeout_ms));
-        return readHttp(h.gpa, &reader.interface);
+        return readHttp(h.gpa, &reader.interface, &reader, null);
     }
 
     pub fn http(h: *Harness, family: Family, port: u16, request: []const u8) !Response {
@@ -979,7 +1012,10 @@ pub const TlsSession = struct {
                 .realtime_now = now,
                 .allow_truncation_attacks = true,
             },
-        ) catch |err| return err;
+        ) catch |err| {
+            try s.socket_reader.checkError();
+            return err;
+        };
         s.handshake_ns = @intCast(nowNs(h.io) - handshake_started);
         return s;
     }
@@ -993,7 +1029,7 @@ pub const TlsSession = struct {
         try s.client.writer.writeAll(request);
         try s.client.writer.flush();
         try s.socket_writer.interface.flush();
-        return readHttp(s.h.gpa, &s.client.reader);
+        return readHttp(s.h.gpa, &s.client.reader, &s.socket_reader, &s.client);
     }
 
     pub fn close(s: *TlsSession) void {
@@ -1041,7 +1077,17 @@ pub const Udp = struct {
     }
 
     pub fn receive(u: *Udp, buffer: []u8, timeout_ms: i64) ![]u8 {
-        const message = try u.socket.receiveTimeout(u.h.io, buffer, timeoutMs(timeout_ms));
+        return u.receiveInner(buffer, timeout_ms) catch |err| switch (err) {
+            error.Timeout => error.Timeout,
+            else => unexpectedRead(err),
+        };
+    }
+
+    fn receiveInner(u: *Udp, buffer: []u8, timeout_ms: i64) ![]u8 {
+        const io = u.h.io;
+        if (comptime is_windows)
+            return buffer[0..try afd.receive(io, u.socket.handle, buffer, deadlineMs(io, timeout_ms))];
+        const message = try u.socket.receiveTimeout(io, buffer, timeoutMs(timeout_ms));
         return message.data;
     }
 
@@ -1330,4 +1376,46 @@ test "pattern matcher" {
     try std.testing.expect(find("\"id\":7,\"x\":1,\"revoked_at\":9", "\"id\":7*\"revoked_at\":#") != null);
     try std.testing.expect(find("abc", "#") == null);
     try std.testing.expectEqual(@as(?u64, 3), metric("a 1\nzopentracker_x 3\r\n", "zopentracker_x"));
+}
+
+test "stream reads honour their deadline" {
+    const io = std.testing.io;
+    const address = loopback(.ip4, 0);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const client = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const peer = try server.accept(io);
+    defer peer.close(io);
+
+    // A silent peer: the read ends at the deadline and leaves no request
+    // behind that could take the bytes sent next.
+    var buffer: [16]u8 = undefined;
+    var reader: TimedReader = .init(client, io, &buffer, deadlineMs(io, 100));
+    const started = nowMs(io);
+    try std.testing.expectError(error.ReadFailed, reader.interface.takeByte());
+    try std.testing.expectEqual(@as(?anyerror, error.Timeout), reader.err);
+    try reader.checkError();
+    const elapsed = nowMs(io) - started;
+    try std.testing.expect(elapsed >= 50 and elapsed < 5000);
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll("ok");
+    reader.deadline = deadlineMs(io, 5000);
+    try std.testing.expectEqualStrings("ok", try reader.interface.take(2));
+}
+
+test "datagram receives honour their deadline" {
+    const io = std.testing.io;
+    var h: Harness = undefined;
+    h.io = io;
+    var client: Udp = try .open(&h, .ip4);
+    defer client.close();
+    var peer: Udp = try .open(&h, .ip4);
+    defer peer.close();
+
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectError(error.Timeout, client.receive(&buffer, 100));
+    try peer.send(client.socket.address.getPort(), "ok");
+    try std.testing.expectEqualStrings("ok", try client.receive(&buffer, 5000));
 }

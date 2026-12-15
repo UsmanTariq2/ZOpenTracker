@@ -392,7 +392,7 @@ fn waitHttp(h: *Harness, p: *t.Process, port: u16) !void {
         if (p.exited()) return t.fail("{s} exited during startup: {f}", .{ p.name, p.term });
         if (h.httpRaw(.ip6, port, request, 500)) |raw| {
             if (t.startsWith(raw, "HTTP/1.1 200 OK")) return;
-        } else |_| {}
+        } else |err| try t.tolerate(err);
         t.sleepMs(h.io, 50);
     }
     return t.fail("{s} did not answer an HTTP announce within 8 seconds", .{p.name});

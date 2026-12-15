@@ -95,10 +95,16 @@ pub fn hello(h: *Harness, port: u16, version: Version) !HelloResult {
     var read_buffer: [16 * 1024]u8 = undefined;
     var reader: t.TimedReader = .init(stream, h.io, &read_buffer, t.deadlineMs(h.io, 3000));
     const r = &reader.interface;
-    const header = r.takeArray(5) catch return .{ .accepted = false };
+    const header = r.takeArray(5) catch {
+        try reader.checkError();
+        return .{ .accepted = false };
+    };
     if (header[0] != 0x16) return .{ .accepted = false };
     const length = std.mem.readInt(u16, header[3..5], .big);
-    const record = r.take(length) catch return .{ .accepted = false };
+    const record = r.take(length) catch {
+        try reader.checkError();
+        return .{ .accepted = false };
+    };
     if (record.len < 4 or record[0] != 0x02) return .{ .accepted = false };
     var p: []const u8 = record[4..];
     if (p.len < 35) return .{ .accepted = false };
@@ -220,7 +226,10 @@ fn runFloor(floor: Version) !void {
         const deadline = t.nowMs(h.io) + 8000;
         while (true) {
             if (p.exited()) return t.fail("tracker exited during startup: {f}", .{p.term});
-            const result = hello(h, port, floor) catch HelloResult{ .accepted = false };
+            const result = hello(h, port, floor) catch |err| retry: {
+                try t.tolerate(err);
+                break :retry HelloResult{ .accepted = false };
+            };
             if (result.accepted) break;
             if (t.nowMs(h.io) >= deadline) return t.fail("TLS listener did not become ready", .{});
             t.sleepMs(h.io, 50);
@@ -280,7 +289,10 @@ fn runFloor(floor: Version) !void {
     }
     // Plaintext HTTP on the TLS port gets no HTTP reply.
     {
-        const raw = h.httpRaw(.ip6, port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", 3000) catch "";
+        const raw = h.httpRaw(.ip6, port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", 3000) catch |err| refused: {
+            try t.tolerate(err);
+            break :refused "";
+        };
         try t.check(!t.startsWith(raw, "HTTP/"), "TLS listener accepted plaintext HTTP", .{});
     }
     if (comptime t.is_windows) {
@@ -313,8 +325,11 @@ test "TLS listener with a TLS 1.3 floor" {
 }
 
 /// Verified request with `ca` as the only trust anchor; true on success.
-fn verified(h: *Harness, port: u16, ca: []const u8) bool {
-    const response = h.tlsGet(port, ca, "/healthz", null) catch return false;
+fn verified(h: *Harness, port: u16, ca: []const u8) !bool {
+    const response = h.tlsGet(port, ca, "/healthz", null) catch |err| {
+        try t.tolerate(err);
+        return false;
+    };
     return response.status == 404;
 }
 
@@ -351,7 +366,7 @@ test "TLS certificate reload" {
     const initial_status = try api.get("tls-status");
     try t.expectContains(initial_status, "\"enabled\":true");
     try t.expectContains(initial_status, "\"generation\":1");
-    try t.check(verified(h, m.tracker_port, certificate), "TLS probe failed against the initial certificate", .{});
+    try t.check(try verified(h, m.tracker_port, certificate), "TLS probe failed against the initial certificate", .{});
 
     // A connection established before the reload keeps its generation.
     const held = try t.TlsSession.open(h, m.tracker_port, certificate, 5000);
@@ -364,8 +379,8 @@ test "TLS certificate reload" {
     const held_response = try t.Response.parse(try held.exchange(healthz));
     try t.check(held_response.status == 404, "pre-reload TLS connection did not survive reload", .{});
 
-    try t.check(verified(h, m.tracker_port, next_certificate), "new connections were not served the reloaded certificate", .{});
-    try t.check(!verified(h, m.tracker_port, initial_certificate), "new TLS connection still authenticated as the old certificate", .{});
+    try t.check(try verified(h, m.tracker_port, next_certificate), "new connections were not served the reloaded certificate", .{});
+    try t.check(!try verified(h, m.tracker_port, initial_certificate), "new TLS connection still authenticated as the old certificate", .{});
     const replay = try api.post("tls-reload", "{}", "windows-tls-reload");
     try t.check(std.mem.eql(u8, replay, reload), "TLS reload idempotency replay changed the response", .{});
     try t.expectContains(try api.get("tls-status"), "\"generation\":2");
@@ -375,6 +390,6 @@ test "TLS certificate reload" {
     const invalid = try api.postStatus("tls-reload", "{}", "windows-invalid-tls");
     try t.check(invalid.status != 200, "invalid TLS reload was not rejected", .{});
     try t.expectContains(invalid.body, "tls_reload_validation_failed");
-    try t.check(verified(h, m.tracker_port, next_certificate), "failed TLS reload damaged the live certificate", .{});
+    try t.check(try verified(h, m.tracker_port, next_certificate), "failed TLS reload damaged the live certificate", .{});
     try t.expectContains(try api.get("tls-status"), "\"generation\":2");
 }

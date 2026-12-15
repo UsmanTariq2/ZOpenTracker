@@ -198,14 +198,14 @@ test "IPv6-only listener rejects IPv4 and stops through the API" {
     try checkHttpFamily(h, .ip6, f.tracker_port, 0x41);
     if (h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x42), "-ZO0001-POSIX-PEER03", 6881), 750)) |_| {
         return t.fail("IPv6-only TCP listener accepted IPv4", .{});
-    } else |_| {}
+    } else |err| try t.tolerate(err);
     try checkUdpFamily(h, .ip6, f.tracker_port, 0x43);
     {
         var udp = try t.Udp.open(h, .ip4);
         defer udp.close();
         if (udp.connectTimeout(f.tracker_port, 0x44000000, 500)) |_| {
             return t.fail("IPv6-only UDP listener accepted IPv4", .{});
-        } else |_| {}
+        } else |err| try t.tolerate(err);
     }
     try t.apiShutdown(f.api(), p, 6000);
 }

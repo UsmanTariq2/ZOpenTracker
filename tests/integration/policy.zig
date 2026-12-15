@@ -147,12 +147,12 @@ test "private tracking, accounting, fault recovery and client policy" {
     try t.expectNotContains(tokens, "\"value\"");
     try t.expectNotContains(tokens, "\"digest\"");
     _ = try api.post("admin-state", .{ .name = "operator", .state = "disabled" }, "integration-admin-disable");
-    try t.check(operator.status("GET", "health", null, null) != 200, "disabled administrator remained authenticated", .{});
+    try t.check(operator.status("GET", "health", null, null) == 401, "disabled administrator remained authenticated", .{});
     _ = try api.post("admin-state", .{ .name = "operator", .state = "enabled" }, "integration-admin-enable");
     _ = try operator.get("health");
     const rotated_admin = try api.post("admin-token-rotate", .{ .token_id = operator_token.int(0) }, "integration-admin-token-rotate");
     const rotated_token = try t.expectFind(rotated_admin, "\"token\":{\"id\":#,\"admin_id\":#,\"rotation_parent_id\":#,\"value\":\"%\"");
-    try t.check(operator.status("GET", "health", null, null) != 200, "rotated admin token remained authenticated", .{});
+    try t.check(operator.status("GET", "health", null, null) == 401, "rotated admin token remained authenticated", .{});
     const rotated_operator = api.withToken(rotated_token.get(3));
     try t.check(rotated_operator.status("GET", "whoami", null, null) == 200, "rotated admin token could not authenticate", .{});
     _ = try rotated_operator.get("health");
@@ -162,7 +162,7 @@ test "private tracking, accounting, fault recovery and client policy" {
     try t.check(automation.status("GET", "whoami", null, null) == 200, "issued admin token could not authenticate", .{});
     _ = try automation.get("health");
     _ = try api.post("admin-token-revoke", .{ .token_id = issued_token.int(0) }, "integration-admin-token-revoke");
-    try t.check(automation.status("GET", "health", null, null) != 200, "revoked admin token remained authenticated", .{});
+    try t.check(automation.status("GET", "health", null, null) == 401, "revoked admin token remained authenticated", .{});
 
     // Settings, token-attributed audit and plaintext TLS status.
     _ = try api.post("settings", .{ .key = "ratio.minimum", .value = "0.75" }, "integration-setting");

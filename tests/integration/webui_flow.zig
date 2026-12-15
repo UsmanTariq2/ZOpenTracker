@@ -136,7 +136,7 @@ pub fn run(h: *Harness, browser: ?Browser) !void {
                     if (h.tlsGet(6969, certificate, "/metrics", null)) |response| {
                         try t.check(response.status == 404, "bootstrap tracker exposed /metrics", .{});
                         break;
-                    } else |_| {}
+                    } else |err| try t.tolerate(err);
                 } else |_| {}
             }
             t.sleepMs(h.io, 50);
