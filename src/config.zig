@@ -6,6 +6,23 @@ pub const NetworkMode = enum {
     ipv6_only,
 };
 
+/// HTTP/3 (QUIC) listener, active only in `-Dhttp3` builds and only when the
+/// tracker TCP transport is TLS (it reuses that certificate). HTTPS stays
+/// on TCP as the fallback; responses there advertise h3 via Alt-Svc.
+pub const Http3 = struct {
+    enabled: bool = true,
+    /// UDP port. Default: tracker_tcp_port when that differs from
+    /// tracker_udp_port (BEP 15), else tracker_tcp_port + 1.
+    port: ?u16 = null,
+    max_connections: u16 = 64,
+    /// QUIC idle timeout before a silent connection is dropped.
+    idle_timeout_seconds: u32 = 30,
+    /// Alt-Svc "ma" lifetime; 0 disables advertising (h3 still served).
+    alt_svc_max_age_seconds: u32 = 86_400,
+    /// Also serve remote management over HTTP/3 on UDP management.port.
+    management: bool = true,
+};
+
 pub const FullScrape = struct {
     enabled: bool = false,
     max_concurrent: u16 = 1,
@@ -143,6 +160,7 @@ pub const Config = struct {
     data: Data = .{},
     network: Network = .{},
     tracker_tcp: TrackerTcp = .{},
+    http3: Http3 = .{},
     tracker: Tracker = .{},
     private: Private = .{},
     udp: Udp = .{},
@@ -151,6 +169,26 @@ pub const Config = struct {
     rate_limits: RateLimits = .{},
     accounting: Accounting = .{},
     reachability: Reachability = .{},
+
+    pub fn http3Active(self: Config) bool {
+        return @import("transport_options").http3 and self.http3.enabled and self.tcpTransport() == .tls;
+    }
+
+    pub fn managementHttp3Active(self: Config) bool {
+        return self.http3Active() and self.http3.management and
+            self.management.remote_enabled;
+    }
+
+    pub fn http3Port(self: Config) u16 {
+        if (self.http3.port) |port| return port;
+        const tcp = self.trackerTcpPort();
+        if (tcp != self.trackerUdpPort()) return tcp;
+        return if (tcp == 65535) 65534 else tcp + 1;
+    }
+
+    pub fn announceWorkerCount(self: Config) usize {
+        return @as(usize, self.network.tcp_workers) + self.udp.workers + @intFromBool(self.http3Active());
+    }
 
     pub fn trackerTcpPort(self: Config) u16 {
         return self.network.tracker_tcp_port;
@@ -168,6 +206,17 @@ pub const Config = struct {
         if (self.version != 2) return error.UnsupportedVersion;
         if (self.trackerTcpPort() == 0 or self.trackerUdpPort() == 0)
             return error.InvalidTrackerPort;
+        if (self.http3.enabled and self.tcpTransport() == .tls and
+            (self.http3Port() == 0 or self.http3Port() == self.trackerUdpPort() or
+                self.http3.max_connections == 0 or self.http3.max_connections > 256 or
+                self.http3.idle_timeout_seconds == 0 or
+                self.http3.idle_timeout_seconds > 600))
+            return error.InvalidHttp3Config;
+        if (self.http3.enabled and self.http3.management and
+            self.tcpTransport() == .tls and self.management.remote_enabled and
+            (self.management.port == self.trackerUdpPort() or
+                self.management.port == self.http3Port()))
+            return error.InvalidHttp3Config;
         _ = std.Io.net.IpAddress.parseIp6(
             self.network.bind,
             self.trackerTcpPort(),
@@ -706,4 +755,20 @@ test "UDP receive batching is bounded and Linux-only" {
         try config.validate()
     else
         try std.testing.expectError(error.InvalidUdpBatchSize, config.validate());
+}
+
+test "HTTP/3 port defaults avoid the BEP 15 UDP port and collisions are rejected" {
+    var config: Config = .{ .version = 2 };
+    try std.testing.expectEqual(@as(u16, 6970), config.http3Port());
+    config.network.tracker_tcp_port = 443;
+    try std.testing.expectEqual(@as(u16, 443), config.http3Port());
+    config.http3.port = 6969;
+    config.tracker_tcp.tls = .{
+        .certificate_chain_file = "chain.pem",
+        .private_key_file = "key.pem",
+    };
+    try std.testing.expectError(error.InvalidHttp3Config, config.validate());
+    config.http3.port = 8443;
+    config.http3.idle_timeout_seconds = 0;
+    try std.testing.expectError(error.InvalidHttp3Config, config.validate());
 }

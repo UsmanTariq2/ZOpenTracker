@@ -23,6 +23,45 @@ const control_cache = @import("control/cache.zig");
 const RateLimiter = @import("rate_limit.zig").RateLimiter;
 const reachability = @import("reachability.zig");
 const ConnectionQueue = std.Io.Queue(*transport.Stream);
+const http3 = @import("runtime/http3.zig");
+
+/// RFC 7838 Alt-Svc header advertising a live HTTP/3 listener. Written once
+/// by the starter before publication; cleared if the QUIC engine stops.
+const AltSvc = struct {
+    buffer: [64]u8 = undefined,
+    len: std.atomic.Value(usize) = .init(0),
+
+    fn publish(self: *AltSvc, port: u16, max_age_seconds: u32) void {
+        if (max_age_seconds == 0) return;
+        const prefix = "Alt-Svc: ";
+        @memcpy(self.buffer[0..prefix.len], prefix);
+        const value = http3.altSvcValue(self.buffer[prefix.len..], port, max_age_seconds);
+        self.buffer[prefix.len + value.len ..][0..2].* = "\r\n".*;
+        self.len.store(prefix.len + value.len + 2, .release);
+    }
+
+    fn clear(self: *AltSvc) void {
+        self.len.store(0, .release);
+    }
+
+    /// Header line (with CRLF) for TLS-over-TCP responses, else "".
+    fn line(self: *const AltSvc, stream: *const transport.Stream) []const u8 {
+        if (stream.tls_session == null) return "";
+        return self.buffer[0..self.len.load(.acquire)];
+    }
+};
+
+const Http3Kind = enum { tracker, management };
+
+/// One QUIC listener: owned and driven by its http3Task.
+const Http3Listener = struct {
+    server: *Server,
+    kind: Http3Kind,
+    engine: http3.Server,
+    handler: http3.Handler,
+    certificate_chain_file: [:0]u8,
+    private_key_file: [:0]u8,
+};
 
 const ManagementOrigin = enum {
     local,
@@ -68,6 +107,8 @@ pub const Server = struct {
     tls_server: ?*tls.SharedServer = null,
     tls_generation: std.atomic.Value(u64) = .init(0),
     started_at_seconds: u64 = 0,
+    tracker_alt_svc: AltSvc = .{},
+    management_alt_svc: AltSvc = .{},
 
     pub fn run(self: *Server) !void {
         self.started_at_seconds = nowSeconds(self.io);
@@ -249,6 +290,27 @@ pub const Server = struct {
                 httpWorkerTask,
                 .{ self, worker_index },
             );
+        // HTTP/3 is opportunistic: a failed QUIC start logs a warning and the
+        // tracker keeps serving HTTP/1.1 over TLS without advertising h3.
+        var http3_tasks: usize = 0;
+        if (self.config.http3Active()) {
+            if (self.startHttp3(.tracker)) |state| {
+                self.background_tasks.concurrent(self.io, http3Task, .{ self, state }) catch |err| {
+                    self.destroyHttp3(state);
+                    return err;
+                };
+                http3_tasks += 1;
+            }
+        }
+        if (self.config.managementHttp3Active()) {
+            if (self.startHttp3(.management)) |state| {
+                self.background_tasks.concurrent(self.io, http3Task, .{ self, state }) catch |err| {
+                    self.destroyHttp3(state);
+                    return err;
+                };
+                http3_tasks += 1;
+            }
+        }
         for (0..self.config.udp.workers) |worker_index|
             try self.background_tasks.concurrent(self.io, udpTask, .{
                 self,
@@ -288,7 +350,7 @@ pub const Server = struct {
         const expected_background: usize =
             handshake_workers +
             self.config.network.tcp_workers +
-            self.config.udp.workers + 1 +
+            self.config.udp.workers + 1 + http3_tasks +
             self.config.reachability.workers *
                 @intFromBool(self.reachability != null) +
             @intFromBool(admin_server != null) +
@@ -400,6 +462,177 @@ pub const Server = struct {
         }
 
         log.info("tracker stopped cleanly", .{});
+    }
+
+    fn startHttp3(self: *Server, kind: Http3Kind) ?*Http3Listener {
+        const tls_config = switch (kind) {
+            .tracker => self.config.tracker_tcp.tls.?,
+            .management => self.config.management.tls.?,
+        };
+        const port = switch (kind) {
+            .tracker => self.config.http3Port(),
+            .management => self.config.management.port,
+        };
+        const bind = switch (kind) {
+            .tracker => self.config.network.bind,
+            .management => self.config.management.bind,
+        };
+        const ipv6_only = switch (kind) {
+            .tracker => self.config.network.mode == .ipv6_only,
+            .management => self.config.management.network_mode == .ipv6_only,
+        };
+        const state = self.allocator.create(Http3Listener) catch return null;
+        state.* = .{
+            .server = self,
+            .kind = kind,
+            .engine = undefined,
+            .handler = .{
+                .context = state,
+                .admit = http3Admit,
+                .handle = http3Handle,
+            },
+            .certificate_chain_file = self.allocator.dupeSentinel(u8, tls_config.certificate_chain_file, 0) catch {
+                self.allocator.destroy(state);
+                return null;
+            },
+            .private_key_file = undefined,
+        };
+        state.private_key_file = self.allocator.dupeSentinel(u8, tls_config.private_key_file, 0) catch {
+            self.allocator.free(state.certificate_chain_file);
+            self.allocator.destroy(state);
+            return null;
+        };
+        var error_buffer: [http3.error_buffer_length]u8 = @splat(0);
+        state.engine = http3.Server.create(.{
+            .allocator = self.allocator,
+            .io = self.io,
+            .bind = bind,
+            .port = port,
+            .ipv6_only = ipv6_only,
+            .certificate_chain_file = state.certificate_chain_file,
+            .private_key_file = state.private_key_file,
+            .max_connections = self.config.http3.max_connections,
+            .idle_timeout_milliseconds = self.config.http3.idle_timeout_seconds * 1000,
+            .max_request_bytes = switch (kind) {
+                .tracker => 16 * 1024,
+                .management => management_protocol.max_request_bytes,
+            },
+        }, &state.handler, &error_buffer) catch |err| {
+            log.warn(
+                "HTTP/3 {s} listener unavailable on UDP [{s}]:{d}: {s}: {s}; continuing with HTTPS over TCP only",
+                .{ @tagName(kind), bind, port, @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+            );
+            self.allocator.free(state.certificate_chain_file);
+            self.allocator.free(state.private_key_file);
+            self.allocator.destroy(state);
+            return null;
+        };
+        switch (kind) {
+            .tracker => self.tracker_alt_svc.publish(port, self.config.http3.alt_svc_max_age_seconds),
+            .management => self.management_alt_svc.publish(port, self.config.http3.alt_svc_max_age_seconds),
+        }
+        log.info(
+            "HTTP/3 {s} ready on UDP [{s}]:{d} (QUIC, TLS 1.3, groups {s}, nghttp3 {s})",
+            .{ @tagName(kind), bind, port, tls.keyExchangeGroups(), http3.nghttp3Version() },
+        );
+        return state;
+    }
+
+    fn destroyHttp3(self: *Server, state: *Http3Listener) void {
+        switch (state.kind) {
+            .tracker => self.tracker_alt_svc.clear(),
+            .management => self.management_alt_svc.clear(),
+        }
+        state.engine.deinit();
+        self.allocator.free(state.certificate_chain_file);
+        self.allocator.free(state.private_key_file);
+        self.allocator.destroy(state);
+    }
+
+    fn http3Task(self: *Server, state: *Http3Listener) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        defer self.destroyHttp3(state);
+        var generation = self.tls_generation.load(.acquire);
+        while (!self.stopping.load(.acquire)) {
+            state.engine.poll(50) catch |err| {
+                // Runtime fallback: stop advertising h3; HTTPS keeps serving.
+                log.err("HTTP/3 {s} listener failed: {s}; falling back to HTTPS over TCP", .{ @tagName(state.kind), @errorName(err) });
+                return;
+            };
+            if (state.kind != .tracker) continue;
+            const current = self.tls_generation.load(.acquire);
+            if (current == generation) continue;
+            generation = current;
+            var error_buffer: [http3.error_buffer_length]u8 = @splat(0);
+            state.engine.reload(
+                state.certificate_chain_file,
+                state.private_key_file,
+                &error_buffer,
+            ) catch |err| {
+                log.err("HTTP/3 certificate reload failed: {s}: {s}", .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) });
+                continue;
+            };
+            log.info("HTTP/3 certificate reloaded (generation {d})", .{current});
+        }
+        const stats = state.engine.stats();
+        log.info(
+            "HTTP/3 {s} stopped: {d} connections accepted, {d} refused, {d} requests, {d} request errors",
+            .{ @tagName(state.kind), stats.connections_accepted, stats.connections_refused, stats.requests, stats.request_errors },
+        );
+    }
+
+    fn http3Admit(context: *anyopaque, peer: std.Io.net.IpAddress) bool {
+        const state: *Http3Listener = @ptrCast(@alignCast(context));
+        const self = state.server;
+        if (self.stopping.load(.acquire)) return false;
+        const limiter = switch (state.kind) {
+            .tracker => self.handshake_rate_limiter,
+            .management => self.management_rate_limiter,
+        };
+        if (limiter) |active| {
+            if (!active.allow(address_boundary.fromSocket(peer), nowSeconds(self.io))) {
+                _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Serve one HTTP/3 request through the exact HTTP/1.1 handlers used on
+    /// TCP; the source address is the QUIC connection's validated UDP peer.
+    fn http3Handle(context: *anyopaque, peer: std.Io.net.IpAddress, request: []const u8) ?[]u8 {
+        const state: *Http3Listener = @ptrCast(@alignCast(context));
+        const self = state.server;
+        var exchange: transport.Exchange = .{
+            .allocator = self.allocator,
+            .request = request,
+            .source = peer,
+            .response_limit = switch (state.kind) {
+                .tracker => if (self.config.tracker.full_scrape.enabled)
+                    @min(self.config.tracker.full_scrape.max_response_bytes + 4096, 64 * 1024 * 1024)
+                else
+                    256 * 1024,
+                .management => 32 * 1024 * 1024,
+            },
+        };
+        defer exchange.deinit();
+        var stream = transport.Stream.initExchange(self.io, &exchange);
+        switch (state.kind) {
+            .tracker => {
+                // The announce worker slot reserved for HTTP/3 by
+                // Config.announceWorkerCount (accounting/reachability queues).
+                const worker_index = @as(usize, self.config.network.tcp_workers) + self.config.udp.workers;
+                self.handleConnection(&stream, worker_index) catch |err| {
+                    _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
+                    log.debug("HTTP/3 request ended: {s}", .{@errorName(err)});
+                };
+            },
+            .management => self.handleManagement(&stream, .remote) catch |err| {
+                log.debug("HTTP/3 management request ended: {s}", .{@errorName(err)});
+            },
+        }
+        if (exchange.response.items.len == 0) return null;
+        return exchange.response.toOwnedSlice(self.allocator) catch null;
     }
 
     fn tcpWorkerTask(
@@ -1005,8 +1238,10 @@ pub const Server = struct {
             "HTTP/1.1 200 OK\r\n" ++
                 "Content-Type: text/plain\r\n" ++
                 "Connection: close\r\n" ++
-                "Cache-Control: no-store\r\n\r\n",
+                "Cache-Control: no-store\r\n",
         );
+        try self.writeBeforeDeadline(stream, write_deadline, self.tracker_alt_svc.line(stream));
+        try self.writeBeforeDeadline(stream, write_deadline, "\r\n");
         const prefix = "d5:filesd";
         const suffix = "ee";
         try self.writeBeforeDeadline(stream, write_deadline, prefix);
@@ -1083,8 +1318,8 @@ pub const Server = struct {
         var header_buffer: [512]u8 = undefined;
         const header = try std.fmt.bufPrint(
             &header_buffer,
-            "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-            .{ status, content_type, body.len },
+            "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n{s}\r\n",
+            .{ status, content_type, body.len, self.tracker_alt_svc.line(stream) },
         );
         try self.writeBeforeDeadline(stream, write_deadline, header);
         try self.writeBeforeDeadline(stream, write_deadline, body);
@@ -5739,8 +5974,8 @@ pub const Server = struct {
             &header_buffer,
             "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n" ++
                 "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n" ++
-                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\r\n",
-            .{ status, content_type, body.len },
+                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n{s}\r\n",
+            .{ status, content_type, body.len, self.management_alt_svc.line(stream) },
         );
         try stream.writeAll(self.io, header, deadline);
         try stream.writeAll(self.io, body, deadline);

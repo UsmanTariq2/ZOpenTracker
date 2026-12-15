@@ -2,12 +2,39 @@ const std = @import("std");
 const listener = @import("listener.zig");
 const tls = @import("../tls/mbedtls.zig");
 
+/// One buffered request/response exchange for a transport that is not a
+/// byte stream (HTTP/3): the request arrives as a rendered HTTP/1.1 message
+/// and the handler's HTTP/1.1 response is captured for re-framing.
+pub const Exchange = struct {
+    allocator: std.mem.Allocator,
+    request: []const u8,
+    source: std.Io.net.IpAddress,
+    response_limit: usize,
+    offset: usize = 0,
+    response: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *Exchange) void {
+        self.response.deinit(self.allocator);
+    }
+};
+
 pub const Stream = struct {
     io: std.Io,
     plain: listener.TcpStream,
     write_timeout_seconds: u32,
     tls_session: ?tls.Session = null,
     last_tls_error: [tls.error_buffer_length]u8 = @splat(0),
+    exchange: ?*Exchange = null,
+
+    /// In-memory stream for HTTP/3 requests. `plain` is never touched.
+    pub fn initExchange(io: std.Io, exchange: *Exchange) Stream {
+        return .{
+            .io = io,
+            .plain = undefined,
+            .write_timeout_seconds = 0,
+            .exchange = exchange,
+        };
+    }
 
     pub fn initPlain(
         io: std.Io,
@@ -46,6 +73,12 @@ pub const Stream = struct {
     }
 
     pub fn read(self: *Stream, io: std.Io, buffer: []u8) !usize {
+        if (self.exchange) |exchange| {
+            const amount = @min(buffer.len, exchange.request.len - exchange.offset);
+            @memcpy(buffer[0..amount], exchange.request[exchange.offset..][0..amount]);
+            exchange.offset += amount;
+            return amount;
+        }
         if (self.tls_session) |*session|
             return session.read(buffer, &self.last_tls_error);
         return self.plain.read(io, buffer);
@@ -57,6 +90,11 @@ pub const Stream = struct {
         bytes: []const u8,
         deadline: std.Io.Timestamp,
     ) !void {
+        if (self.exchange) |exchange| {
+            if (bytes.len > exchange.response_limit -| exchange.response.items.len)
+                return error.ResponseTooLarge;
+            return exchange.response.appendSlice(exchange.allocator, bytes);
+        }
         if (self.tls_session) |*session| {
             if (std.Io.Clock.awake.now(io).nanoseconds >=
                 deadline.nanoseconds)
@@ -67,6 +105,7 @@ pub const Stream = struct {
     }
 
     pub fn close(self: *Stream, io: std.Io) void {
+        if (self.exchange != null) return;
         if (self.tls_session) |*session| {
             session.closeNotify();
             session.deinit();
@@ -76,6 +115,7 @@ pub const Stream = struct {
     }
 
     pub fn sourceAddress(self: *const Stream) std.Io.net.IpAddress {
+        if (self.exchange) |exchange| return exchange.source;
         return self.plain.source_address;
     }
 

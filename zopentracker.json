@@ -25,6 +25,14 @@
       "max_concurrent_handshakes": 512
     }
   },
+  "http3": {
+    "enabled": true,
+    "port": 6970,
+    "max_connections": 64,
+    "idle_timeout_seconds": 30,
+    "alt_svc_max_age_seconds": 86400,
+    "management": true
+  },
   "tracker": {
     "shards": 1024,
     "max_swarms": 2000000,

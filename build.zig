@@ -4,11 +4,17 @@ const builtin = @import("builtin");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const http3 = b.option(bool, "http3", "Enable native Linux HTTP/3 (OpenSSL 4.0+ QUIC)") orelse
+        (target.query.isNative() and builtin.os.tag == .linux and hasQuicTls(b));
+    if (http3 and target.result.os.tag != .linux)
+        @panic("HTTP/3 requires a Linux target");
     const tls_backend = b.option(
         TlsBackend,
         "tls-backend",
         "TLS library: openssl (system, PQ hybrid X25519MLKEM768) or mbedtls (vendored, static, classical)",
-    ) orelse .mbedtls;
+    ) orelse if (http3) TlsBackend.openssl else TlsBackend.mbedtls;
+    if (http3 and tls_backend != .openssl)
+        @panic("-Dhttp3 requires -Dtls-backend=openssl (QUIC uses OpenSSL)");
     mbedtls_tls12 = b.option(
         bool,
         "tls12",
@@ -39,6 +45,7 @@ pub fn build(b: *std.Build) void {
     });
     addStorage(b, mod, target, optimize);
     addTls(b, mod, target, optimize, tls_backend);
+    addHttp3(b, mod, http3, tls_backend);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(mod);
 
@@ -55,7 +62,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
-    addProfileBuildSteps(b, target, tls_backend);
+    addProfileBuildSteps(b, target, http3, tls_backend);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -69,7 +76,8 @@ pub fn build(b: *std.Build) void {
         .optimize = .fast,
     });
     addStorage(b, benchmark_mod, target, .fast);
-    addTls(b, benchmark_mod, target, .fast, .mbedtls);
+    addMbedTls(b, benchmark_mod, target, .fast);
+    addHttp3(b, benchmark_mod, false, .mbedtls);
     if (target.result.os.tag == .windows)
         addWindowsSystemLibraries(benchmark_mod);
     const benchmark = b.addExecutable(.{
@@ -488,6 +496,10 @@ pub fn build(b: *std.Build) void {
         "posix-overload",
         "Run bounded POSIX slow-client/UDP/reload/shutdown overload stress",
     );
+    const posix_http3 = b.step(
+        "posix-http3",
+        "Run HTTP/3 (QUIC) + post-quantum TLS integration tests (needs curl with HTTP3)",
+    );
     const posix_tls = b.step(
         "posix-tls",
         "Run POSIX native TLS 1.2/1.3 interoperability tests",
@@ -556,6 +568,15 @@ pub fn build(b: *std.Build) void {
             "tls1_3",
         });
         posix_tls.dependOn(&tls13_integration.step);
+        if (http3) {
+            const http3_integration = b.addSystemCommand(&.{"python3"});
+            http3_integration.addFileArg(b.path("tests/posix_http3.py"));
+            http3_integration.addArg("--executable");
+            http3_integration.addArtifactArg(test_driver);
+            posix_http3.dependOn(&http3_integration.step);
+        } else {
+            posix_http3.dependOn(&b.addFail("posix-http3 requires -Dhttp3=true").step);
+        }
 
         const storage_fault = b.addSystemCommand(&.{
             "python3",
@@ -577,6 +598,9 @@ pub fn build(b: *std.Build) void {
         posix_overload.dependOn(&b.addFail(
             "posix-overload requires a native POSIX build host and target",
         ).step);
+        posix_http3.dependOn(&b.addFail(
+            "posix-http3 requires a native POSIX build host and target",
+        ).step);
         posix_tls.dependOn(&b.addFail(
             "posix-tls requires a native POSIX build host and target",
         ).step);
@@ -596,6 +620,7 @@ pub fn build(b: *std.Build) void {
 fn addProfileBuildSteps(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
+    http3: bool,
     tls_backend: TlsBackend,
 ) void {
     const profiles = [_]struct {
@@ -632,6 +657,7 @@ fn addProfileBuildSteps(
         });
         addStorage(b, profile_mod, target, profile.optimize);
         addTls(b, profile_mod, target, profile.optimize, tls_backend);
+        addHttp3(b, profile_mod, http3, tls_backend);
         if (target.result.os.tag == .windows)
             addWindowsSystemLibraries(profile_mod);
 
@@ -734,9 +760,6 @@ fn addTls(
     optimize: std.lang.Optimize,
     backend: TlsBackend,
 ) void {
-    const options = b.addOptions();
-    options.addOption(bool, "tls_openssl", backend == .openssl);
-    module.addOptions("transport_options", options);
     switch (backend) {
         .mbedtls => addMbedTls(b, module, target, optimize),
         .openssl => addOpenSslTls(b, module, target, optimize),
@@ -989,5 +1012,70 @@ fn addMbedTls(
             "tf-psa-crypto/utilities/pem.c",
         },
         .flags = flags,
+    });
+}
+
+fn hasQuicTls(b: *std.Build) bool {
+    var status: u8 = 0;
+    _ = b.runAllowFail(&.{ "pkg-config", "--atleast-version=4.0.0", "openssl" }, &status, .ignore) catch return false;
+    return true;
+}
+
+fn addHttp3(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_backend: TlsBackend) void {
+    const opts = b.addOptions();
+    opts.addOption(bool, "http3", enabled);
+    opts.addOption(bool, "tls_openssl", tls_backend == .openssl);
+    module.addOptions("transport_options", opts);
+    if (!enabled) return;
+    const path = "vendor/nghttp3-1.19.0/lib";
+    module.addIncludePath(b.path(path ++ "/includes"));
+    // The HTTP/3 engine is Zig (src/runtime/http3.zig); only the vendored
+    // nghttp3 library itself is C, consumed through translate-c.
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path(path ++ "/includes/nghttp3/nghttp3.h"),
+        .target = module.resolved_target.?,
+        .optimize = module.optimize.?,
+        .link_libc = true,
+    });
+    translate.addIncludePath(b.path(path ++ "/includes"));
+    translate.defineCMacro("NGHTTP3_STATICLIB", null);
+    module.addImport("nghttp3_c", translate.createModule());
+    module.addCSourceFiles(.{
+        .root = b.path(path),
+        .files = &.{
+            "sfparse/sfparse.c",
+            "nghttp3_balloc.c",
+            "nghttp3_buf.c",
+            "nghttp3_callbacks.c",
+            "nghttp3_conn.c",
+            "nghttp3_conv.c",
+            "nghttp3_debug.c",
+            "nghttp3_err.c",
+            "nghttp3_frame.c",
+            "nghttp3_gaptr.c",
+            "nghttp3_http.c",
+            "nghttp3_idtr.c",
+            "nghttp3_ksl.c",
+            "nghttp3_map.c",
+            "nghttp3_mem.c",
+            "nghttp3_objalloc.c",
+            "nghttp3_opl.c",
+            "nghttp3_pq.c",
+            "nghttp3_qpack.c",
+            "nghttp3_qpack_huffman.c",
+            "nghttp3_qpack_huffman_data.c",
+            "nghttp3_range.c",
+            "nghttp3_ratelim.c",
+            "nghttp3_rcbuf.c",
+            "nghttp3_ringbuf.c",
+            "nghttp3_settings.c",
+            "nghttp3_str.c",
+            "nghttp3_stream.c",
+            "nghttp3_tnode.c",
+            "nghttp3_unreachable.c",
+            "nghttp3_vec.c",
+            "nghttp3_version.c",
+        },
+        .flags = &.{ "-std=c11", "-DNGHTTP3_STATICLIB", "-DHAVE_ARPA_INET_H", "-DNDEBUG" },
     });
 }

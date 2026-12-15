@@ -156,7 +156,7 @@ pub fn serve(init: std.process.Init, path: []const u8, check_only: bool) !void {
                 io,
                 allocator,
                 config.data.database_file,
-                @as(usize, config.network.tcp_workers) + config.udp.workers,
+                config.announceWorkerCount(),
                 .{
                     .history_key_file = config.accounting.history_key_file,
                     .queue_capacity = config.accounting.queue_capacity,
@@ -172,7 +172,7 @@ pub fn serve(init: std.process.Init, path: []const u8, check_only: bool) !void {
         else
             null;
     defer if (accounting_pipeline) |*pipeline| pipeline.deinit();
-    const announce_worker_count = @as(usize, config.network.tcp_workers) + config.udp.workers;
+    const announce_worker_count = config.announceWorkerCount();
     if (config.reachability.enabled)
         config.reachability.workers = @intCast(@min(
             @as(usize, config.reachability.workers),
