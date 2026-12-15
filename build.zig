@@ -1121,6 +1121,20 @@ const IntegrationInputs = struct {
     unit_tests: *std.Build.Step,
 };
 
+/// Whether this host can run binaries built for `target`: same OS and CPU
+/// architecture, whatever the ABI.
+fn hostRuns(b: *std.Build, target: std.Build.ResolvedTarget) bool {
+    const host = &b.graph.host.result;
+    return target.result.os.tag == host.os.tag and target.result.cpu.arch == host.cpu.arch;
+}
+
+fn addForeignFail(b: *std.Build, step: []const u8, target: std.Build.ResolvedTarget) *std.Build.Step.Fail {
+    const host = &b.graph.host.result;
+    return b.addFail(b.fmt("{s} runs the tracker, but this {t}-{t} host cannot run {t}-{t} binaries", .{
+        step, host.cpu.arch, host.os.tag, target.result.cpu.arch, target.result.os.tag,
+    }));
+}
+
 fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
     const options = b.addOptions();
     options.addOptionPath("driver", in.driver.getEmittedBin());
@@ -1142,9 +1156,10 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
         .imports = &.{.{ .name = "integration_options", .module = options.createModule() }},
     });
 
-    // The suites spawn the tracker, so they only run on a native target;
-    // `check` still compiles them for any target.
-    const native = in.target.query.isNative();
+    // The suites spawn the tracker, so this host must be able to run the
+    // target's binaries. An explicit -Dtarget such as x86_64-linux-musl
+    // qualifies on an x86_64 Linux host. `check` compiles them for any target.
+    const runnable = hostRuns(b, in.target);
     const suites = [_]struct { step: []const u8, root: []const u8, description: []const u8 }{
         .{
             .step = "integration",
@@ -1196,12 +1211,12 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
         });
         in.check.dependOn(&tests.step);
         const step = b.step(suite.step, suite.description);
-        if (native) {
+        if (runnable) {
             const run = b.addRunArtifact(tests);
             run.has_side_effects = true;
             step.dependOn(&run.step);
         } else {
-            step.dependOn(&b.addFail(b.fmt("{s} spawns the tracker and needs a native target", .{suite.step})).step);
+            step.dependOn(&addForeignFail(b, suite.step, in.target).step);
         }
     }
 
@@ -1231,10 +1246,10 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
         run.addArg(bench.command);
         run.addPassthruArgs();
         const step = b.step(bench.step, bench.description);
-        if (native) {
+        if (runnable) {
             step.dependOn(&run.step);
         } else {
-            step.dependOn(&b.addFail(b.fmt("{s} needs a native target", .{bench.step})).step);
+            step.dependOn(&addForeignFail(b, bench.step, in.target).step);
         }
     }
 
@@ -1259,7 +1274,7 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
     for ([_]*std.Build.Module{ harness, live_bench.root_module, verify_vendor.root_module }) |module| {
         const unit = b.addTest(.{ .root_module = module });
         in.check.dependOn(&unit.step);
-        if (native or module == verify_vendor.root_module) in.unit_tests.dependOn(&b.addRunArtifact(unit).step);
+        if (runnable or module == verify_vendor.root_module) in.unit_tests.dependOn(&b.addRunArtifact(unit).step);
     }
     b.step("verify-vendor", "Verify vendor/ against pinned upstream archives (-- ARCHIVE_DIR [--install])")
         .dependOn(&verify_run.step);

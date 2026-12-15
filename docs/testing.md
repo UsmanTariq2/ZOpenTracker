@@ -28,8 +28,10 @@ ZOT_BROWSER=/path/to/chromium zig build webui-e2e --summary all
 ```
 
 A missing external tool makes the test **skip** and print the reason. A skip
-is not a pass: read the `--summary all` totals. The live suites need a native
-target. For other targets, `zig build check -Dtarget=...` compiles them.
+is not a pass: read the `--summary all` totals. The live suites need a
+target this host can run: the same OS and CPU architecture. An explicit
+`-Dtarget` such as `x86_64-linux-musl` on x86_64 Linux is fine. For other
+targets, `zig build check -Dtarget=...` compiles them.
 
 Run one suite at a time on a machine without other load. The overload and soak
 tests measure memory and time.
