@@ -1,8 +1,11 @@
 # ZOpenTracker administrator guide
 
 This guide covers production operation of one ZOpenTracker process. Complete
-command and feature inventories are in
-[administrator-facing features](administrator-features.md).
+feature and route inventories are in
+[administrator-facing features](administrator-features.md). Management is
+performed in the WebUI or through the authenticated
+[management API](web-api.md); requests are written here as
+`METHOD /admin/v1/<route> {json body}`.
 
 ## 1. Production model
 
@@ -13,7 +16,7 @@ One process owns:
 - one authenticated AF_INET6 loopback management socket;
 - optionally, one separate AF_INET6 TLS remote-management socket;
 - an in-memory sharded live-peer store;
-- one SQLite control/accounting database and bounded accounting pipeline.
+- one libmdbx control/accounting store and bounded accounting pipeline.
 
 In `dual_stack` mode, the two tracker sockets accept both native IPv6 and
 IPv4-mapped connections. In `ipv6_only` mode, they accept native IPv6 only.
@@ -25,7 +28,8 @@ administrator identity, idempotency records, and audit records are durable.
 
 ## 2. Files and ownership
 
-A normal initialized data directory contains:
+The service runs in a working directory containing `tracker-data/`, created on
+first start. That directory contains:
 
 | File | Purpose | Backup requirement |
 |---|---|---|
@@ -43,7 +47,7 @@ account needs:
 
 - read access to configuration and certificate chain;
 - private read access to TLS keys and the accounting history key;
-- read/write/create access to the SQLite database directory;
+- read/write/create access to the database directory (the store and its `-lck` file);
 - permission to bind the configured non-privileged ports.
 
 Do not give the tracker account interactive administrator privileges merely to
@@ -54,8 +58,8 @@ open firewall ports. Configure firewall and service supervision separately.
 All paths in the JSON file are resolved relative to the configuration file
 unless they are absolute. Unknown and duplicate fields are errors.
 The [complete checked-in example](../../ZOpenTracker/zopentracker.json)
-spells out the normal production defaults; `init` emits a smaller equivalent
-file and relies on validated defaults for omitted fields.
+spells out the normal production defaults; first start emits a smaller
+loopback-only file and relies on validated defaults for omitted fields.
 
 ### `version`
 
@@ -65,7 +69,7 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `database_file` | `zopentracker.db` | SQLite control/accounting database |
+| `database_file` | `zopentracker.db` | libmdbx control/accounting store |
 
 ### `network`
 
@@ -218,12 +222,12 @@ after observing legitimate-client behavior and memory use.
 | `enabled` | `true` | Durable private accounting pipeline |
 | `history_key_file` | `accounting-history.key` | Protected stable history key |
 | `queue_capacity` | `4096` | Power-of-two observation capacity |
-| `maximum_batch` | `4096` | Maximum SQLite reduction batch |
+| `maximum_batch` | `4096` | Maximum reduction batch per store transaction |
 | `commit_interval_milliseconds` | `100` | Maximum normal batching delay |
-| `database_busy_timeout_milliseconds` | `100` | SQLite busy wait |
+| `database_busy_timeout_milliseconds` | `100` | Longest wait for the store's writer slot before a batch fails |
 | `seed_grace_seconds` | `120` | Grace used for seed-presence evaluation |
-| `wal_checkpoint_bytes` | `67108864` | WAL size checkpoint trigger |
-| `wal_checkpoint_interval_seconds` | `60` | Periodic checkpoint trigger |
+| `wal_checkpoint_bytes` | `67108864` | Unsynced-bytes trigger for a durable sync (legacy name) |
+| `wal_checkpoint_interval_seconds` | `60` | Periodic durable sync (legacy name) |
 
 The queue is bounded from 64 through 65536. Private correctness is fail-closed:
 when required accounting work cannot be reserved, a new private announce is
@@ -249,16 +253,16 @@ evidence, not automatic proof that a user is malicious or unreachable.
 
 There are three different update paths:
 
-1. **Management mutations** update SQLite transactionally and publish a new
+1. **Management mutations** update the store transactionally and publish a new
    immutable control generation immediately.
-2. **`zopentracker reload`** rebuilds and republishes control state from the
+2. **`POST /admin/v1/reload {}`** rebuilds and republishes control state from the
    existing database. It does not reread `zopentracker.json`.
 3. **Static JSON changes** require a graceful process restart.
 
 Tracker certificate files are the exception:
 
 ```text
-zopentracker tls reload
+POST /admin/v1/tls-reload {}
 ```
 
 This validates a complete candidate certificate/key generation before
@@ -300,19 +304,10 @@ To enable remote management, add a complete `management` block:
 }
 ```
 
-Validate and restart. Then create a CLI profile:
-
-```powershell
-$token | .\zopentracker.exe auth login `
-  --endpoint "https://admin.tracker.example.com:9443" `
-  --token-stdin `
-  --profile production `
-  --ca C:\Certificates\management-ca.pem
-```
-
-Omit `--ca` only when the certificate chains to a CA trusted by the operating
-system. The CLI validates the certificate and refuses credential-bearing or
-ambiguous endpoint URLs.
+Restart. Then open `https://admin.tracker.example.com:9443/admin/` or point
+scripts at the same origin. Use `curl --cacert management-ca.pem` (or the
+equivalent trust setting) only when the certificate does not chain to a CA
+trusted by the operating system. Never put a token in a URL.
 
 Restrict the remote-management port with a network firewall even though the
 application also enforces authentication, connection caps, TLS handshake
@@ -326,44 +321,24 @@ symbols and semantic colors. The success line is emitted only after the
 configured tracker and management listeners and their worker groups have
 started successfully.
 
-UTF-8 text encoding and terminal color are independent. Color uses ANSI/VT
-control sequences and 24-bit RGB values. Automatic color is limited to a
-compatible terminal; `--plain` or `--no-color` keeps readable UTF-8 text
-without styling, and `--json` forces structured output. Redirected standard
-error defaults to bounded JSON so service managers and log collectors retain
-a stable machine-readable stream.
+Redirected standard error uses bounded JSON so service managers and log
+collectors retain a stable machine-readable stream.
 
 ## 6. Administrator and token lifecycle
 
 Administrators are equal full administrators; there is no hidden higher role.
 Use separate named administrators for human accountability:
 
-```text
-zopentracker admin add --name bob
-zopentracker admin token issue bob --label workstation --expires 90d
-zopentracker admin list
-zopentracker admin token list
-```
+| Action | Request |
+|---|---|
+| Add an administrator (returns its first token once) | `POST /admin/v1/admins {"name":"bob","expires_in_seconds":7776000}` |
+| Issue another device token | `POST /admin/v1/admin-token-issue {"admin":"bob","label":"workstation","expires_in_seconds":7776000}` |
+| List administrators and tokens (no secrets) | `GET /admin/v1/admins`, `GET /admin/v1/admin-tokens` |
+| Disable a compromised administrator | `POST /admin/v1/admin-state {"name":"bob","state":"disabled"}` |
+| Revoke one device token | `POST /admin/v1/admin-token-revoke {"token_id":7}` |
+| Rotate a token | `POST /admin/v1/admin-token-rotate {"token_id":7}` |
 
 Raw issued or rotated tokens are shown once. Store them securely.
-
-Disable a compromised administrator:
-
-```text
-zopentracker admin disable bob
-```
-
-Or revoke only one device token:
-
-```text
-zopentracker admin token revoke <token-id>
-```
-
-Rotate a token when the old profile can be replaced in a controlled session:
-
-```text
-zopentracker admin token rotate <token-id>
-```
 
 Keep at least one independently tested local administrator credential. Do not
 disable or revoke the last usable access path before verifying its replacement.
@@ -373,51 +348,26 @@ disable or revoke the last usable access path before verifying its replacement.
 HTTP and UDP passkeys are distinct credential namespaces. A raw passkey is
 64 lowercase hexadecimal characters and is shown only when issued or rotated.
 
-```text
-zopentracker user add --name alice --issue-http-passkey
-zopentracker user passkey issue alice --channel udp
-zopentracker user passkey list
-```
-
-Use rotation with a grace period to update clients without interruption:
-
-```text
-zopentracker user passkey rotate alice --channel http --grace 24h
-```
-
-Use immediate revocation for confirmed disclosure:
-
-```text
-zopentracker user passkey revoke <credential-id>
-```
-
-Groups provide private-torrent authorization:
-
-```text
-zopentracker group add --name staff
-zopentracker user group add alice staff
-zopentracker torrent group add <hash> staff
-```
+| Action | Request |
+|---|---|
+| Create a user with an HTTP passkey | `POST /admin/v1/users {"name":"alice","issue_http_passkey":true}` |
+| Issue a UDP passkey | `POST /admin/v1/user-passkeys {"user":"alice","channel":"udp"}` |
+| List credentials (no secrets) | `GET /admin/v1/user-passkeys` |
+| Rotate with a 24-hour grace period | `POST /admin/v1/user-passkey-rotate {"user":"alice","channel":"http","grace_seconds":86400}` |
+| Revoke after confirmed disclosure | `POST /admin/v1/user-passkey-revoke {"credential_id":5}` |
+| Create a group and grant it | `POST /admin/v1/groups {"name":"staff"}`, `POST /admin/v1/user-groups {"user":"alice","group":"staff","action":"add"}`, `POST /admin/v1/torrent-groups {"info_hash":"<hash>","group":"staff","action":"add"}` |
 
 A private user must be enabled, have a valid channel passkey, and satisfy the
 torrent/group/access policy. Public torrents do not require a user.
 
 ## 8. Torrent lifecycle
 
-Register from metainfo whenever possible:
+Register a torrent by its 20-byte tracker hash (40 hex characters: the v1
+SHA-1 info hash, or the first 20 bytes of the v2 SHA-256 info hash) and
+total size:
 
 ```text
-zopentracker torrent add --torrent-file example.torrent --access private
-```
-
-The bounded parser supports v1, v2, and hybrid metainfo and derives the
-20-byte tracker hash and total size. An explicit source is also available:
-
-```text
-zopentracker torrent add \
-  --info-hash <40-hex-characters> \
-  --size <bytes> \
-  --access public
+POST /admin/v1/torrents {"info_hash":"<40 hex>","size_bytes":<bytes>,"access":"private"}
 ```
 
 Access classes:
@@ -427,7 +377,7 @@ Access classes:
 - `denied`: all tracker access refused.
 
 Changing access publishes policy atomically and evicts incompatible live
-state. `torrent remove` is a soft administrative removal: it disables the
+state. `POST /admin/v1/torrent-remove {"identifier":"<hash>"}` is a soft administrative removal: it disables the
 durable torrent and removes it from active publication without deleting its
 historical accounting.
 
@@ -446,8 +396,7 @@ monotonic client counters into:
 Torrent upload/download multipliers use exact decimal factors:
 
 ```text
-zopentracker torrent multiplier set <hash> \
-  --upload 2.0 --download 0.5
+POST /admin/v1/torrent-multipliers {"info_hash":"<hash>","upload_bp":20000,"download_bp":5000}
 ```
 
 Ratio policies can be global or per-user and include download/account-age
@@ -465,7 +414,7 @@ redemption are audited.
 Use:
 
 ```text
-zopentracker accounting reconcile --dry-run
+GET /admin/v1/accounting/reconcile
 ```
 
 to check derived accounting consistency without changing data.
@@ -502,10 +451,10 @@ not an infallible determination of abuse.
 All operational reads are authenticated:
 
 ```text
-zopentracker health
-zopentracker ready
-zopentracker status
-zopentracker metrics
+GET /admin/v1/health
+GET /admin/v1/ready
+GET /admin/v1/status
+GET /admin/v1/metrics
 ```
 
 Status includes only logical `peers`, `seeds`, and `leechers`; it does not
@@ -537,51 +486,31 @@ Alert at minimum on:
 - sustained rate limiting;
 - TLS handshake or certificate reload failure;
 - remote-management authentication or connection-capacity spikes;
-- disk space and SQLite WAL growth.
+- disk space and store file growth (16 MiB steps).
 
 ## 12. Backups, migration, and recovery
 
-Create and verify an SQLite backup:
-
-```text
-zopentracker backup create --data-dir <data-dir> --out <new-backup-path>
-zopentracker backup verify <backup-path>
-```
-
-The destination must not already exist. This protects against accidental
-overwrite and verifies the produced backup.
-
-Also back up configuration, accounting-history key, and TLS material using
-your normal protected secret-backup system. The SQLite backup alone is not a
-complete host recovery set.
+Stop the tracker gracefully and copy the complete `tracker-data/` directory
+(configuration, database, accounting-history key and TLS material) to
+protected storage. Never copy the database file while the process is running.
+The database alone is not a complete host recovery set.
 
 Before upgrading:
 
-1. Create and verify a backup.
-2. Gracefully stop the old process.
-3. Preserve the complete data directory.
-4. Run `database check`.
-5. Run `database migrate` with the new binary if needed.
-6. Run `check-config`.
-7. Start and verify health, readiness, status, and a test announce.
+1. Back up `tracker-data/` as above.
+2. Start the new binary in the same working directory. It validates the
+   configuration and the database schema before opening listeners, and
+   refuses to start with a logged reason on any failure, leaving the data
+   untouched.
+3. Verify health, readiness, status, and a test announce.
 
-There is no live `restore` command. For disaster recovery, stop the tracker,
-verify the backup, preserve the failed database for analysis, place the
-verified database at the configured path, and start under supervision.
-Never replace the live database file while the process is running.
-
-The `import-v1 --dry-run` command only validates old JSON credential/torrent
-files. It does not change SQLite or convert runtime configuration.
+For disaster recovery, stop the tracker, preserve the failed directory for
+analysis, restore the backed-up `tracker-data/`, and start under supervision.
 
 ## 13. Graceful shutdown and service supervision
 
-Preferred shutdown:
-
-```text
-zopentracker shutdown
-```
-
-The CLI automatically supplies an idempotency key. The process clears
+Preferred shutdown is `POST /admin/v1/shutdown {}` (or the WebUI).
+The process clears
 readiness, stops new admission, drains bounded work, flushes accounting, and
 closes listeners within the configured grace interval. SIGINT, SIGTERM, and
 the Windows console event path request the same lifecycle.
@@ -589,7 +518,7 @@ the Windows console event path request the same lifecycle.
 ZOpenTracker does not bundle a Windows-service installer or a Linux unit file.
 Use the platform service manager or an approved wrapper to:
 
-- start the binary with one explicit `--config` path;
+- start the binary, without arguments, in the directory holding `tracker-data/`;
 - run as the dedicated account;
 - set the data directory as a stable local path;
 - restart on unexpected failure with backoff;
@@ -611,7 +540,7 @@ Scaling properties:
 - unrelated info hashes distribute across keyed store shards;
 - TCP workers handle established connections in parallel;
 - UDP workers share one datagram socket;
-- tracker requests perform no SQLite query;
+- tracker requests perform no store query;
 - management, accounting, reachability, and maintenance use bounded separate
   work;
 - one extremely hot swarm still contends on its owning shard.
@@ -625,12 +554,11 @@ an explicit architectural decision.
 
 ### Tracker does not start
 
-1. Run `check-config`.
-2. Run `database check`.
-3. Verify certificate/key pairing.
-4. Confirm configured ports are free.
-5. Confirm the bind address exists and dual-stack uses `::`.
-6. Check filesystem access to database, history key, and TLS key.
+1. Read the logged startup error: configuration, schema and TLS validation
+   all run before any listener opens.
+2. Confirm configured ports are free.
+3. Confirm the bind address exists and dual-stack uses `::`.
+4. Check filesystem access to `tracker-data/`, the history key, and TLS key.
 
 ### HTTPS tracker fails but UDP works
 
@@ -664,13 +592,11 @@ clients, disk I/O, encryption, choking, piece availability, and network path.
 Look for announce failures or constantly disappearing peers before treating
 transfer speed as a tracker issue.
 
-### Management CLI cannot connect
+### Management API or WebUI cannot connect
 
-- Verify the selected profile and endpoint.
 - For local use, verify `[::1]:9090` and that the process is running.
 - For remote use, verify management TLS trust, firewall, and port 9443.
 - Confirm the administrator and token are enabled and unexpired.
-- Re-login only after deliberately removing the old named profile.
 
 ### Readiness is false
 

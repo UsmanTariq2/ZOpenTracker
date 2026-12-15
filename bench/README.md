@@ -36,10 +36,10 @@ separately because aggregate sharding cannot parallelize mutation of one info
 hash.
 
 `bench-accounting` exercises the bounded announce-to-accounting queue,
-reducer, SQLite ledger and aggregate writes, batched transactions, WAL
-checkpointing, and the final durable drain. It reports admission and durable
-throughput, batch-commit latency percentiles, queue saturation, and WAL
-health. It intentionally excludes network parsing, TLS, and in-memory swarm
+reducer, libmdbx ledger and aggregate writes, batched transactions, periodic
+durable syncs, and the final durable drain. It reports admission and durable
+throughput, batch-commit latency percentiles, queue saturation, and unsynced
+bytes. It intentionally excludes network parsing, TLS, and in-memory swarm
 lookup, so it is an accounting subsystem ceiling rather than a live tracker
 request benchmark.
 
@@ -48,13 +48,16 @@ admission cost when the canonical source-prefix gate or an announce worker's
 SPSC queue is saturated. It does not open sockets and is not evidence of
 end-to-end announce latency, probe latency, or process RSS.
 
-For a complete live private UDP request path, build the tracker and load
-generator in `ReleaseFast`, then run:
+For a complete live private UDP request path, build the fixture harness
+(`zig build install-test-driver install-loadgen install-storage-fault-helper -Doptimize=fast`; it serves
+the same tracker and also bootstraps data directories) and load generator in
+`ReleaseFast`, then run:
 
 ```text
 python bench/private_accounting_udp.py \
-  --tracker zig-out/bin/zopentracker \
-  --loadgen zig-out/bin/zopentracker-loadgen
+  --tracker zig-out/bin/zopentracker-test-driver \
+  --loadgen zig-out/bin/zopentracker-loadgen \
+  --storage-helper zig-out/bin/zopentracker-storage-fault
 ```
 
 The harness creates an isolated database, private user/passkey/group
@@ -67,13 +70,13 @@ For remote-management TLS and memory qualification on Linux, use a native
 
 ```text
 python3 bench/remote_management.py \
-  --tracker zig-out/bin/zopentracker \
+  --tracker zig-out/bin/zopentracker-test-driver \
   --requests 500 \
   --connections 32
 ```
 
 This harness measures TLS handshake and authenticated health-request latency
-inside one client process, excluding CLI process startup. It also records
+inside one client process, excluding process startup. It also records
 median idle RSS and the process-level upper-bound RSS increase while every
 configured remote-management connection slot is occupied by a fully
 negotiated TLS session. The local authenticated management listener must

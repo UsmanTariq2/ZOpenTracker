@@ -37,14 +37,7 @@ function Get-FreeIpv6TcpPort {
     }
 }
 
-function Invoke-TrackerCli {
-    param([string[]]$Arguments)
-    $output = (& $Executable @Arguments --json 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "CLI failed ($($Arguments -join ' ')): $output"
-    }
-    return $output
-}
+. (Join-Path $PSScriptRoot "ManagementApi.ps1")
 
 function Get-MetricValue {
     param(
@@ -63,7 +56,6 @@ function Get-MetricValue {
 
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $dataRoot = Join-Path $testRoot "data"
-$profileRoot = Join-Path $testRoot "profile"
 $certificate = Join-Path $testRoot "management-chain.pem"
 $privateKey = Join-Path $testRoot "management-key.pem"
 $wrongCertificate = Join-Path $testRoot "wrong-chain.pem"
@@ -88,12 +80,12 @@ try {
     }
     $primaryToken = $tokenMatch.Groups[1].Value
 
-    $null = Invoke-TrackerCli @(
+    $null = Invoke-Fixture @(
         "tls", "generate-self-signed",
         "--hostname", "localhost", "--days", "2",
         "--cert-out", $certificate, "--key-out", $privateKey
     )
-    $null = Invoke-TrackerCli @(
+    $null = Invoke-Fixture @(
         "tls", "generate-self-signed",
         "--hostname", "wrong.invalid", "--days", "2",
         "--cert-out", $wrongCertificate, "--key-out", $wrongPrivateKey
@@ -197,17 +189,9 @@ try {
         throw "remote management exposed a legacy operational route"
     }
 
-    $env:APPDATA = $profileRoot
     $localEndpoint = "http://[::1]:$adminPort"
-    $localLogin = (
-        $primaryToken |
-            & $Executable auth login --endpoint $localEndpoint `
-                --token-stdin --profile local-primary 2>&1 |
-            Out-String
-    ).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "local primary profile login failed: $localLogin"
-    }
+    $null = Invoke-Api -Path "/admin/v1/whoami" -Token $primaryToken `
+        -Endpoint $localEndpoint
 
     $slowClients = @()
     try {
@@ -222,9 +206,7 @@ try {
             $slowClients += $client
         }
         Start-Sleep -Milliseconds 250
-        $saturatedMetrics = Invoke-TrackerCli @(
-            "metrics", "--profile", "local-primary"
-        )
+        $saturatedMetrics = Invoke-Api -Path "/admin/v1/metrics" -Token $primaryToken -Endpoint $localEndpoint
         $activeManagementConnections = Get-MetricValue $saturatedMetrics `
             "zopentracker_management_active_connections"
         $activeManagementHandshakes = Get-MetricValue $saturatedMetrics `
@@ -233,9 +215,7 @@ try {
             $activeManagementHandshakes -ne 2) {
             throw "slow TLS clients did not occupy the bounded worker set"
         }
-        $localHealth = Invoke-TrackerCli @(
-            "health", "--profile", "local-primary"
-        )
+        $localHealth = Invoke-Api -Path "/admin/v1/health" -Token $primaryToken -Endpoint $localEndpoint
         if ($localHealth -notmatch '"ok":true') {
             throw "local administration stalled with remote workers saturated"
         }
@@ -264,9 +244,7 @@ try {
     }
     $heldReady = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        $heldMetrics = Invoke-TrackerCli @(
-            "metrics", "--profile", "local-primary"
-        )
+        $heldMetrics = Invoke-Api -Path "/admin/v1/metrics" -Token $primaryToken -Endpoint $localEndpoint
         $heldConnections = Get-MetricValue $heldMetrics `
             "zopentracker_management_active_connections"
         $heldHandshakes = Get-MetricValue $heldMetrics `
@@ -288,9 +266,7 @@ try {
     if ($LASTEXITCODE -eq 0) {
         throw "remote management accepted a connection above its capacity"
     }
-    $capacityMetrics = Invoke-TrackerCli @(
-        "metrics", "--profile", "local-primary"
-    )
+    $capacityMetrics = Invoke-Api -Path "/admin/v1/metrics" -Token $primaryToken -Endpoint $localEndpoint
     $capacityRejected = Get-MetricValue $capacityMetrics `
         "zopentracker_management_connection_rejected_total"
     if ($capacityRejected -lt 1) {
@@ -331,25 +307,13 @@ try {
         throw "remote management accepted plaintext HTTP"
     }
 
-    $loginOutput = (
-        $primaryToken |
-            & $Executable auth login --endpoint $endpoint `
-                --ca $certificate --token-stdin --profile remote-primary `
-                2>&1 |
-            Out-String
-    ).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "remote primary profile login failed: $loginOutput"
-    }
-    $primaryHealth = Invoke-TrackerCli @(
-        "health", "--profile", "remote-primary"
-    )
+    $null = Invoke-Api -Path "/admin/v1/whoami" -Token $primaryToken `
+        -Endpoint $endpoint -CaFile $certificate
+    $primaryHealth = Invoke-Api -Path "/admin/v1/health" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate
     if ($primaryHealth -notmatch '"ok":true') {
-        throw "remote primary CLI health failed: $primaryHealth"
+        throw "remote primary API health failed: $primaryHealth"
     }
-    $metrics = Invoke-TrackerCli @(
-        "metrics", "--profile", "remote-primary"
-    )
+    $metrics = Invoke-Api -Path "/admin/v1/metrics" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate
     if ($metrics -notmatch "zopentracker_uptime_seconds") {
         throw "authenticated remote metrics were unavailable"
     }
@@ -378,20 +342,10 @@ try {
         $managementTlsHandshakes -lt 1 -or $managementTlsFailures -lt 1) {
         throw "remote management event counters did not observe live traffic"
     }
-    $null = Invoke-TrackerCli @(
-        "reload", "--profile", "remote-primary",
-        "--idempotency-key", "remote-service-reload"
-    )
-    $null = Invoke-TrackerCli @(
-        "reload", "--profile", "remote-primary",
-        "--idempotency-key", "remote-service-reload"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/reload" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate -Body '{}' -Key "remote-service-reload"
+    $null = Invoke-Api -Method POST -Path "/admin/v1/reload" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate -Body '{}' -Key "remote-service-reload"
 
-    $adminCreated = Invoke-TrackerCli @(
-        "admin", "add", "--name", "remote-secondary", "--expires", "1h",
-        "--profile", "remote-primary",
-        "--idempotency-key", "remote-admin-add"
-    )
+    $adminCreated = Invoke-Api -Method POST -Path "/admin/v1/admins" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate -Body ([ordered]@{ name = "remote-secondary"; expires_in_seconds = 3600 }) -Key "remote-admin-add"
     $secondaryMatch = [regex]::Match(
         $adminCreated,
         '"token":\{"id":([0-9]+),"value":"([0-9a-f]{64})"'
@@ -401,38 +355,18 @@ try {
     }
     $secondaryTokenId = $secondaryMatch.Groups[1].Value
     $secondaryToken = $secondaryMatch.Groups[2].Value
-    $secondaryLogin = (
-        $secondaryToken |
-            & $Executable auth login --endpoint $endpoint `
-                --ca $certificate --token-stdin --profile remote-secondary `
-                2>&1 |
-            Out-String
-    ).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "remote secondary profile login failed: $secondaryLogin"
-    }
-    $null = Invoke-TrackerCli @(
-        "health", "--profile", "remote-secondary"
-    )
+    $null = Invoke-Api -Path "/admin/v1/whoami" -Token $secondaryToken `
+        -Endpoint $endpoint -CaFile $certificate
+    $null = Invoke-Api -Path "/admin/v1/health" -Token $secondaryToken -Endpoint $endpoint -CaFile $certificate
 
-    $null = Invoke-TrackerCli @(
-        "admin", "token", "revoke", $secondaryTokenId,
-        "--profile", "remote-primary",
-        "--idempotency-key", "remote-admin-token-revoke"
-    )
-    $revoked = (
-        & $Executable health --profile remote-secondary 2>&1 |
-        Out-String
-    ).Trim()
-    if ($LASTEXITCODE -eq 0) {
+    $null = Invoke-Api -Method POST -Path "/admin/v1/admin-token-revoke" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate -Body ([ordered]@{ token_id = [int64]$secondaryTokenId }) -Key "remote-admin-token-revoke"
+    $revoked = Invoke-ApiRaw -Path "/admin/v1/health" -Token $secondaryToken `
+        -Endpoint $endpoint -CaFile $certificate
+    if ($revoked.Status -eq 200) {
         throw "revoked remote administrator remained authenticated: $revoked"
     }
-    $null = Invoke-TrackerCli @(
-        "health", "--profile", "remote-primary"
-    )
-    $audit = Invoke-TrackerCli @(
-        "audit", "list", "--profile", "remote-primary"
-    )
+    $null = Invoke-Api -Path "/admin/v1/health" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate
+    $audit = Invoke-Api -Path "/admin/v1/audit" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate
     if ($audit -notmatch
         '"remote_source_fingerprint":"[0-9a-f]{32}"') {
         throw "remote mutation audit omitted its protected source fingerprint"
@@ -440,20 +374,16 @@ try {
 
     $principalLimited = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        $limited = (
-            & $Executable health --profile remote-primary 2>&1 |
-            Out-String
-        ).Trim()
-        if ($LASTEXITCODE -ne 0) {
+        $limited = Invoke-ApiRaw -Path "/admin/v1/health" -Token $primaryToken `
+            -Endpoint $endpoint -CaFile $certificate
+        if ($limited.Status -ne 200) {
             $principalLimited = $true
         }
     }
     if (-not $principalLimited) {
         throw "remote administrator-token rate limit did not fail closed"
     }
-    $rateMetrics = Invoke-TrackerCli @(
-        "metrics", "--profile", "local-primary"
-    )
+    $rateMetrics = Invoke-Api -Path "/admin/v1/metrics" -Token $primaryToken -Endpoint $localEndpoint
     $principalRateLimited = Get-MetricValue $rateMetrics `
         "zopentracker_management_principal_rate_limited_total"
     if ($principalRateLimited -lt 1) {
@@ -477,9 +407,7 @@ try {
         }
     }
     Start-Sleep -Milliseconds 500
-    $sourceMetrics = Invoke-TrackerCli @(
-        "metrics", "--profile", "local-primary"
-    )
+    $sourceMetrics = Invoke-Api -Path "/admin/v1/metrics" -Token $primaryToken -Endpoint $localEndpoint
     $sourceRateLimited = Get-MetricValue $sourceMetrics `
         "zopentracker_management_source_rate_limited_total"
     if ($sourceRateLimited -lt 1) {
@@ -487,10 +415,7 @@ try {
     }
     Start-Sleep -Seconds 2
 
-    $null = Invoke-TrackerCli @(
-        "shutdown", "--profile", "remote-primary",
-        "--idempotency-key", "remote-service-shutdown"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/shutdown" -Token $primaryToken -Endpoint $endpoint -CaFile $certificate -Body '{}' -Key "remote-service-shutdown"
     for ($attempt = 0; $attempt -lt 100 -and -not $server.HasExited;
         $attempt++) {
         Start-Sleep -Milliseconds 100
@@ -507,7 +432,7 @@ try {
 
     Write-Output (
         "Windows remote management integration passed: separate AF_INET6 " +
-        "TLS-only listener, certificate validation, authenticated CLI " +
+        "TLS-only listener, certificate validation, authenticated API " +
         "health/metrics, route isolation, equal admins, independent " +
         "revocation, protected audit source fingerprint, idempotent reload, " +
         "dedicated management counters/capacities, bounded oversized bodies, " +
@@ -526,7 +451,6 @@ finally {
             $probe.WaitForExit(5000) | Out-Null
         }
     }
-    $env:APPDATA = $null
     if (Test-Path -LiteralPath $testRoot) {
         $resolved = (Resolve-Path -LiteralPath $testRoot).Path
         if (-not $resolved.StartsWith(

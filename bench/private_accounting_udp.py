@@ -9,7 +9,6 @@ import json
 import re
 import signal
 import socket
-import sqlite3
 import statistics
 import struct
 import subprocess
@@ -21,6 +20,8 @@ from pathlib import Path
 PROTOCOL_ID = 0x41727101980
 PASSKEY = "11" * 32
 URL_DATA = f"/{PASSKEY}/announce"
+# zopentracker-storage-fault: seeds and inspects the libmdbx store offline.
+STORAGE_HELPER = Path()
 RESULT = re.compile(
     r"\((?P<rate>\d+)/s\), "
     r"p50<=(?P<p50>\d+)us p95<=(?P<p95>\d+)us p99<=(?P<p99>\d+)us"
@@ -140,42 +141,27 @@ def initialize(
         json.dumps(config, indent=2) + "\n", encoding="utf-8"
     )
 
-    digest = hashlib.sha256(PASSKEY.encode("ascii")).digest()
-    with sqlite3.connect(database_path) as database:
-        database.execute(
-            "INSERT INTO users(id,name,created_at) VALUES(1,'benchmark',1)"
-        )
-        database.execute(
-            "INSERT INTO tracker_credentials("
-            "id,user_id,scope,digest,created_at,not_before"
-            ") VALUES(1,1,'udp_tracker',?,1,1)",
-            (digest,),
-        )
-        database.execute(
-            "INSERT INTO tracker_groups(id,name,enabled,hot_slot) "
-            "VALUES(1,'benchmark',1,0)"
-        )
-        database.execute(
-            "INSERT INTO user_groups(user_id,group_id) VALUES(1,1)"
-        )
-        database.execute(
-            "INSERT INTO torrents("
-            "id,info_hash,size_bytes,access,enabled,created_at,updated_at"
-            ") VALUES(1,zeroblob(20),1,'private',1,1,1)"
-        )
-        database.execute(
-            "INSERT INTO torrent_groups(torrent_id,group_id) VALUES(1,1)"
-        )
+    digest = hashlib.sha256(PASSKEY.encode("ascii")).hexdigest()
+    subprocess.run(
+        [str(STORAGE_HELPER), "seed-udp-benchmark", str(database_path), digest],
+        check=True,
+    )
     return config_path, database_path
 
 
+def accounting_counts(database_path: Path) -> tuple[int, int]:
+    completed = subprocess.run(
+        [str(STORAGE_HELPER), "accounting-counts", str(database_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    ledger, incidents = completed.stdout.split()
+    return int(ledger), int(incidents)
+
+
 def ledger_rows(database_path: Path) -> int:
-    with sqlite3.connect(database_path, timeout=1.0) as database:
-        return int(
-            database.execute(
-                "SELECT count(*) FROM accounting_ledger"
-            ).fetchone()[0]
-        )
+    return accounting_counts(database_path)[0]
 
 
 def wait_durable(
@@ -266,6 +252,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tracker", required=True, type=executable)
     parser.add_argument("--loadgen", required=True, type=executable)
+    parser.add_argument("--storage-helper", required=True, type=executable)
     parser.add_argument("--requests", type=int, default=100_000)
     parser.add_argument("--peers", type=int, default=32_768)
     parser.add_argument("--window", type=int, default=64)
@@ -274,6 +261,8 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--pid-file", type=Path)
     args = parser.parse_args()
+    global STORAGE_HELPER
+    STORAGE_HELPER = args.storage_helper
     if (
         not 1 <= args.requests <= 1_000_000
         or not 1 <= args.peers <= 64_000
@@ -366,15 +355,7 @@ def main() -> None:
                 if args.pid_file is not None:
                     args.pid_file.unlink(missing_ok=True)
 
-        with sqlite3.connect(database_path) as database:
-            incident_count = int(
-                database.execute(
-                    "SELECT coalesce(sum(count),0) FROM accounting_incidents"
-                ).fetchone()[0]
-            )
-            wal_checkpoint = database.execute(
-                "PRAGMA wal_checkpoint(PASSIVE)"
-            ).fetchone()
+        incident_count = accounting_counts(database_path)[1]
 
     print(
         "median: "
@@ -384,10 +365,7 @@ def main() -> None:
         f"p95<={statistics.median(p95s):.0f}us "
         f"p99<={statistics.median(p99s):.0f}us"
     )
-    print(
-        f"accounting incidents={incident_count}; "
-        f"final WAL checkpoint={wal_checkpoint}"
-    )
+    print(f"accounting incidents={incident_count}")
     if incident_count != 0:
         raise RuntimeError("benchmark encountered accounting loss incidents")
 

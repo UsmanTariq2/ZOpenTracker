@@ -303,6 +303,19 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&tls_probe.step);
     check_step.dependOn(&storage_fault_helper.step);
 
+    // Offline fixture harness (bootstrap, certificates, database maintenance)
+    // for integration tests. Management is exercised through the HTTP API.
+    const test_driver = b.addExecutable(.{
+        .name = "zopentracker-test-driver",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/driver.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zopentracker", .module = mod }},
+        }),
+    });
+    const install_driver = b.step("install-test-driver", "Install the offline integration fixture harness");
+    install_driver.dependOn(&b.addInstallArtifact(test_driver, .{}).step);
     const windows_integration = b.step(
         "windows-integration",
         "Run live Windows TCP/UDP/private/lifecycle integration tests",
@@ -320,8 +333,15 @@ pub fn build(b: *std.Build) void {
             "-File",
         });
         integration.addFileArg(b.path("tests/windows_integration.ps1"));
-        integration.step.dependOn(b.getInstallStep());
+        integration.addArg("-Executable");
+        integration.addArtifactArg(test_driver);
         windows_integration.dependOn(&integration.step);
+
+        const operations = b.addSystemCommand(&.{"python"});
+        operations.addFileArg(b.path("tests/management_operations.py"));
+        operations.addArg("--executable");
+        operations.addArtifactArg(test_driver);
+        windows_integration.dependOn(&operations.step);
 
         const management_integration = b.addSystemCommand(&.{
             "pwsh",
@@ -334,7 +354,7 @@ pub fn build(b: *std.Build) void {
             "tests/windows_management_torrent_integration.ps1",
         ));
         management_integration.addArg("-Executable");
-        management_integration.addArtifactArg(exe);
+        management_integration.addArtifactArg(test_driver);
         management_integration.addArg("-StorageFaultHelper");
         management_integration.addArtifactArg(storage_fault_helper);
         const windows_management_integration = b.step(
@@ -355,7 +375,7 @@ pub fn build(b: *std.Build) void {
             "tests/windows_remote_management_integration.ps1",
         ));
         remote_management_integration.addArg("-Executable");
-        remote_management_integration.addArtifactArg(exe);
+        remote_management_integration.addArtifactArg(test_driver);
         remote_management_integration.addArg("-TlsProbe");
         remote_management_integration.addArtifactArg(tls_probe);
         windows_remote_management.dependOn(
@@ -376,7 +396,7 @@ pub fn build(b: *std.Build) void {
             "tests/windows_tls_reload_integration.ps1",
         ));
         tls_reload_integration.addArg("-Executable");
-        tls_reload_integration.addArtifactArg(exe);
+        tls_reload_integration.addArtifactArg(test_driver);
         tls_reload_integration.addArg("-TlsProbe");
         tls_reload_integration.addArtifactArg(tls_probe);
         const windows_tls_reload = b.step(
@@ -395,7 +415,7 @@ pub fn build(b: *std.Build) void {
         });
         storage_fault.addFileArg(b.path("tests/windows_storage_fault.ps1"));
         storage_fault.addArg("-Executable");
-        storage_fault.addArtifactArg(exe);
+        storage_fault.addArtifactArg(test_driver);
         storage_fault.addArg("-Helper");
         storage_fault.addArtifactArg(storage_fault_helper);
         const windows_storage_fault = b.step(
@@ -412,7 +432,8 @@ pub fn build(b: *std.Build) void {
             "-File",
         });
         soak.addFileArg(b.path("tests/windows_soak.ps1"));
-        soak.step.dependOn(b.getInstallStep());
+        soak.addArg("-Executable");
+        soak.addArtifactArg(test_driver);
         soak.step.dependOn(&install_loadgen.step);
         const windows_soak = b.step(
             "windows-soak",
@@ -471,7 +492,7 @@ pub fn build(b: *std.Build) void {
         });
         integration.addFileArg(b.path("tests/posix_integration.py"));
         integration.addArg("--executable");
-        integration.addArtifactArg(exe);
+        integration.addArtifactArg(test_driver);
         posix_integration.dependOn(&integration.step);
 
         const remote_management = b.addSystemCommand(&.{
@@ -481,16 +502,22 @@ pub fn build(b: *std.Build) void {
             "tests/posix_remote_management.py",
         ));
         remote_management.addArg("--executable");
-        remote_management.addArtifactArg(exe);
+        remote_management.addArtifactArg(test_driver);
         posix_remote_management.dependOn(&remote_management.step);
         posix_integration.dependOn(&remote_management.step);
+
+        const operations = b.addSystemCommand(&.{"python3"});
+        operations.addFileArg(b.path("tests/management_operations.py"));
+        operations.addArg("--executable");
+        operations.addArtifactArg(test_driver);
+        posix_integration.dependOn(&operations.step);
 
         const overload = b.addSystemCommand(&.{
             "python3",
         });
         overload.addFileArg(b.path("tests/posix_overload.py"));
         overload.addArg("--executable");
-        overload.addArtifactArg(exe);
+        overload.addArtifactArg(test_driver);
         overload.addArg("--loadgen");
         overload.addArtifactArg(loadgen);
         posix_overload.dependOn(&overload.step);
@@ -500,7 +527,7 @@ pub fn build(b: *std.Build) void {
         });
         tls_integration.addFileArg(b.path("tests/posix_tls_integration.py"));
         tls_integration.addArg("--executable");
-        tls_integration.addArtifactArg(exe);
+        tls_integration.addArtifactArg(test_driver);
         posix_tls.dependOn(&tls_integration.step);
         const tls13_integration = b.addSystemCommand(&.{
             "python3",
@@ -509,7 +536,7 @@ pub fn build(b: *std.Build) void {
             "tests/posix_tls_integration.py",
         ));
         tls13_integration.addArg("--executable");
-        tls13_integration.addArtifactArg(exe);
+        tls13_integration.addArtifactArg(test_driver);
         tls13_integration.addArgs(&.{
             "--port",
             "16970",
@@ -525,7 +552,7 @@ pub fn build(b: *std.Build) void {
         });
         storage_fault.addFileArg(b.path("tests/posix_storage_fault.py"));
         storage_fault.addArg("--executable");
-        storage_fault.addArtifactArg(exe);
+        storage_fault.addArtifactArg(test_driver);
         storage_fault.addArg("--helper");
         storage_fault.addArtifactArg(storage_fault_helper);
         const posix_storage_fault = b.step(
@@ -681,6 +708,7 @@ fn addStorage(
 fn addWindowsSystemLibraries(module: *std.Build.Module) void {
     module.linkSystemLibrary("ws2_32", .{});
     module.linkSystemLibrary("bcrypt", .{});
+    module.linkSystemLibrary("advapi32", .{});
 }
 
 fn addMbedTls(

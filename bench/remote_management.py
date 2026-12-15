@@ -28,7 +28,7 @@ def free_ipv6_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def run_cli(executable: Path, arguments: list[str]) -> str:
+def run_fixture(executable: Path, arguments: list[str]) -> str:
     result = subprocess.run(
         [str(executable), *arguments],
         text=True,
@@ -193,7 +193,7 @@ def main() -> None:
         data = root / "data"
         certificate = root / "management-chain.pem"
         private_key = root / "management-key.pem"
-        initialized = run_cli(
+        initialized = run_fixture(
             args.tracker,
             [
                 "init",
@@ -211,7 +211,7 @@ def main() -> None:
         if token_match is None:
             raise AssertionError("bootstrap omitted administrator token")
         token = token_match.group(1)
-        run_cli(
+        run_fixture(
             args.tracker,
             [
                 "tls",

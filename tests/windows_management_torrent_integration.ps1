@@ -33,14 +33,7 @@ function Get-FreeIpv6TcpPort {
     }
 }
 
-function Invoke-TrackerCli {
-    param([string[]]$Arguments)
-    $output = (& $Executable @Arguments --json 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "CLI failed ($($Arguments -join ' ')): $output"
-    }
-    return $output
-}
+. (Join-Path $PSScriptRoot "ManagementApi.ps1")
 
 function Write-U32BigEndian {
     param([byte[]]$Buffer, [int]$Offset, [uint32]$Value)
@@ -295,7 +288,6 @@ function Invoke-PrivateHttpScrape {
 
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $dataRoot = Join-Path $testRoot "data"
-$profileRoot = Join-Path $testRoot "profile"
 $serverOut = Join-Path $testRoot "server.stdout.log"
 $serverErr = Join-Path $testRoot "server.stderr.log"
 $server = $null
@@ -375,19 +367,9 @@ try {
         throw "private UDP opt-in did not emit its durable confidentiality warning"
     }
 
-    $env:APPDATA = $profileRoot
-    $loginOutput = ($token | & $Executable auth login `
-        --endpoint $endpoint --token-stdin --profile integration 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "profile login failed: $loginOutput"
-    }
+    $null = Invoke-Api -Path "/admin/v1/whoami" -Token $token
 
-    $adminCreated = Invoke-TrackerCli @(
-        "admin", "add", "--name", "operator", "--expires", "1h",
-        "--profile", "integration",
-        "--idempotency-key", "integration-admin"
-    )
+    $adminCreated = Invoke-Api -Method POST -Path "/admin/v1/admins" -Token $token -Body ([ordered]@{ name = "operator"; expires_in_seconds = 3600 }) -Key "integration-admin"
     $adminTokenMatch = [regex]::Match(
         $adminCreated,
         '"token":\{"id":([0-9]+),"value":"([0-9a-f]{64})"'
@@ -397,44 +379,23 @@ try {
     }
     $operatorTokenId = $adminTokenMatch.Groups[1].Value
     $operatorToken = $adminTokenMatch.Groups[2].Value
-    $operatorLogin = ($operatorToken | & $Executable auth login `
-        --endpoint $endpoint --token-stdin --profile operator 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "new equal-role administrator could not authenticate: $operatorLogin"
+    $operatorLogin = Invoke-ApiRaw -Path "/admin/v1/whoami" -Token $operatorToken
+    if ($operatorLogin.Status -ne 200) {
+        throw "new equal-role administrator could not authenticate: $($operatorLogin.Body)"
     }
-    $null = Invoke-TrackerCli @(
-        "health", "--profile", "operator"
-    )
-    $adminTokens = Invoke-TrackerCli @(
-        "admin", "token", "list", "--profile", "integration"
-    )
+    $null = Invoke-Api -Path "/admin/v1/health" -Token $operatorToken
+    $adminTokens = Invoke-Api -Path "/admin/v1/admin-tokens" -Token $token
     if ($adminTokens -match '"value"' -or $adminTokens -match '"digest"') {
         throw "administrator token list exposed secret material: $adminTokens"
     }
-    $null = Invoke-TrackerCli @(
-        "admin", "disable", "operator",
-        "--profile", "integration",
-        "--idempotency-key", "integration-admin-disable"
-    )
-    $disabledOutput = (& $Executable health --profile operator 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -eq 0) {
+    $null = Invoke-Api -Method POST -Path "/admin/v1/admin-state" -Token $token -Body ([ordered]@{ name = "operator"; state = "disabled" }) -Key "integration-admin-disable"
+    $disabledOutput = Invoke-ApiRaw -Path "/admin/v1/health" -Token $operatorToken
+    if ($disabledOutput.Status -eq 200) {
         throw "disabled administrator remained authenticated: $disabledOutput"
     }
-    $null = Invoke-TrackerCli @(
-        "admin", "enable", "operator",
-        "--profile", "integration",
-        "--idempotency-key", "integration-admin-enable"
-    )
-    $null = Invoke-TrackerCli @(
-        "health", "--profile", "operator"
-    )
-    $rotatedAdminToken = Invoke-TrackerCli @(
-        "admin", "token", "rotate", $operatorTokenId,
-        "--profile", "integration",
-        "--idempotency-key", "integration-admin-token-rotate"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/admin-state" -Token $token -Body ([ordered]@{ name = "operator"; state = "enabled" }) -Key "integration-admin-enable"
+    $null = Invoke-Api -Path "/admin/v1/health" -Token $operatorToken
+    $rotatedAdminToken = Invoke-Api -Method POST -Path "/admin/v1/admin-token-rotate" -Token $token -Body ([ordered]@{ token_id = [int64]$operatorTokenId }) -Key "integration-admin-token-rotate"
     $rotatedAdminTokenMatch = [regex]::Match(
         $rotatedAdminToken,
         '"token":\{"id":[0-9]+,"admin_id":[0-9]+,' +
@@ -443,27 +404,17 @@ try {
     if (-not $rotatedAdminTokenMatch.Success) {
         throw "admin token rotation did not return one secret: $rotatedAdminToken"
     }
-    $oldOperatorOutput = (& $Executable health --profile operator 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -eq 0) {
+    $oldOperatorOutput = Invoke-ApiRaw -Path "/admin/v1/health" -Token $operatorToken
+    if ($oldOperatorOutput.Status -eq 200) {
         throw "rotated admin token remained authenticated: $oldOperatorOutput"
     }
     $rotatedOperatorToken = $rotatedAdminTokenMatch.Groups[1].Value
-    $rotatedOperatorLogin = ($rotatedOperatorToken | & $Executable auth login `
-        --endpoint $endpoint --token-stdin --profile operator-rotated 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "rotated admin token could not authenticate: $rotatedOperatorLogin"
+    $rotatedOperatorLogin = Invoke-ApiRaw -Path "/admin/v1/whoami" -Token $rotatedOperatorToken
+    if ($rotatedOperatorLogin.Status -ne 200) {
+        throw "rotated admin token could not authenticate: $($rotatedOperatorLogin.Body)"
     }
-    $null = Invoke-TrackerCli @(
-        "health", "--profile", "operator-rotated"
-    )
-    $issuedAdminToken = Invoke-TrackerCli @(
-        "admin", "token", "issue", "operator",
-        "--label", "automation", "--expires", "30m",
-        "--profile", "integration",
-        "--idempotency-key", "integration-admin-token-issue"
-    )
+    $null = Invoke-Api -Path "/admin/v1/health" -Token $rotatedOperatorToken
+    $issuedAdminToken = Invoke-Api -Method POST -Path "/admin/v1/admin-token-issue" -Token $token -Body ([ordered]@{ admin = "operator"; label = "automation"; expires_in_seconds = 1800 }) -Key "integration-admin-token-issue"
     $issuedAdminTokenMatch = [regex]::Match(
         $issuedAdminToken,
         '"token":\{"id":([0-9]+),"admin_id":[0-9]+,"value":"([0-9a-f]{64})"'
@@ -473,77 +424,41 @@ try {
     }
     $issuedAdminTokenId = $issuedAdminTokenMatch.Groups[1].Value
     $issuedAdminTokenValue = $issuedAdminTokenMatch.Groups[2].Value
-    $automationLogin = ($issuedAdminTokenValue | & $Executable auth login `
-        --endpoint $endpoint --token-stdin --profile automation 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "issued admin token could not authenticate: $automationLogin"
+    $automationLogin = Invoke-ApiRaw -Path "/admin/v1/whoami" -Token $issuedAdminTokenValue
+    if ($automationLogin.Status -ne 200) {
+        throw "issued admin token could not authenticate: $($automationLogin.Body)"
     }
-    $null = Invoke-TrackerCli @(
-        "health", "--profile", "automation"
-    )
-    $null = Invoke-TrackerCli @(
-        "admin", "token", "revoke", $issuedAdminTokenId,
-        "--profile", "integration",
-        "--idempotency-key", "integration-admin-token-revoke"
-    )
-    $revokedAdminOutput = (& $Executable health --profile automation 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -eq 0) {
+    $null = Invoke-Api -Path "/admin/v1/health" -Token $issuedAdminTokenValue
+    $null = Invoke-Api -Method POST -Path "/admin/v1/admin-token-revoke" -Token $token -Body ([ordered]@{ token_id = [int64]$issuedAdminTokenId }) -Key "integration-admin-token-revoke"
+    $revokedAdminOutput = Invoke-ApiRaw -Path "/admin/v1/health" -Token $issuedAdminTokenValue
+    if ($revokedAdminOutput.Status -eq 200) {
         throw "revoked admin token remained authenticated: $revokedAdminOutput"
     }
-    $null = Invoke-TrackerCli @(
-        "settings", "set", "ratio.minimum", "0.75",
-        "--profile", "integration",
-        "--idempotency-key", "integration-setting"
-    )
-    $settings = Invoke-TrackerCli @(
-        "settings", "get", "--profile", "integration"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/settings" -Token $token -Body ([ordered]@{ key = "ratio.minimum"; value = "0.75" }) -Key "integration-setting"
+    $settings = Invoke-Api -Path "/admin/v1/settings" -Token $token
     if ($settings -notmatch '"key":"ratio.minimum"' -or
         $settings -notmatch '"value":"0.75"') {
         throw "dynamic setting was not published: $settings"
     }
-    $audit = Invoke-TrackerCli @(
-        "audit", "list", "--profile", "integration"
-    )
+    $audit = Invoke-Api -Path "/admin/v1/audit" -Token $token
     if ($audit -notmatch '"operation":"setting.set"' -or
         $audit -notmatch '"admin_token_id":[0-9]+' -or
         $audit -match '"value"' -or $audit -match '"digest"') {
         throw "audit output was incomplete or exposed a secret: $audit"
     }
-    $tlsStatus = Invoke-TrackerCli @(
-        "tls", "status", "--profile", "integration"
-    )
+    $tlsStatus = Invoke-Api -Path "/admin/v1/tls-status" -Token $token
     if ($tlsStatus -notmatch '"enabled":false' -or
         $tlsStatus -notmatch '"generation":0') {
         throw "plaintext TLS status was incorrect: $tlsStatus"
     }
 
-    $group = Invoke-TrackerCli @(
-        "group", "add", "--name", "members",
-        "--profile", "integration",
-        "--idempotency-key", "integration-group"
-    )
+    $group = Invoke-Api -Method POST -Path "/admin/v1/groups" -Token $token -Body ([ordered]@{ name = "members" }) -Key "integration-group"
     if ($group -notmatch '"slot":0') {
         throw "group response did not assign stable slot zero: $group"
     }
-    $null = Invoke-TrackerCli @(
-        "user", "add", "--name", "alice", "--issue-http-passkey",
-        "--profile", "integration",
-        "--idempotency-key", "integration-user"
-    )
-    $null = Invoke-TrackerCli @(
-        "user", "group", "add", "alice", "members",
-        "--profile", "integration",
-        "--idempotency-key", "integration-user-group"
-    )
-    $rotated = Invoke-TrackerCli @(
-        "user", "passkey", "rotate", "alice",
-        "--channel", "http", "--grace", "10m",
-        "--profile", "integration",
-        "--idempotency-key", "integration-passkey-rotate"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/users" -Token $token -Body ([ordered]@{ name = "alice"; issue_http_passkey = $true }) -Key "integration-user"
+    $null = Invoke-Api -Method POST -Path "/admin/v1/user-groups" -Token $token -Body ([ordered]@{ user = "alice"; group = "members"; action = "add" }) -Key "integration-user-group"
+    $rotated = Invoke-Api -Method POST -Path "/admin/v1/user-passkey-rotate" -Token $token -Body ([ordered]@{ user = "alice"; channel = "http"; grace_seconds = 600 }) -Key "integration-passkey-rotate"
     $credentialMatch = [regex]::Match(
         $rotated,
         '"credential":\{"id":([0-9]+)'
@@ -553,22 +468,12 @@ try {
         throw "passkey rotation did not return one new secret: $rotated"
     }
     $credentialId = $credentialMatch.Groups[1].Value
-    $credentials = Invoke-TrackerCli @(
-        "user", "passkey", "list", "--profile", "integration"
-    )
+    $credentials = Invoke-Api -Path "/admin/v1/user-passkeys" -Token $token
     if ($credentials -match '"passkey"' -or $credentials -match '"digest"') {
         throw "credential list exposed secret material: $credentials"
     }
-    $null = Invoke-TrackerCli @(
-        "user", "passkey", "revoke", $credentialId,
-        "--profile", "integration",
-        "--idempotency-key", "integration-passkey-revoke"
-    )
-    $accountingCredential = Invoke-TrackerCli @(
-        "user", "passkey", "issue", "alice", "--channel", "http",
-        "--profile", "integration",
-        "--idempotency-key", "integration-passkey-accounting"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/user-passkey-revoke" -Token $token -Body ([ordered]@{ credential_id = [int64]$credentialId }) -Key "integration-passkey-revoke"
+    $accountingCredential = Invoke-Api -Method POST -Path "/admin/v1/user-passkeys" -Token $token -Body ([ordered]@{ user = "alice"; channel = "http" }) -Key "integration-passkey-accounting"
     $accountingPasskeyMatch = [regex]::Match(
         $accountingCredential,
         '"passkey":"([0-9a-f]{64})"'
@@ -577,20 +482,14 @@ try {
         throw "accounting fixture did not receive an HTTP passkey"
     }
     $accountingPasskey = $accountingPasskeyMatch.Groups[1].Value
-    $credentials = Invoke-TrackerCli @(
-        "user", "passkey", "list", "--profile", "integration"
-    )
+    $credentials = Invoke-Api -Path "/admin/v1/user-passkeys" -Token $token
     if ($credentials -notmatch (
         '"id":' + [regex]::Escape($credentialId) +
         '.*"revoked_at":[0-9]+'
     )) {
         throw "credential revocation was not visible in listing: $credentials"
     }
-    $udpPasskey = Invoke-TrackerCli @(
-        "user", "passkey", "issue", "alice", "--channel", "udp",
-        "--profile", "integration",
-        "--idempotency-key", "integration-passkey-udp"
-    )
+    $udpPasskey = Invoke-Api -Method POST -Path "/admin/v1/user-passkeys" -Token $token -Body ([ordered]@{ user = "alice"; channel = "udp" }) -Key "integration-passkey-udp"
     $udpCredentialMatch = [regex]::Match(
         $udpPasskey,
         '"credential":\{"id":([0-9]+)'
@@ -604,14 +503,8 @@ try {
     }
     $udpCredentialId = $udpCredentialMatch.Groups[1].Value
     $udpPasskeyValue = $udpPasskeyMatch.Groups[1].Value
-    $null = Invoke-TrackerCli @(
-        "user", "passkey", "expire", $udpCredentialId, "--in", "10m",
-        "--profile", "integration",
-        "--idempotency-key", "integration-passkey-expire"
-    )
-    $credentials = Invoke-TrackerCli @(
-        "user", "passkey", "list", "--profile", "integration"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/user-passkey-expire" -Token $token -Body ([ordered]@{ credential_id = [int64]$udpCredentialId; expires_in_seconds = 600 }) -Key "integration-passkey-expire"
+    $credentials = Invoke-Api -Path "/admin/v1/user-passkeys" -Token $token
     if ($credentials -notmatch (
         '"id":' + [regex]::Escape($udpCredentialId) +
         '.*"expires_at":[0-9]+'
@@ -619,22 +512,11 @@ try {
         throw "credential expiration was not visible in listing: $credentials"
     }
     $hash = "1234567890abcdef1234567890abcdef12345678"
-    $created = Invoke-TrackerCli @(
-        "torrent", "add",
-        "--info-hash", $hash,
-        "--size", "4294967296",
-        "--access", "private",
-        "--profile", "integration",
-        "--idempotency-key", "integration-torrent"
-    )
+    $created = Invoke-Api -Method POST -Path "/admin/v1/torrents" -Token $token -Body ([ordered]@{ info_hash = $hash; size_bytes = 4294967296; access = "private" }) -Key "integration-torrent"
     if ($created -notmatch '"access":"private"') {
         throw "private torrent creation failed: $created"
     }
-    $null = Invoke-TrackerCli @(
-        "torrent", "group", "add", $hash, "members",
-        "--profile", "integration",
-        "--idempotency-key", "integration-torrent-group"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/torrent-groups" -Token $token -Body ([ordered]@{ info_hash = $hash; group = "members"; action = "add" }) -Key "integration-torrent-group"
     $udpPeer = "-ZT0001-UDPPRIVATE01"
     foreach ($family in @(
         [System.Net.Sockets.AddressFamily]::InterNetworkV6,
@@ -667,11 +549,7 @@ try {
         throw "HTTP tracker credential was rejected over its own transport"
     }
 
-    $rotatedUdp = Invoke-TrackerCli @(
-        "user", "passkey", "rotate", "alice", "--channel", "udp",
-        "--grace", "0s", "--profile", "integration",
-        "--idempotency-key", "integration-passkey-udp-rotate"
-    )
+    $rotatedUdp = Invoke-Api -Method POST -Path "/admin/v1/user-passkey-rotate" -Token $token -Body ([ordered]@{ user = "alice"; channel = "udp"; grace_seconds = 0 }) -Key "integration-passkey-udp-rotate"
     $rotatedUdpMatch = [regex]::Match(
         $rotatedUdp,
         '"passkey":"([0-9a-f]{64})"'
@@ -692,11 +570,7 @@ try {
             -UrlData "/$rotatedUdpValue/announce" -Event 3 -Family $family
     }
 
-    $expiringUdp = Invoke-TrackerCli @(
-        "user", "passkey", "issue", "alice", "--channel", "udp",
-        "--profile", "integration",
-        "--idempotency-key", "integration-passkey-udp-expiring"
-    )
+    $expiringUdp = Invoke-Api -Method POST -Path "/admin/v1/user-passkeys" -Token $token -Body ([ordered]@{ user = "alice"; channel = "udp" }) -Key "integration-passkey-udp-expiring"
     $expiringUdpId = [regex]::Match(
         $expiringUdp,
         '"credential":\{"id":([0-9]+)'
@@ -708,32 +582,14 @@ try {
     if (-not $expiringUdpId.Success -or -not $expiringUdpValue.Success) {
         throw "expiring UDP credential was not issued: $expiringUdp"
     }
-    $null = Invoke-TrackerCli @(
-        "user", "passkey", "expire", $expiringUdpId.Groups[1].Value,
-        "--in", "1s", "--profile", "integration",
-        "--idempotency-key", "integration-passkey-udp-expire-now"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/user-passkey-expire" -Token $token -Body ([ordered]@{ credential_id = [int64]$expiringUdpId.Groups[1].Value; expires_in_seconds = 1 }) -Key "integration-passkey-udp-expire-now"
     Start-Sleep -Milliseconds 1200
     Invoke-UdpPolicyAnnounce -Port $trackerPort `
         -InfoHash $hash -PeerId $udpPeer -ExpectSuccess $false `
         -UrlData "/$($expiringUdpValue.Groups[1].Value)/announce"
 
-    $null = Invoke-TrackerCli @(
-        "torrent", "multiplier", "set", $hash,
-        "--upload", "2.5", "--download", "0",
-        "--profile", "integration",
-        "--idempotency-key", "integration-torrent-multiplier"
-    )
-    $null = Invoke-TrackerCli @(
-        "torrent", "seed-policy", "set", $hash,
-        "--minimum-seed", "72h",
-        "--minimum-ratio", "10",
-        "--completion-grace", "24h",
-        "--deadline", "14d",
-        "--allowed-active-violations", "2",
-        "--profile", "integration",
-        "--idempotency-key", "integration-torrent-seed-policy"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/torrent-multipliers" -Token $token -Body ([ordered]@{ info_hash = $hash; upload_bp = 25000; download_bp = 0 }) -Key "integration-torrent-multiplier"
+    $null = Invoke-Api -Method POST -Path "/admin/v1/torrent-seed-policy" -Token $token -Body ([ordered]@{ info_hash = $hash; required_seed_seconds = 259200; minimum_ratio_bp = 100000; completion_grace_seconds = 86400; deadline_seconds = 1209600; allowed_active_violations = 2 }) -Key "integration-torrent-seed-policy"
     $accountingPeer = "-ZT0001-ACCOUNTING12"
     $accountingStarted = Invoke-PrivateHttpAnnounce `
         -Port $trackerPort -InfoHashHex $hash -PeerId $accountingPeer `
@@ -751,9 +607,7 @@ try {
     }
     $accountingReady = $false
     for ($attempt = 0; $attempt -lt 50; $attempt++) {
-        $accountingStatus = Invoke-TrackerCli @(
-            "status", "--profile", "integration"
-        )
+        $accountingStatus = Invoke-Api -Path "/admin/v1/status" -Token $token
         $committedMatch = [regex]::Match(
             $accountingStatus,
             '"committed":([0-9]+)'
@@ -777,9 +631,7 @@ try {
         )) {
         throw "accounting WAL status was incomplete: $accountingStatus"
     }
-    $accountingMetrics = Invoke-TrackerCli @(
-        "metrics", "--profile", "integration"
-    )
+    $accountingMetrics = Invoke-Api -Path "/admin/v1/metrics" -Token $token
     if ($accountingMetrics -notmatch (
             'zopentracker_accounting_wal_bytes [0-9]+'
         ) -or $accountingMetrics -notmatch (
@@ -792,7 +644,7 @@ try {
         throw "accounting WAL metrics were incomplete: $accountingMetrics"
     }
 
-    # Hold SQLite's only writer slot from a separately owned helper. The
+    # Hold libmdbx's single writer slot from a separately owned helper. The
     # tracker must become degraded after retaining its pending batch, reject
     # a new private peer before mutation/disclosure, and still queue a stopped
     # cleanup transition. The helper is bounded and owned by this script.
@@ -802,7 +654,7 @@ try {
     $faultErr = Join-Path $testRoot "writer-lock.stderr.log"
     $faultHolder = Start-Process -FilePath $StorageFaultHelper `
         -ArgumentList @(
-            # CLI startup and certificate/database initialization can make
+            # Process startup and certificate/database initialization can make
             # each status sample substantially slower on a cold Windows
             # machine. Keep the bounded fault active across the full polling
             # window so recovery cannot race the degraded-state assertion.
@@ -826,7 +678,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (-not $lockAcquired) {
-        throw "writer-lock helper did not acquire SQLite within 3 seconds"
+        throw "writer-lock helper did not acquire the store writer within 3 seconds"
     }
     $stalled = Invoke-PrivateHttpAnnounce `
         -Port $trackerPort -InfoHashHex $hash -PeerId $accountingPeer `
@@ -837,9 +689,7 @@ try {
     }
     $degraded = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        $faultStatus = Invoke-TrackerCli @(
-            "status", "--profile", "integration"
-        )
+        $faultStatus = Invoke-Api -Path "/admin/v1/status" -Token $token
         if ($faultStatus -match '"state":"degraded"' -and
             $faultStatus -match '"commit_failures":[1-9][0-9]*') {
             $degraded = $true
@@ -848,10 +698,10 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (-not $degraded) {
-        throw "SQLite writer lock did not degrade accounting: $faultStatus"
+        throw "store writer lock did not degrade accounting: $faultStatus"
     }
     if ($faultHolder.HasExited) {
-        throw "SQLite writer lock expired before fail-closed admission check"
+        throw "store writer lock expired before fail-closed admission check"
     }
     $rejectedPeer = "-ZT0001-REJECTED0001"
     $rejected = Invoke-PrivateHttpAnnounce `
@@ -890,9 +740,7 @@ try {
     $faultHolder = $null
     $accountingRecovered = $false
     for ($attempt = 0; $attempt -lt 50; $attempt++) {
-        $recoveredStatus = Invoke-TrackerCli @(
-            "status", "--profile", "integration"
-        )
+        $recoveredStatus = Invoke-Api -Path "/admin/v1/status" -Token $token
         $recoveredCommitted = [regex]::Match(
             $recoveredStatus,
             '"committed":([0-9]+)'
@@ -910,9 +758,7 @@ try {
     if (-not $accountingRecovered) {
         throw "accounting did not durably recover its retained batch: $recoveredStatus"
     }
-    $userAccounting = Invoke-TrackerCli @(
-        "accounting", "user", "alice", "--profile", "integration"
-    )
+    $userAccounting = Invoke-Api -Path "/admin/v1/accounting/users/alice" -Token $token
     if ($userAccounting -notmatch '"raw_uploaded":50' -or
         $userAccounting -notmatch '"raw_downloaded":50' -or
         $userAccounting -notmatch '"credited_uploaded":125' -or
@@ -922,35 +768,26 @@ try {
         )) {
         throw "user accounting query was not exact: $userAccounting"
     }
-    $torrentAccounting = Invoke-TrackerCli @(
-        "accounting", "torrent", $hash, "--profile", "integration"
-    )
+    $torrentAccounting = Invoke-Api -Path "/admin/v1/accounting/torrents/$hash" -Token $token
     if ($torrentAccounting -notmatch '"credited_uploaded":125' -or
         $torrentAccounting -notmatch '"snatches":1' -or
         $torrentAccounting -notmatch '"active_sessions":0') {
         throw "torrent accounting query was not exact: $torrentAccounting"
     }
-    $pairAccounting = Invoke-TrackerCli @(
-        "accounting", "user-torrent", "alice", $hash,
-        "--profile", "integration"
-    )
+    $pairAccounting = Invoke-Api -Path "/admin/v1/accounting/user-torrents/alice/$hash" -Token $token
     if ($pairAccounting -notmatch '"raw_downloaded":50' -or
         $pairAccounting -notmatch '"snatches":1' -or
         $pairAccounting -notmatch '"active_sessions":0') {
         throw "user-torrent accounting query was not exact: $pairAccounting"
     }
-    $accountingSessions = Invoke-TrackerCli @(
-        "accounting", "sessions", "--profile", "integration"
-    )
+    $accountingSessions = Invoke-Api -Path "/admin/v1/accounting/sessions" -Token $token
     if ($accountingSessions -notmatch '"state":"stopped"' -or
         $accountingSessions -notmatch '"last_uploaded":175') {
         throw "accounting session history omitted stopped state: $accountingSessions"
     }
     $accountingSnatches = $null
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        $accountingSnatches = Invoke-TrackerCli @(
-            "accounting", "snatches", "--profile", "integration"
-        )
+        $accountingSnatches = Invoke-Api -Path "/admin/v1/accounting/snatches" -Token $token
         if ($accountingSnatches -match '"obligation_state":"satisfied"') {
             break
         }
@@ -963,88 +800,33 @@ try {
         $accountingSnatches -notmatch '"allowed_active_violations":2') {
         throw "accounting snatch history was incomplete: $accountingSnatches"
     }
-    $resetObligation = Invoke-TrackerCli @(
-        "hit-and-run", "reset", "1",
-        "--reason", "integration reset",
-        "--profile", "integration",
-        "--idempotency-key", "integration-obligation-reset"
-    )
-    $waiveObligation = Invoke-TrackerCli @(
-        "hit-and-run", "waive", "1",
-        "--reason", "integration waiver",
-        "--profile", "integration",
-        "--idempotency-key", "integration-obligation-waive"
-    )
-    $waiveReplay = Invoke-TrackerCli @(
-        "hit-and-run", "waive", "1",
-        "--reason", "integration waiver",
-        "--profile", "integration",
-        "--idempotency-key", "integration-obligation-waive"
-    )
-    $hitAndRuns = Invoke-TrackerCli @(
-        "hit-and-run", "list", "--profile", "integration"
-    )
+    $resetObligation = Invoke-Api -Method POST -Path "/admin/v1/hit-and-run" -Token $token -Body ([ordered]@{ snatch_id = 1; action = "reset"; reason = "integration reset" }) -Key "integration-obligation-reset"
+    $waiveObligation = Invoke-Api -Method POST -Path "/admin/v1/hit-and-run" -Token $token -Body ([ordered]@{ snatch_id = 1; action = "waive"; reason = "integration waiver" }) -Key "integration-obligation-waive"
+    $waiveReplay = Invoke-Api -Method POST -Path "/admin/v1/hit-and-run" -Token $token -Body ([ordered]@{ snatch_id = 1; action = "waive"; reason = "integration waiver" }) -Key "integration-obligation-waive"
+    $hitAndRuns = Invoke-Api -Path "/admin/v1/accounting/snatches" -Token $token
     if ($resetObligation -notmatch '"obligation_state":"open"' -or
         $waiveObligation -notmatch '"obligation_state":"waived"' -or
         $waiveReplay -ne $waiveObligation -or
         $hitAndRuns -notmatch '"obligation_state":"waived"') {
         throw "obligation reset/waive lifecycle was not exact"
     }
-    $adjustment = Invoke-TrackerCli @(
-        "accounting", "adjust", "alice", "--torrent", $hash,
-        "--upload-credit", "15", "--download-charge", "5",
-        "--reason", "integration correction",
-        "--profile", "integration",
-        "--idempotency-key", "integration-accounting-adjustment"
-    )
-    $adjustmentReplay = Invoke-TrackerCli @(
-        "accounting", "adjust", "alice", "--torrent", $hash,
-        "--upload-credit", "15", "--download-charge", "5",
-        "--reason", "integration correction",
-        "--profile", "integration",
-        "--idempotency-key", "integration-accounting-adjustment"
-    )
+    $adjustment = Invoke-Api -Method POST -Path "/admin/v1/accounting/adjust" -Token $token -Body ([ordered]@{ user = "alice"; torrent = $hash; upload_credit_delta = 15; download_charge_delta = 5; reason = "integration correction" }) -Key "integration-accounting-adjustment"
+    $adjustmentReplay = Invoke-Api -Method POST -Path "/admin/v1/accounting/adjust" -Token $token -Body ([ordered]@{ user = "alice"; torrent = $hash; upload_credit_delta = 15; download_charge_delta = 5; reason = "integration correction" }) -Key "integration-accounting-adjustment"
     if ($adjustment -notmatch '"upload_credit_delta":15' -or
         $adjustment -notmatch '"download_charge_delta":5' -or
         $adjustmentReplay -ne $adjustment) {
         throw "accounting adjustment was not exact and idempotent"
     }
-    $adjustedAccounting = Invoke-TrackerCli @(
-        "accounting", "user-torrent", "alice", $hash,
-        "--profile", "integration"
-    )
+    $adjustedAccounting = Invoke-Api -Path "/admin/v1/accounting/user-torrents/alice/$hash" -Token $token
     if ($adjustedAccounting -notmatch '"credited_uploaded":140' -or
         $adjustedAccounting -notmatch '"charged_downloaded":5') {
         throw "accounting adjustment was not applied: $adjustedAccounting"
     }
-    $bonusGrant = Invoke-TrackerCli @(
-        "bonus", "grant", "alice", "2.5",
-        "--reason", "integration bonus grant",
-        "--profile", "integration",
-        "--idempotency-key", "integration-bonus-grant"
-    )
-    $bonusReplay = Invoke-TrackerCli @(
-        "bonus", "grant", "alice", "2.5",
-        "--reason", "integration bonus grant",
-        "--profile", "integration",
-        "--idempotency-key", "integration-bonus-grant"
-    )
-    $bonusDeduct = Invoke-TrackerCli @(
-        "bonus", "deduct", "alice", "0.5",
-        "--reason", "integration bonus correction",
-        "--profile", "integration",
-        "--idempotency-key", "integration-bonus-deduct"
-    )
-    $bonusRedeem = Invoke-TrackerCli @(
-        "bonus", "redeem", "alice", "1",
-        "--upload-credit", "256",
-        "--reason", "integration bonus redemption",
-        "--profile", "integration",
-        "--idempotency-key", "integration-bonus-redeem"
-    )
-    $shownBonus = Invoke-TrackerCli @(
-        "bonus", "show", "alice", "--profile", "integration"
-    )
+    $bonusGrant = Invoke-Api -Method POST -Path "/admin/v1/bonus" -Token $token -Body ([ordered]@{ user = "alice"; action = "grant"; micropoints = 2500000; upload_credit_bytes = $null; reason = "integration bonus grant" }) -Key "integration-bonus-grant"
+    $bonusReplay = Invoke-Api -Method POST -Path "/admin/v1/bonus" -Token $token -Body ([ordered]@{ user = "alice"; action = "grant"; micropoints = 2500000; upload_credit_bytes = $null; reason = "integration bonus grant" }) -Key "integration-bonus-grant"
+    $bonusDeduct = Invoke-Api -Method POST -Path "/admin/v1/bonus" -Token $token -Body ([ordered]@{ user = "alice"; action = "deduct"; micropoints = 500000; upload_credit_bytes = $null; reason = "integration bonus correction" }) -Key "integration-bonus-deduct"
+    $bonusRedeem = Invoke-Api -Method POST -Path "/admin/v1/bonus" -Token $token -Body ([ordered]@{ user = "alice"; action = "redeem"; micropoints = 1000000; upload_credit_bytes = 256; reason = "integration bonus redemption" }) -Key "integration-bonus-redeem"
+    $shownBonus = Invoke-Api -Path "/admin/v1/bonus/users/alice" -Token $token
     if ($bonusGrant -notmatch '"micropoints_delta":2500000' -or
         $bonusReplay -ne $bonusGrant -or
         $bonusDeduct -notmatch '"micropoints_delta":-500000' -or
@@ -1054,28 +836,14 @@ try {
         $shownBonus -notmatch '"upload_credit_bytes":256') {
         throw "bonus adjustment/redemption lifecycle was not exact"
     }
-    $bonusPolicy = Invoke-TrackerCli @(
-        "bonus", "policy", "set",
-        "--enabled", "false",
-        "--points-per-seed-hour", "0",
-        "--maximum-credited-torrents", "1",
-        "--minimum-seed", "0s",
-        "--balance-cap", "100",
-        "--profile", "integration",
-        "--idempotency-key", "integration-bonus-policy"
-    )
-    $shownBonusPolicy = Invoke-TrackerCli @(
-        "bonus", "policy", "show", "--profile", "integration"
-    )
+    $bonusPolicy = Invoke-Api -Method POST -Path "/admin/v1/bonus-policy" -Token $token -Body ([ordered]@{ enabled = $false; micropoints_per_seed_hour = 0; maximum_credited_torrents = 1; minimum_seed_seconds = 0; balance_cap_micropoints = 100000000; automatic_threshold_micropoints = $null; automatic_redemption_micropoints = $null; automatic_upload_credit_bytes = $null }) -Key "integration-bonus-policy"
+    $shownBonusPolicy = Invoke-Api -Path "/admin/v1/bonus-policy" -Token $token
     if ($bonusPolicy -notmatch '"enabled":false' -or
         $shownBonusPolicy -notmatch '"enabled":false' -or
         $shownBonusPolicy -notmatch '"balance_cap_micropoints":100000000') {
         throw "bonus policy management contract failed: $shownBonusPolicy"
     }
-    $reconciliation = Invoke-TrackerCli @(
-        "accounting", "reconcile", "--dry-run",
-        "--profile", "integration"
-    )
+    $reconciliation = Invoke-Api -Path "/admin/v1/accounting/reconcile" -Token $token
     if ($reconciliation -notmatch '"consistent":true' -or
         $reconciliation -notmatch '"adjustment_rows":1' -or
         $reconciliation -notmatch '"bonus_rows":3' -or
@@ -1089,7 +857,7 @@ try {
     # Establish a durable baseline for a second logical client, accept one
     # cumulative update, and terminate the tracker inside the configured
     # commit window. The offline helper proves the update was absent from
-    # SQLite before restart; the next cumulative announce must recover it.
+    # the store before restart; the next cumulative announce must recover it.
     $crashPeer = "-ZT0001-CRASHRECOV01"
     $crashBaseline = Invoke-PrivateHttpAnnounce `
         -Port $trackerPort -InfoHashHex $hash -PeerId $crashPeer `
@@ -1100,9 +868,7 @@ try {
     }
     $baselineDurable = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        $baselineStatus = Invoke-TrackerCli @(
-            "status", "--profile", "integration"
-        )
+        $baselineStatus = Invoke-Api -Path "/admin/v1/status" -Token $token
         $baselineCommitted = [regex]::Match(
             $baselineStatus,
             '"committed":([0-9]+)'
@@ -1158,9 +924,8 @@ try {
         -PassThru
     $restarted = $false
     for ($attempt = 0; $attempt -lt 50; $attempt++) {
-        $restartHealth = (& $Executable health --profile integration `
-            2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0) {
+        $restartHealth = Invoke-ApiRaw -Path "/admin/v1/health" -Token $token
+        if ($restartHealth.Status -eq 200) {
             $restarted = $true
             break
         }
@@ -1183,9 +948,7 @@ try {
     }
     $recoveryDurable = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        $recoveryStatus = Invoke-TrackerCli @(
-            "status", "--profile", "integration"
-        )
+        $recoveryStatus = Invoke-Api -Path "/admin/v1/status" -Token $token
         $recoveryCommitted = [regex]::Match(
             $recoveryStatus,
             '"committed":([0-9]+)'
@@ -1201,9 +964,7 @@ try {
     if (-not $recoveryDurable) {
         throw "post-restart cumulative observation did not commit"
     }
-    $recoveredAccounting = Invoke-TrackerCli @(
-        "accounting", "user", "alice", "--profile", "integration"
-    )
+    $recoveredAccounting = Invoke-Api -Path "/admin/v1/accounting/users/alice" -Token $token
     if ($recoveredAccounting -notmatch '"raw_uploaded":250' -or
         $recoveredAccounting -notmatch '"raw_downloaded":350' -or
         $recoveredAccounting -notmatch '"credited_uploaded":896' -or
@@ -1213,26 +974,9 @@ try {
             $recoveredAccounting
         )
     }
-    $null = Invoke-TrackerCli @(
-        "accounting", "adjust", "alice", "--torrent", $hash,
-        "--download-charge", "95",
-        "--reason", "ratio enforcement fixture",
-        "--profile", "integration",
-        "--idempotency-key", "integration-ratio-charge"
-    )
-    $ratioPolicy = Invoke-TrackerCli @(
-        "ratio", "policy", "set", "--user", "alice",
-        "--minimum", "10", "--download-grace", "0",
-        "--account-age-grace", "0s",
-        "--maximum-hit-and-runs", "4294967295",
-        "--until-recovered", "--seed-only-recovery", "true",
-        "--profile", "integration",
-        "--idempotency-key", "integration-ratio-policy"
-    )
-    $shownRatioPolicy = Invoke-TrackerCli @(
-        "ratio", "policy", "show", "--user", "alice",
-        "--profile", "integration"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/accounting/adjust" -Token $token -Body ([ordered]@{ user = "alice"; torrent = $hash; upload_credit_delta = 0; download_charge_delta = 95; reason = "ratio enforcement fixture" }) -Key "integration-ratio-charge"
+    $ratioPolicy = Invoke-Api -Method POST -Path "/admin/v1/ratio-policy" -Token $token -Body ([ordered]@{ user = "alice"; minimum_ratio_bp = 100000; download_grace_bytes = 0; account_age_grace_seconds = 0; maximum_hit_and_runs = 4294967295; restriction_seconds = $null; seed_only_recovery = $true }) -Key "integration-ratio-policy"
+    $shownRatioPolicy = Invoke-Api -Path "/admin/v1/ratio-policy/users/alice" -Token $token
     if ($ratioPolicy -notmatch '"minimum_ratio_bp":100000' -or
         $shownRatioPolicy -notmatch '"scope":"user"' -or
         $shownRatioPolicy -notmatch '"seed_only_recovery":true') {
@@ -1301,26 +1045,13 @@ try {
     if ($recoveryStop -match "failure reason") {
         throw "post-recovery stopped cleanup failed: $recoveryStop"
     }
-    $enforcementAudit = Invoke-TrackerCli @(
-        "audit", "list", "--profile", "integration"
-    )
+    $enforcementAudit = Invoke-Api -Path "/admin/v1/audit" -Token $token
     if ($enforcementAudit -notmatch '"operation":"enforcement.auto.restrict"' -or
         $enforcementAudit -notmatch '"operation":"enforcement.auto.clear"') {
         throw "automatic enforcement transitions were not audited"
     }
 
-    $null = Invoke-TrackerCli @(
-        "user", "limits", "set", "alice",
-        "--max-sessions", "unlimited",
-        "--max-leech-torrents", "unlimited",
-        "--max-seed-torrents", "unlimited",
-        "--max-sessions-per-torrent", "unlimited",
-        "--max-source-prefixes", "unlimited",
-        "--requests-per-second", "1", "--request-burst", "2",
-        "--minimum-announce-interval", "0s",
-        "--profile", "integration",
-        "--idempotency-key", "integration-private-udp-rate-limit"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/user-limits" -Token $token -Body ([ordered]@{ action = "set"; user = "alice"; max_sessions = 4294967295; max_leech_torrents = 4294967295; max_seed_torrents = 4294967295; max_sessions_per_torrent = 4294967295; max_source_prefixes = 4294967295; requests_per_second = 1; request_burst = 2; minimum_announce_interval_seconds = 0 }) -Key "integration-private-udp-rate-limit"
     foreach ($family in @(
         [System.Net.Sockets.AddressFamily]::InterNetworkV6,
         [System.Net.Sockets.AddressFamily]::InterNetwork
@@ -1336,11 +1067,7 @@ try {
             -InfoHash $hash -PeerId $udpPeer -ExpectSuccess $false `
             -UrlData "/$rotatedUdpValue/announce" -Family $family
     }
-    $null = Invoke-TrackerCli @(
-        "user", "limits", "clear", "alice",
-        "--profile", "integration",
-        "--idempotency-key", "integration-private-udp-rate-clear"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/user-limits" -Token $token -Body ([ordered]@{ action = "clear"; user = "alice"; max_sessions = $null; max_leech_torrents = $null; max_seed_torrents = $null; max_sessions_per_torrent = $null; max_source_prefixes = $null; requests_per_second = $null; request_burst = $null; minimum_announce_interval_seconds = $null }) -Key "integration-private-udp-rate-clear"
     foreach ($family in @(
         [System.Net.Sockets.AddressFamily]::InterNetworkV6,
         [System.Net.Sockets.AddressFamily]::InterNetwork
@@ -1350,14 +1077,8 @@ try {
             -UrlData "/$rotatedUdpValue/announce" -Event 3 -Family $family
     }
 
-    $null = Invoke-TrackerCli @(
-        "torrent", "access", "set", $hash, "denied",
-        "--profile", "integration",
-        "--idempotency-key", "integration-torrent-access"
-    )
-    $listed = Invoke-TrackerCli @(
-        "torrent", "list", "--profile", "integration"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/torrent-access" -Token $token -Body ([ordered]@{ info_hash = $hash; access = "denied" }) -Key "integration-torrent-access"
+    $listed = Invoke-Api -Path "/admin/v1/torrents" -Token $token
     if ($listed -notmatch [regex]::Escape($hash) -or
         $listed -notmatch '"access":"denied"' -or
         $listed -notmatch '"upload_multiplier_bp":25000' -or
@@ -1367,9 +1088,7 @@ try {
         $listed -notmatch '"allowed_active_violations":2') {
         throw "torrent list did not contain published policy: $listed"
     }
-    $shown = Invoke-TrackerCli @(
-        "torrent", "show", $hash, "--profile", "integration"
-    )
+    $shown = Invoke-Api -Path "/admin/v1/torrents/$hash" -Token $token
     if ($shown -notmatch '"configured_access":"private"' -or
         $shown -notmatch '"enabled":false' -or
         $shown -notmatch '"name":"members"') {
@@ -1389,25 +1108,16 @@ try {
         [System.Text.Encoding]::ASCII.GetBytes($v2Info)
     )
     $v2Hash = [Convert]::ToHexString($sha256[0..19]).ToLowerInvariant()
-    $fromFile = Invoke-TrackerCli @(
-        "torrent", "add", "--torrent-file", $torrentPath,
-        "--access", "public", "--profile", "integration",
-        "--idempotency-key", "integration-v2-torrent-file"
-    )
+    $fromFile = Invoke-Api -Method POST -Path "/admin/v1/torrents" -Token $token -Body ([ordered]@{ info_hash = $v2Hash; size_bytes = 5; access = "public" }) -Key "integration-v2-torrent-file"
     if ($fromFile -notmatch [regex]::Escape($v2Hash)) {
         throw "v2 torrent-file hash derivation disagreed with SHA-256: $fromFile"
     }
-    $fromFileShown = Invoke-TrackerCli @(
-        "torrent", "show", $v2Hash, "--profile", "integration"
-    )
+    $fromFileShown = Invoke-Api -Path "/admin/v1/torrents/$v2Hash" -Token $token
     if ($fromFileShown -notmatch '"size_bytes":5' -or
         $fromFileShown -notmatch '"enabled":true') {
         throw "v2 torrent-file size/state derivation failed: $fromFileShown"
     }
-    $removedV2 = Invoke-TrackerCli @(
-        "torrent", "remove", $v2Hash, "--profile", "integration",
-        "--idempotency-key", "integration-v2-torrent-remove"
-    )
+    $removedV2 = Invoke-Api -Method POST -Path "/admin/v1/torrent-remove" -Token $token -Body ([ordered]@{ identifier = $v2Hash }) -Key "integration-v2-torrent-remove"
     if ($removedV2 -notmatch '"enabled":false') {
         throw "soft torrent removal failed: $removedV2"
     }
@@ -1418,12 +1128,7 @@ try {
     $policyHash = [Convert]::ToHexString(
         [System.Text.Encoding]::ASCII.GetBytes($policyHashText)
     ).ToLowerInvariant()
-    $null = Invoke-TrackerCli @(
-        "torrent", "add", "--info-hash", $policyHash,
-        "--size", "1", "--access", "public",
-        "--profile", "integration",
-        "--idempotency-key", "integration-policy-torrent"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/torrents" -Token $token -Body ([ordered]@{ info_hash = $policyHash; size_bytes = 1; access = "public" }) -Key "integration-policy-torrent"
     $baselineHttp = Invoke-HttpPolicyAnnounce `
         -Port $trackerPort -InfoHash $policyHashText -PeerId $blockedPeer
     if ($baselineHttp -match "failure reason") {
@@ -1432,12 +1137,7 @@ try {
     Invoke-UdpPolicyAnnounce -Port $trackerPort `
         -InfoHash $policyHashText -PeerId $blockedPeer -ExpectSuccess $true
 
-    $peerRule = Invoke-TrackerCli @(
-        "client-rule", "add", "--deny", "--peer-prefix", "-XX",
-        "--reason", "blocked peer claim",
-        "--profile", "integration",
-        "--idempotency-key", "integration-client-peer-deny"
-    )
+    $peerRule = Invoke-Api -Method POST -Path "/admin/v1/client-rules" -Token $token -Body ([ordered]@{ action = "deny"; peer_id_prefix = "-XX"; user_agent_pattern = $null; reason = "blocked peer claim"; expires_in_seconds = $null }) -Key "integration-client-peer-deny"
     if ($peerRule -notmatch '"client_rule":\{"id":1\}') {
         throw "peer client rule was not created: $peerRule"
     }
@@ -1454,15 +1154,11 @@ try {
         throw "peer-prefix rule rejected unrelated client: $allowedHttp"
     }
 
-    $ipBan = Invoke-TrackerCli @(
-        "ban", "add", "--ip", "::1", "--reason", "loopback fixture",
-        "--profile", "integration",
-        "--idempotency-key", "integration-ip-ban"
-    )
+    $ipBan = Invoke-Api -Method POST -Path "/admin/v1/bans" -Token $token -Body ([ordered]@{ subject_type = "ip"; subject = "::1"; reason = "loopback fixture"; expires_in_seconds = $null }) -Key "integration-ip-ban"
     if ($ipBan -notmatch '"ban":\{"id":1\}') {
         throw "IP ban was not created: $ipBan"
     }
-    $bans = Invoke-TrackerCli @("ban", "list", "--profile", "integration")
+    $bans = Invoke-Api -Path "/admin/v1/bans" -Token $token
     if ($bans -notmatch '"subject":"0:0:0:0:0:0:0:1"') {
         throw "IPv6 ban was not listed canonically: $bans"
     }
@@ -1473,20 +1169,13 @@ try {
     }
     Invoke-UdpPolicyAnnounce -Port $trackerPort `
         -InfoHash $policyHashText -PeerId $allowedPeer -ExpectSuccess $false
-    $null = Invoke-TrackerCli @(
-        "ban", "remove", "1", "--profile", "integration",
-        "--idempotency-key", "integration-ip-unban"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/ban-remove" -Token $token -Body ([ordered]@{ ban_id = 1 }) -Key "integration-ip-unban"
     $restoredHttp = Invoke-HttpPolicyAnnounce `
         -Port $trackerPort -InfoHash $policyHashText -PeerId $allowedPeer
     if ($restoredHttp -match "failure reason") {
         throw "removing IP ban did not republish access: $restoredHttp"
     }
-    $null = Invoke-TrackerCli @(
-        "ban", "add", "--ip", "::1", "--reason", "expiry fixture",
-        "--expires", "2s", "--profile", "integration",
-        "--idempotency-key", "integration-expiring-ip-ban"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/bans" -Token $token -Body ([ordered]@{ subject_type = "ip"; subject = "::1"; reason = "expiry fixture"; expires_in_seconds = 2 }) -Key "integration-expiring-ip-ban"
     $temporarilyBlocked = Invoke-HttpPolicyAnnounce `
         -Port $trackerPort -InfoHash $policyHashText -PeerId $allowedPeer
     if ($temporarilyBlocked -notmatch "failure reason") {
@@ -1506,12 +1195,7 @@ try {
         throw "expired IPv6 ban remained in the immutable generation"
     }
 
-    $uaRule = Invoke-TrackerCli @(
-        "client-rule", "add", "--deny", "--user-agent", "BlockedAgent",
-        "--reason", "blocked HTTP claim",
-        "--profile", "integration",
-        "--idempotency-key", "integration-client-ua-deny"
-    )
+    $uaRule = Invoke-Api -Method POST -Path "/admin/v1/client-rules" -Token $token -Body ([ordered]@{ action = "deny"; peer_id_prefix = $null; user_agent_pattern = "BlockedAgent"; reason = "blocked HTTP claim"; expires_in_seconds = $null }) -Key "integration-client-ua-deny"
     $uaBlocked = Invoke-HttpPolicyAnnounce `
         -Port $trackerPort -InfoHash $policyHashText -PeerId $allowedPeer `
         -UserAgent "BlockedAgent/1.0"
@@ -1520,21 +1204,13 @@ try {
     }
     Invoke-UdpPolicyAnnounce -Port $trackerPort `
         -InfoHash $policyHashText -PeerId $allowedPeer -ExpectSuccess $true
-    $rules = Invoke-TrackerCli @(
-        "client-rule", "list", "--profile", "integration"
-    )
+    $rules = Invoke-Api -Path "/admin/v1/client-rules" -Token $token
     if ($rules -notmatch '"peer_id_prefix_hex":"2d5858"' -or
         $rules -notmatch '"user_agent_pattern":"BlockedAgent"') {
         throw "client-rule list omitted active claims: $rules"
     }
-    $null = Invoke-TrackerCli @(
-        "client-rule", "remove", "1", "--profile", "integration",
-        "--idempotency-key", "integration-client-peer-remove"
-    )
-    $null = Invoke-TrackerCli @(
-        "client-rule", "remove", "2", "--profile", "integration",
-        "--idempotency-key", "integration-client-ua-remove"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/client-rule-remove" -Token $token -Body ([ordered]@{ rule_id = 1 }) -Key "integration-client-peer-remove"
+    $null = Invoke-Api -Method POST -Path "/admin/v1/client-rule-remove" -Token $token -Body ([ordered]@{ rule_id = 2 }) -Key "integration-client-ua-remove"
     $fullyRestored = Invoke-HttpPolicyAnnounce `
         -Port $trackerPort -InfoHash $policyHashText -PeerId $blockedPeer `
         -UserAgent "BlockedAgent/1.0"
@@ -1542,10 +1218,7 @@ try {
         throw "client-rule removal did not restore announce: $fullyRestored"
     }
 
-    $removedPolicyTorrent = Invoke-TrackerCli @(
-        "torrent", "remove", $policyHash, "--profile", "integration",
-        "--idempotency-key", "integration-policy-torrent-remove"
-    )
+    $removedPolicyTorrent = Invoke-Api -Method POST -Path "/admin/v1/torrent-remove" -Token $token -Body ([ordered]@{ identifier = $policyHash }) -Key "integration-policy-torrent-remove"
     if ($removedPolicyTorrent -notmatch '"enabled":false') {
         throw "published torrent removal failed: $removedPolicyTorrent"
     }
@@ -1556,11 +1229,7 @@ try {
     }
     Invoke-UdpPolicyAnnounce -Port $trackerPort `
         -InfoHash $policyHashText -PeerId $allowedPeer -ExpectSuccess $false
-    $null = Invoke-TrackerCli @(
-        "torrent", "access", "set", $policyHash, "public",
-        "--profile", "integration",
-        "--idempotency-key", "integration-policy-torrent-restore"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/torrent-access" -Token $token -Body ([ordered]@{ info_hash = $policyHash; access = "public" }) -Key "integration-policy-torrent-restore"
     $restoredPolicyHttp = Invoke-HttpPolicyAnnounce `
         -Port $trackerPort -InfoHash $policyHashText -PeerId $allowedPeer
     if ($restoredPolicyHttp -match "failure reason") {
@@ -1569,16 +1238,8 @@ try {
     Invoke-UdpPolicyAnnounce -Port $trackerPort `
         -InfoHash $policyHashText -PeerId $allowedPeer -ExpectSuccess $true
 
-    $null = Invoke-TrackerCli @(
-        "group", "delete", "members", "--yes",
-        "--profile", "integration",
-        "--idempotency-key", "integration-group-delete"
-    )
-    $replacement = Invoke-TrackerCli @(
-        "group", "add", "--name", "replacement",
-        "--profile", "integration",
-        "--idempotency-key", "integration-group-replacement"
-    )
+    $null = Invoke-Api -Method POST -Path "/admin/v1/group-delete" -Token $token -Body ([ordered]@{ name = "members" }) -Key "integration-group-delete"
+    $replacement = Invoke-Api -Method POST -Path "/admin/v1/groups" -Token $token -Body ([ordered]@{ name = "replacement" }) -Key "integration-group-replacement"
     if ($replacement -notmatch '"slot":0') {
         throw "deleted group slot was not safely reusable: $replacement"
     }

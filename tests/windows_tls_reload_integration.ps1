@@ -33,14 +33,7 @@ function Get-FreeIpv6TcpPort {
     }
 }
 
-function Invoke-TrackerCli {
-    param([string[]]$Arguments)
-    $output = (& $Executable @Arguments --json 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "CLI failed ($($Arguments -join ' ')): $output"
-    }
-    return $output
-}
+. (Join-Path $PSScriptRoot "ManagementApi.ps1")
 
 function Invoke-TlsProbe {
     param(
@@ -57,7 +50,6 @@ function Invoke-TlsProbe {
 
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $dataRoot = Join-Path $testRoot "data"
-$profileRoot = Join-Path $testRoot "profile"
 $certificate = Join-Path $testRoot "tracker-chain.pem"
 $privateKey = Join-Path $testRoot "tracker-key.pem"
 $initialCertificate = Join-Path $testRoot "tracker-initial-chain.pem"
@@ -85,13 +77,13 @@ try {
     }
     $token = $tokenMatch.Groups[1].Value
 
-    $null = Invoke-TrackerCli @(
+    $null = Invoke-Fixture @(
         "tls", "generate-self-signed",
         "--hostname", "localhost", "--days", "2",
         "--cert-out", $certificate, "--key-out", $privateKey
     )
     Copy-Item -LiteralPath $certificate -Destination $initialCertificate
-    $null = Invoke-TrackerCli @(
+    $null = Invoke-Fixture @(
         "tls", "generate-self-signed",
         "--hostname", "localhost", "--days", "3",
         "--cert-out", $nextCertificate, "--key-out", $nextPrivateKey
@@ -155,17 +147,9 @@ try {
         throw "management listener did not become ready: $log"
     }
 
-    $env:APPDATA = $profileRoot
-    $loginOutput = ($token | & $Executable auth login `
-        --endpoint $endpoint --token-stdin --profile tls-reload 2>&1 |
-        Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "profile login failed: $loginOutput"
-    }
+    $null = Invoke-Api -Path "/admin/v1/whoami" -Token $token
 
-    $initialStatus = Invoke-TrackerCli @(
-        "tls", "status", "--profile", "tls-reload"
-    )
+    $initialStatus = Invoke-Api -Path "/admin/v1/tls-status" -Token $token
     if ($initialStatus -notmatch '"enabled":true' -or
         $initialStatus -notmatch '"generation":1') {
         throw "unexpected initial TLS status: $initialStatus"
@@ -202,10 +186,7 @@ try {
 
     Copy-Item -LiteralPath $nextCertificate -Destination $certificate -Force
     Copy-Item -LiteralPath $nextPrivateKey -Destination $privateKey -Force
-    $reload = Invoke-TrackerCli @(
-        "tls", "reload", "--profile", "tls-reload",
-        "--idempotency-key", "windows-tls-reload"
-    )
+    $reload = Invoke-Api -Method POST -Path "/admin/v1/tls-reload" -Token $token -Body '{}' -Key "windows-tls-reload"
     if ($reload -notmatch '"operation":"tls.reload"') {
         throw "TLS reload response was incomplete: $reload"
     }
@@ -226,13 +207,8 @@ try {
         throw "new TLS connection still authenticated as the old certificate"
     }
 
-    $replay = Invoke-TrackerCli @(
-        "tls", "reload", "--profile", "tls-reload",
-        "--idempotency-key", "windows-tls-reload"
-    )
-    $statusAfterReplay = Invoke-TrackerCli @(
-        "tls", "status", "--profile", "tls-reload"
-    )
+    $replay = Invoke-Api -Method POST -Path "/admin/v1/tls-reload" -Token $token -Body '{}' -Key "windows-tls-reload"
+    $statusAfterReplay = Invoke-Api -Path "/admin/v1/tls-status" -Token $token
     if ($replay -ne $reload -or
         $statusAfterReplay -notmatch '"generation":2') {
         throw "TLS reload idempotency replay changed the generation"
@@ -240,17 +216,15 @@ try {
 
     Set-Content -LiteralPath $certificate -Value "not a certificate" `
         -Encoding ascii
-    $invalidOutput = (& $Executable tls reload --profile tls-reload `
-        --idempotency-key windows-invalid-tls 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -or
-        $invalidOutput -notmatch 'tls_reload_validation_failed') {
+    $invalidOutput = Invoke-ApiRaw -Method POST -Path "/admin/v1/tls-reload" `
+        -Token $token -Body '{}' -Key "windows-invalid-tls"
+    if ($invalidOutput.Status -eq 200 -or
+        $invalidOutput.Body -notmatch 'tls_reload_validation_failed') {
         throw "invalid TLS reload was not rejected: $invalidOutput"
     }
     $null = Invoke-TlsProbe -Port $trackerPort `
         -Certificate $nextCertificate
-    $finalStatus = Invoke-TrackerCli @(
-        "tls", "status", "--profile", "tls-reload"
-    )
+    $finalStatus = Invoke-Api -Path "/admin/v1/tls-status" -Token $token
     if ($finalStatus -notmatch '"generation":2') {
         throw "failed TLS reload damaged the live TLS generation"
     }

@@ -8,20 +8,65 @@ import re
 import subprocess
 import tempfile
 import uuid
+import time
 
 from posix_integration import free_port, wait_ready
-from posix_remote_management import run_cli, cli_output, tls_get
+from posix_remote_management import tls_get
 
 
 def run(executable, root):
     env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"))
-    data = root / "data"
-    result = run_cli(executable, [
-        "init", "--data-dir", str(data), "--admin-name", "web-test", "--plaintext"
-    ], env)
-    token = re.search(r"admin token \(show once\): ([0-9a-f]{64})", cli_output(result))[1]
+    data = root / "tracker-data"
     path = data / "zopentracker.json"
-    config = json.loads(path.read_text())
+    # A stale command must never start a listener or modify the directory.
+    stale = subprocess.run([str(executable), "init"], cwd=root, timeout=5, capture_output=True)
+    assert stale.returncode != 0 and not data.exists()
+    damaged = root / "incomplete"
+    (damaged / "tracker-data").mkdir(parents=True)
+    marker = damaged / "tracker-data" / "keep"
+    marker.write_text("preserve")
+    refused = subprocess.run([str(executable)], cwd=damaged, timeout=5, capture_output=True)
+    assert refused.returncode != 0 and list(marker.parent.iterdir()) == [marker]
+    assert marker.read_text() == "preserve"
+
+    initial = subprocess.Popen([str(executable)], cwd=root, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
+    try:
+        for _ in range(150):
+            if initial.poll() is not None:
+                raise RuntimeError("initial startup failed: " + initial.stdout.read().decode())
+            if path.exists():
+                config = json.loads(path.read_text())
+                assert config["network"]["bind"] == "::1"
+                assert config["admin"]["bind"] == "::1"
+                assert not config["management"]["remote_enabled"]
+                assert not config["tracker"]["auto_register_public"]
+                assert config["tracker_tcp"]["transport"] == "tls"
+                cert = data / "tls/tracker-chain.pem"
+                keyfile = data / "tls/tracker-key.pem"
+                token_file = data / "initial-admin.token"
+                token = token_file.read_text()
+                assert re.fullmatch(r"[0-9a-f]{64}", token)
+                if os.name == "posix":
+                    assert not (data.stat().st_mode & 0o077)
+                    assert not (token_file.stat().st_mode & 0o077)
+                    assert not (keyfile.stat().st_mode & 0o077)
+                try:
+                    # No credentials sent to default ports until the new process
+                    # has answered on its own randomly keyed TLS tracker.
+                    assert tls_get(6969, "/metrics", cert)[0] == 404
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        else:
+            raise AssertionError("initial tracker did not become ready")
+    finally:
+        initial.terminate()
+        output = initial.communicate(timeout=10)[0]
+    assert token.encode() not in output
+    token_file.unlink()
+    config["tracker_tcp"] = {"transport": "plaintext"}
     tracker, admin = free_port(), free_port()
     while tracker == admin:
         admin = free_port()
@@ -31,10 +76,6 @@ def run(executable, root):
     remote = free_port()
     while remote in (tracker, admin):
         remote = free_port()
-    cert, keyfile = root / "web.pem", root / "web.key"
-    run_cli(executable, ["tls", "generate-self-signed", "--hostname", "localhost",
-                          "--days", "2", "--cert-out", str(cert),
-                          "--key-out", str(keyfile)], env)
     config["management"] = dict(remote_enabled=True, port=remote, bind="::1",
                                 network_mode="ipv6_only", tls=dict(
                                     certificate_chain_file=str(cert),
@@ -69,7 +110,7 @@ def run(executable, root):
         return json.loads(request("/admin/v1/" + route, status, payload=payload,
                                   key=key or uuid.uuid4().hex)[0])
 
-    process = subprocess.Popen([str(executable), "--config", str(path)], env=env,
+    process = subprocess.Popen([str(executable)], cwd=root, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         wait_ready(process, tracker)
@@ -88,9 +129,8 @@ def run(executable, root):
         request("/admin/v1/users?limit=101", 400)
         request("/admin/v1/users?token=no", 400)
         request("/admin/v1/users", 428, payload={"name": "one"})
-        run_cli(executable, ["auth", "login", "--endpoint", f"http://[::1]:{admin}",
-                             "--token-stdin", "--profile", "web-test"], env, token=token)
-        assert get("whoami")["admin"]["name"] == "web-test"
+        assert not token_file.exists()
+        assert get("whoami")["admin"]["name"] == "admin"
         assert get("status")["ready"]
         for route in ("health", "ready", "tls-status", "ratio-policy", "bonus-policy",
                       "user-limits", "anomaly-policy", "heuristic-policy"):
@@ -138,7 +178,7 @@ def run(executable, root):
         if os.getenv("ZOT_BROWSER"):
             subprocess.run(["node", Path(__file__).resolve().parents[1] / "webui/browser.test.ts",
                             f"http://[::1]:{admin}/admin/"], input=token, text=True, check=True, timeout=60)
-        print("WebUI assets, listener isolation, IPv6 CLI, 14 list routes, paging and mutations passed")
+        print("WebUI assets, listener isolation, zero-argument bootstrap, 14 list routes, paging and mutations passed")
     finally:
         process.terminate()
         try:

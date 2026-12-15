@@ -1,3 +1,4 @@
+pub const serve = @import("runtime/serve.zig").serve;
 pub const embedded = @import("embedded.zig");
 pub const types = @import("types.zig");
 pub const version = @import("version.zig");
@@ -34,10 +35,6 @@ pub const control_store = @import("storage/control_store.zig");
 pub const bootstrap = @import("admin/bootstrap.zig");
 pub const management_protocol = @import("management/protocol.zig");
 pub const management_service = @import("management/service.zig");
-pub const management_values = @import("management/values.zig");
-pub const management_client = @import("management/client.zig");
-pub const management_profile = @import("management/profile.zig");
-pub const management_output = @import("management/output.zig");
 pub const control_cache = @import("control/cache.zig");
 pub const tls = @import("tls/mbedtls.zig");
 
@@ -77,9 +74,5 @@ test {
     _ = bootstrap;
     _ = management_protocol;
     _ = management_service;
-    _ = management_values;
-    _ = management_client;
-    _ = management_profile;
-    _ = management_output;
     _ = control_cache;
 }

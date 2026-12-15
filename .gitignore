@@ -21,3 +21,7 @@ __pycache__/
 Thumbs.db
 *.pdb
 /webui/node_modules/
+
+# Local standalone state, including private bootstrap credentials
+/tracker-data/
+/.tracker-data.initializing/

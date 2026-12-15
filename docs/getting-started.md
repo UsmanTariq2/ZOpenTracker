@@ -29,93 +29,60 @@ zig build release-fast
 ```
 
 The required source baseline is recorded in the repository README. The
-release binaries include the pinned SQLite and Mbed TLS dependencies.
+release binaries include the pinned libmdbx and Mbed TLS dependencies.
 
-## 2. Initialize the data directory
+## 2. First start
 
-Open PowerShell in the directory containing `zopentracker.exe`:
+ZOpenTracker takes no command-line arguments. Create an empty working
+directory for the service account and start the binary there:
 
 ```powershell
-.\zopentracker.exe init --data-dir C:\ZOpenTracker\data --admin-name operator
+cd C:\ZOpenTracker
+.\zopentracker.exe
 ```
 
 Linux:
 
 ```sh
-./zopentracker init --data-dir /var/lib/zopentracker --admin-name operator
+cd /var/lib/zopentracker && ./zopentracker
 ```
 
-Initialization creates:
+The first start creates `tracker-data/` atomically and then serves it:
 
-- `zopentracker.json`, the ZOpenTracker 0.2 runtime configuration;
-- `zopentracker.db`, the SQLite control and accounting database;
-- `tls/`, the directory for tracker and optional management TLS material;
-- the first administrator record and administrator token.
+- `tracker-data/zopentracker.json`, the ZOpenTracker 0.2 runtime configuration;
+- `tracker-data/zopentracker.db`, the durable control and accounting store;
+- `tracker-data/tls/`, a self-signed `localhost` tracker certificate and key;
+- `tracker-data/initial-admin.token`, the first administrator token.
 
-On first startup, accounting also creates `accounting-history.key` in the data
-directory to protect accounting-history identity.
+Every later start reuses `tracker-data/` and never reissues credentials. A
+partial or damaged `tracker-data/` is refused rather than replaced.
 
-The administrator token is printed once. Store it immediately in a password
-manager. ZOpenTracker stores only its digest and cannot display the token
-later. Initialization refuses to reuse a non-empty directory.
+Copy the token from `initial-admin.token` into a password manager and delete
+the file. ZOpenTracker stores only its digest and cannot display it again.
+On first startup, accounting also creates `accounting-history.key` to protect
+accounting-history identity.
 
-TLS is the default. For a local development or trusted-network experiment,
-you may instead initialize explicit plaintext operation:
-
-```powershell
-.\zopentracker.exe init --data-dir C:\ZOpenTracker\test-data `
-  --admin-name operator --plaintext
-```
-
-Plaintext exposes HTTP tracker traffic to anyone able to observe the network.
-Do not use it for passkey-bearing private tracker traffic unless you understand
-and explicitly accept that risk.
+The generated configuration is loopback-only (`::1`), TLS for the TCP
+tracker, allowlisted public torrents and the local management listener on
+`[::1]:9090`.
 
 ## 3. Install a TLS certificate
 
-The generated TLS configuration expects:
+The tracker reads its certificate from:
 
 ```text
-<data-directory>/tls/tracker-chain.pem
-<data-directory>/tls/tracker-key.pem
+tracker-data/tls/tracker-chain.pem
+tracker-data/tls/tracker-key.pem
 ```
 
-TLS initialization creates the `tls` directory automatically.
-
-For a short-lived test certificate:
-
-```powershell
-.\zopentracker.exe tls generate-self-signed `
-  --hostname tracker.example.com `
-  --days 365 `
-  --cert-out C:\ZOpenTracker\data\tls\tracker-chain.pem `
-  --key-out C:\ZOpenTracker\data\tls\tracker-key.pem
-```
-
-`--hostname` accepts either a DNS hostname or a literal IPv4/IPv6 address.
-Literal addresses are encoded as IP-address subject alternative names, so they
-can be used directly in tracker URLs.
-
-For a certificate signed by your organization or a public CA:
-
-```powershell
-.\zopentracker.exe tls generate-csr `
-  --hostname tracker.example.com `
-  --out C:\ZOpenTracker\data\tls\tracker.csr `
-  --key-out C:\ZOpenTracker\data\tls\tracker-key.pem
-```
-
-Submit the CSR to the CA, then install the returned server certificate and
-intermediate certificates as `tracker-chain.pem`. Verify before startup:
-
-```powershell
-.\zopentracker.exe tls inspect `
-  --cert C:\ZOpenTracker\data\tls\tracker-chain.pem
-
-.\zopentracker.exe tls verify-pair `
-  --cert C:\ZOpenTracker\data\tls\tracker-chain.pem `
-  --key C:\ZOpenTracker\data\tls\tracker-key.pem
-```
+The generated pair is only suitable for local testing. Replace both files
+with a certificate for your public hostname issued by your CA. Any standard
+tool works, for example `openssl req -new -newkey ec -pkeyopt
+ec_paramgen_curve:P-256 -nodes -keyout tracker-key.pem -out tracker.csr`.
+Install the server certificate followed by its intermediates as
+`tracker-chain.pem`, then apply it without a restart from the WebUI TLS page
+or with `POST /admin/v1/tls-reload`. An invalid pair is rejected and the
+previous generation keeps serving.
 
 Protect the private key with filesystem permissions. Never place it in a
 shared folder or source-control repository.
@@ -151,31 +118,17 @@ Important initial choices in `zopentracker.json`:
 - Leave private UDP disabled unless you deliberately accept plaintext UDP
   passkeys or place tracker UDP inside a trusted VPN.
 
-Validate without opening listeners:
-
-```powershell
-.\zopentracker.exe check-config `
-  --config C:\ZOpenTracker\data\zopentracker.json
-```
-
-Unknown fields, duplicate fields, invalid limits, unsafe management binding,
-missing TLS settings, and contradictory security settings are rejected.
+The configuration is validated at every start. Unknown fields, duplicate
+fields, invalid limits, unsafe management binding, missing TLS settings, and
+contradictory security settings stop startup with a logged reason before any
+listener opens. Edit the file only while the tracker is stopped.
 
 ## 5. Start the tracker
 
-```powershell
-.\zopentracker.exe --config C:\ZOpenTracker\data\zopentracker.json
-```
-
-Linux:
-
-```sh
-./zopentracker --config /var/lib/zopentracker/zopentracker.json
-```
-
-In an interactive terminal, startup is presented as readable UTF-8 status
-lines with semantic color. The final success line appears only after all
-configured listeners and worker groups are ready:
+Start the binary from the directory that contains `tracker-data/`. In an
+interactive terminal, startup is presented as readable UTF-8 status lines. The
+final success line appears only after all configured listeners and worker
+groups are ready:
 
 ```text
 •  Starting ZOpenTracker 0.2.0
@@ -186,17 +139,8 @@ configured listeners and worker groups are ready:
    ZOpenTracker started successfully and is ready to accept peers.
 ```
 
-Use `--plain` for the same human-readable output without color, or `--json`
-for structured logs. When standard error is redirected or captured by a
-service manager, JSON remains the automatic default.
-
-UTF-8 controls how symbols and text are encoded; terminal color is a separate
-capability implemented with ANSI/VT escape sequences. ZOpenTracker assumes a
-modern UTF-8 terminal and automatically enables 24-bit RGB color only when
-the terminal reports compatible ANSI support. `--no-color` disables color
-without changing the UTF-8 text. On Windows, ZOpenTracker explicitly configures
-its attached native console for UTF-8 so PowerShell's inherited console code
-page cannot corrupt these symbols.
+When standard error is redirected or captured by a service manager, logs are
+bounded JSON lines.
 
 The default listeners are:
 
@@ -211,107 +155,47 @@ Allow inbound TCP 6969 and UDP 6969 in the host firewall if remote peers must
 reach the tracker. Do not expose port 9090; the runtime enforces `::1`
 loopback binding for that listener.
 
-## 6. Connect the management CLI
+## 6. Open the management WebUI
 
-Keep the tracker running and open a second terminal. Put the one-time token
-from initialization into the CLI through standard input.
+Keep the tracker running and open **http://[::1]:9090/admin/** in a browser on
+the same host (use an SSH tunnel for a remote host). Paste the administrator
+token. The console keeps it in memory for the tab only and every page uses
+the authenticated [management API](web-api.md).
 
-PowerShell:
-
-```powershell
-$token = Read-Host "Administrator token"
-$token | .\zopentracker.exe auth login `
-  --endpoint "http://[::1]:9090" `
-  --token-stdin
-$token = $null
-```
-
-Linux:
+Automation uses the same API directly. Send the token as a bearer header and
+never put it in a URL:
 
 ```sh
 read -r -s ADMIN_TOKEN
-printf '%s\n' "$ADMIN_TOKEN" |
-  ./zopentracker auth login \
-    --endpoint 'http://[::1]:9090' \
-    --token-stdin
-unset ADMIN_TOKEN
+curl -g -H "Authorization: Bearer $ADMIN_TOKEN" 'http://[::1]:9090/admin/v1/whoami'
 ```
 
-Login verifies `/admin/v1/whoami` before saving the profile. The default
-profile is stored under:
+Every write is a JSON `POST` with an `Idempotency-Key` header so a retry
+cannot apply twice:
 
-- Windows: `%APPDATA%\ZOpenTracker\profiles\default.json`, falling back to
-  `%LOCALAPPDATA%`;
-- Linux: `$XDG_CONFIG_HOME/zopentracker/profiles/default.json`, or
-  `~/.config/zopentracker/profiles/default.json`.
-
-The profile contains a bearer token. Protect the operating-system account and
-profile directory.
-
-To store management credentials in a custom location instead of AppData or
-the XDG configuration directory, pass an absolute directory explicitly:
-
-```powershell
-$profileDirectory = "E:\ZOpenTracker-admin\profiles"
-$token = Read-Host "Administrator token"
-$token | .\zopentracker.exe auth login `
-  --endpoint "http://[::1]:9090" `
-  --token-stdin `
-  --profile-dir $profileDirectory
-$token = $null
-
-.\zopentracker.exe status --profile-dir $profileDirectory
-.\zopentracker.exe console --profile-dir $profileDirectory
+```sh
+curl -g -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $(uuidgen)" \
+  --data '{"name":"alice","issue_http_passkey":true}' \
+  'http://[::1]:9090/admin/v1/users'
 ```
 
-ZOpenTracker does not set or require an environment variable for this
-override. Supply `--profile-dir` when starting a one-shot command or console
-that uses the custom directory. The path must be absolute. Login still
-refuses to overwrite an existing profile.
-
-To remove the selected profile:
-
-```powershell
-.\zopentracker.exe auth logout --profile-dir $profileDirectory
-```
+The rest of this guide writes such requests as `POST /admin/v1/users
+{"name":"alice"}`. Each one is also available in the WebUI.
 
 ## 7. Confirm health and metrics
 
-```powershell
-.\zopentracker.exe health
-.\zopentracker.exe ready
-.\zopentracker.exe status
-.\zopentracker.exe metrics
-```
+- `GET /admin/v1/health` answers whether the process and required
+  background services are alive.
+- `GET /admin/v1/ready` answers whether the tracker is ready to admit
+  requests.
+- `GET /admin/v1/status` gives bounded operational state.
+- `GET /admin/v1/metrics` returns Prometheus-compatible aggregate tracker,
+  management, accounting, capacity, and uptime information.
 
-Management JSON is rendered as readable labeled fields and item cards by
-default. Use `--json` for the stable API representation, `--plain` for
-uncolored human output, or `--color auto|always|never` to control terminal
-color. Prometheus metrics remain Prometheus text.
-
-For an ongoing administration session, open the interactive console:
-
-```powershell
-.\zopentracker.exe console
-```
-
-The console keeps the selected profile in memory for the session and provides
-dashboard, user, torrent, group, ban, anomaly, audit, settings, and TLS menus.
-It uses the same `/admin/v1` requests, authentication, idempotency, and audit
-path as one-shot commands. Enter `q` at the main menu to disconnect.
-
-- **health** answers whether the process and required background services are
-  alive.
-- **ready** answers whether the tracker is ready to admit requests.
-- **status** gives bounded operational state.
-- **metrics** returns Prometheus-compatible aggregate tracker, management,
-  accounting, capacity, and uptime information, with readable descriptive
-  comments.
-
-The CLI also accepts `--format human` and `--format prometheus`; the current
-output retains the same Prometheus-compatible numeric series and readable
-comments in either form. The public tracker listener intentionally returns 404
-for `/metrics`, `/healthz`, and HTML statistics pages.
+The WebUI dashboard shows the same data. The public tracker listener
+intentionally returns 404 for `/metrics`, `/healthz`, and HTML statistics
+pages.
 
 ## 8. Run a public tracker
 
@@ -329,25 +213,23 @@ https://[2001:db8::20]:6969/announce
 udp://[2001:db8::20]:6969/announce
 ```
 
-With `tracker.auto_register_public=true` (the default), an unknown hash may
+With `tracker.auto_register_public=true`, an unknown hash may
 create a public in-memory swarm on first announce unless the durable torrent
 policy reserves or denies that hash. Set it to `false` when every torrent must
-be explicitly registered or when hiding policy membership matters.
+be explicitly registered or when hiding policy membership matters. The
+generated local configuration sets it to `false`.
 
-To register a known public torrent explicitly:
+To register a known public torrent explicitly, supply its 40-character
+tracker hash (the v1 SHA-1 info hash, or the first 20 bytes of the v2
+SHA-256 info hash) and total size:
 
-```powershell
-.\zopentracker.exe torrent add `
-  --torrent-file C:\Torrents\example.torrent `
-  --access public
+```text
+POST /admin/v1/torrents {"info_hash":"<40 hex>","size_bytes":1048576,"access":"public"}
 ```
-
-The CLI derives the tracker hash and total size from v1, v2, or hybrid
-metainfo.
 
 ## 9. Run a private tracker
 
-Stop the process, set this in `zopentracker.json`, validate, and restart:
+Stop the process, set this in `zopentracker.json`, and restart:
 
 ```json
 "private": {
@@ -359,16 +241,14 @@ Stop the process, set this in `zopentracker.json`, validate, and restart:
 
 Register the torrent:
 
-```powershell
-.\zopentracker.exe torrent add `
-  --torrent-file C:\Torrents\private-example.torrent `
-  --access private
+```text
+POST /admin/v1/torrents {"info_hash":"<40 hex>","size_bytes":1048576,"access":"private"}
 ```
 
 Create a user and issue an HTTP tracker passkey:
 
-```powershell
-.\zopentracker.exe user add --name alice --issue-http-passkey
+```text
+POST /admin/v1/users {"name":"alice","issue_http_passkey":true}
 ```
 
 The raw passkey in the response is shown once. Give Alice this tracker URL
@@ -388,8 +268,8 @@ To use private UDP, first understand that BEP 15/41 is not encrypted. Then set
 `private.allow_udp_bep41_announce=true`, restart, and issue a separate UDP
 passkey:
 
-```powershell
-.\zopentracker.exe user passkey issue alice --channel udp
+```text
+POST /admin/v1/user-passkeys {"user":"alice","channel":"udp"}
 ```
 
 The URL is:
@@ -405,109 +285,45 @@ Making the `.torrent` file private disables standard DHT/PEX behavior in
 conforming clients, but that metainfo flag and ZOpenTracker access policy are
 separate. You must configure both when you want a closed private swarm.
 
-To give another user a private-torrent file, create a separate copy containing
-that user's passkey. Do not distribute a file containing another user's URL.
-The administrator supplies the recipient passkey through standard input:
-
-```powershell
-$bobPasskey = Read-Host "Bob's HTTP tracker passkey"
-$bobPasskey | .\zopentracker.exe torrent personalize `
-  --torrent-file C:\Torrents\canonical.torrent `
-  --tracker-base "https://tracker.example.com:6969" `
-  --passkey-stdin `
-  --out C:\Torrents\bob-private-example.torrent
-$bobPasskey = $null
-```
-
-This changes only the tracker URL, not the info-hash, so Alice and Bob remain
-in the same swarm. The output file contains Bob's bearer passkey; send it only
-to Bob through a confidential channel.
+To give another user a private-torrent file, give them a copy whose
+announce URL contains their own passkey. Do not distribute a file containing
+another user's URL. Changing only the announce URL keeps the info-hash, so all
+users remain in the same swarm. Any torrent editor can rewrite the announce
+key; send the result only to its owner through a confidential channel.
 
 ## 10. Common administration
 
-List users and torrents:
-
-```powershell
-.\zopentracker.exe user list
-.\zopentracker.exe user passkey list
-.\zopentracker.exe torrent list
-```
-
-Rotate a possibly exposed HTTP passkey while allowing a transition window:
-
-```powershell
-.\zopentracker.exe user passkey rotate alice `
-  --channel http --grace 24h
-```
-
-Disable a user immediately:
-
-```powershell
-.\zopentracker.exe user disable alice
-```
-
-Inspect accounting:
-
-```powershell
-.\zopentracker.exe accounting user alice
-.\zopentracker.exe accounting sessions
-.\zopentracker.exe accounting snatches
-```
-
-Create and verify a consistent SQLite backup:
-
-```powershell
-.\zopentracker.exe backup create `
-  --data-dir C:\ZOpenTracker\data `
-  --out D:\Backups\zopentracker-2026-07-27.db
-
-.\zopentracker.exe backup verify `
-  D:\Backups\zopentracker-2026-07-27.db
-```
-
-Request a graceful authenticated shutdown:
-
-```powershell
-.\zopentracker.exe shutdown
-```
+| Task | Request |
+|---|---|
+| List users, passkeys, torrents | `GET /admin/v1/users`, `/user-passkeys`, `/torrents` |
+| Rotate an exposed HTTP passkey with a 24-hour transition | `POST /admin/v1/user-passkey-rotate {"user":"alice","channel":"http","grace_seconds":86400}` |
+| Disable a user immediately | `POST /admin/v1/user-state {"user":"alice","state":"disabled"}` |
+| Inspect accounting | `GET /admin/v1/accounting/users/alice`, `/accounting/sessions`, `/accounting/snatches` |
+| Graceful shutdown | `POST /admin/v1/shutdown {}` |
 
 `Ctrl+C`, SIGINT, and SIGTERM also request bounded graceful shutdown.
 
-## 11. Multiple servers or profiles
+To back up the tracker, stop it gracefully and copy the whole
+`tracker-data/` directory, including the key files, to protected storage.
 
-Save a named profile:
+## 11. Remote administration
 
-```powershell
-$token | .\zopentracker.exe auth login `
-  --endpoint "https://admin.tracker.example.com:9443" `
-  --token-stdin `
-  --profile production `
-  --ca C:\Certificates\tracker-management-ca.pem
-```
+Enable the TLS remote-management listener in `zopentracker.json` (see the
+[administrator guide](administrator-guide.md#5-local-and-remote-administration))
+and open `https://admin.tracker.example.com:9443/admin/`. Scripts use the
+same routes with `curl --cacert <management-ca.pem>` when the certificate
+does not chain to a system-trusted CA.
 
-Use it on commands:
+## 12. Input formats used by the API
 
-```powershell
-.\zopentracker.exe status --profile production
-.\zopentracker.exe user list --profile production
-```
-
-Profile names accept letters, digits, `_`, and `-`. Login refuses to overwrite
-an existing profile; log out that profile first when deliberately replacing
-it.
-
-## 12. Input formats used by the CLI
-
-- Durations require an integer and unit: `30s`, `15m`, `24h`, `7d`, or `2w`.
-- Ratios and multipliers are exact decimal factors, for example `0.75`,
-  `1`, or `2.5`; up to four fractional digits are accepted.
-- Bonus values accept up to six fractional digits.
+- Durations are integer seconds (`*_seconds` fields).
+- Ratios and multipliers are basis points (`*_bp`): `10000` is a factor of 1.
+- Bonus values are micropoints: `1000000` is one point.
 - Tracker hashes are 40 hexadecimal characters because the tracker protocol
   key is 20 bytes, including the BEP 52 tracker hash used for v2 torrents.
-- Destructive user/group operations require `--yes`.
-- Mutating management commands generate an idempotency key automatically.
-  Supply `--idempotency-key <stable-key>` when safely retrying the same
-  external operation.
+- Writes require `Content-Type: application/json` and an `Idempotency-Key`
+  of 1–128 visible ASCII characters. Reuse the key only when retrying the
+  same operation; a different body under the same key returns 409.
 
 Continue with the [administrator guide](administrator-guide.md) before
 putting the tracker into production.

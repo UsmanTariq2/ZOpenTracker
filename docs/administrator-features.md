@@ -4,105 +4,54 @@ This reference inventories the current operator-visible ZOpenTracker feature
 set. For deployment procedures and policy guidance, see the
 [administrator guide](administrator-guide.md).
 
-Run:
+Every operation below is a route of the authenticated
+[management API](web-api.md) under `/admin/v1/`, written as `GET route` or
+`POST route {body}`. The WebUI calls the same routes. Reads are `GET`;
+writes are JSON `POST` requests with an `Idempotency-Key` header. Durations
+are integer seconds, ratios and multipliers are basis points (`10000` = 1×)
+and bonus points are micropoints (`1000000` = 1 point).
 
-```text
-zopentracker --help
-```
+## 1. Service lifecycle
 
-for the exact command synopsis built into a particular binary.
+The executable takes no arguments. Started in a working directory it either
+creates `tracker-data/` atomically (configuration, durable store, self-signed
+`localhost` certificate, first administrator and `initial-admin.token`) or
+serves the existing one. Configuration, schema and TLS material are validated
+before any listener opens; a damaged or partial `tracker-data/` is refused and
+left untouched. There is no separate offline command set.
 
-## 1. Runtime and offline commands
+## 2. Certificate handling
 
-These commands do not require a management profile.
-
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `zopentracker --config <path>` | Validate configuration, open durable state, and serve |
-| `zopentracker check-config --config <path>` | Strictly validate configuration-schema-2 JSON without serving |
-| `zopentracker init --data-dir <path> [--admin-name <name>] [--plaintext]` | Create a new database, history key, configuration, first admin, and one-time token |
-| `zopentracker database check --data-dir <path>` | Open read-only, run integrity checks, and report schema version |
-| `zopentracker database migrate --data-dir <path>` | Transactionally migrate an existing database and verify it |
-| `zopentracker backup create --data-dir <path> --out <path>` | Create and verify a new SQLite backup; refuses overwrite |
-| `zopentracker backup verify <path>` | Verify a backup database |
-| `zopentracker import-v1 --credentials <path> --torrents <path> --dry-run` | Read-only validation of legacy JSON files |
-| `zopentracker generate-passkey` | Generate a standalone 64-hex token and SHA-256 digest |
+| `GET tls-status` | Read current tracker TLS generation/status |
+| `POST tls-reload {}` | Transactionally validate and publish the tracker certificate files |
 
-`generate-passkey` is a low-level utility. Normal user and administrator
-credentials should be created through authenticated management commands so
-their identity, lifecycle, and audit records remain consistent.
+Issue certificates and keys with standard tooling (for example OpenSSL) and
+install them at the configured paths. Tracker TLS reload retains the old
+generation for in-flight connections and rolls back automatically on
+validation failure. Remote-management TLS certificate changes require process
+restart.
 
-## 2. Certificate tooling
+## 3. Authentication
 
-| Command | Purpose |
-|---|---|
-| `tls inspect --cert <path>` | Parse and display certificate details |
-| `tls verify-pair --cert <path> --key <path>` | Validate that certificate and private key match |
-| `tls generate-csr --hostname <name-or-address> --out <csr> --key-out <key>` | Generate a private key and certificate-signing request |
-| `tls generate-self-signed --hostname <name-or-address> --days <1..3650> --cert-out <cert> --key-out <key>` | Generate a bounded-lifetime test/internal certificate |
-| `tls status [--profile <name>]` | Read current tracker TLS generation/status |
-| `tls reload [--profile <name>] [--idempotency-key <key>]` | Transactionally validate and publish tracker certificate files |
-
-Generated private-key output is created as a new file and should immediately
-receive restrictive OS permissions.
-
-Tracker TLS reload retains the old generation for in-flight connections and
-rolls back automatically on validation failure. Remote-management TLS
-certificate changes require process restart.
-
-## 3. Management profiles and authentication
-
-| Command | Purpose |
-|---|---|
-| `auth login --endpoint <http[s]://host:port> --token-stdin [--profile <name>] [--ca <file>] [--profile-dir <absolute-path>]` | Verify the token with `whoami`, then save a profile |
-| `auth logout [--profile <name>] [--profile-dir <absolute-path>]` | Delete the selected profile |
-| `console [--profile <name>] [--profile-dir <absolute-path>]` | Open a persistent interactive management menu |
-
-Security behavior:
-
-- tokens are accepted only through standard input during login;
-- profile names are limited to letters, digits, `_`, and `-`;
-- a custom profile directory is selected explicitly with `--profile-dir`,
-  must be absolute, and does not require an environment variable;
-- login refuses to overwrite an existing profile;
-- custom CA paths must be absolute and are valid only with HTTPS;
-- endpoint URLs cannot contain credentials, queries, fragments, or ambiguous
-  paths;
-- the profile stores the endpoint, bearer token, and optional CA path;
-- Unix profile directories/files are created with private permissions;
-- raw loaded tokens and response buffers are wiped where practical.
-
-The default profile is named `default`. Authenticated commands use it unless
-`--profile <name>` is supplied. AppData/XDG is used unless an explicit
-`--profile-dir` accompanies the command or console session.
-
-Management commands render human-readable fields and lists by default.
-Global presentation options may appear anywhere in a command:
-
-| Option | Behavior |
-|---|---|
-| `--json` | Preserve the stable JSON API response |
-| `--plain` | Human-readable output without ANSI color |
-| `--color auto\|always\|never` | Select terminal-color behavior |
-| `--no-color` | Alias for `--color never` |
-
-Automatic color is limited to an interactive terminal and honors the standard
-`NO_COLOR` preference. Redirected output does not contain terminal control
-sequences.
+Every request except the static WebUI shell carries
+`Authorization: Bearer <64-hex administrator token>`. `GET whoami` returns the
+authenticated administrator. The WebUI keeps the token in memory for one tab;
+scripts should read it from a secret store and never place it in a URL or
+command line visible to other users.
 
 ## 4. Operational reads and lifecycle
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `health` | Process and required-service liveness |
-| `ready` | Admission readiness |
-| `status` | Bounded service, TLS, control, and capacity status |
-| `metrics [--format human\|prometheus]` | Prometheus-compatible metrics with readable comments |
-| `reload [--idempotency-key <key>]` | Rebuild and publish control state from SQLite |
-| `shutdown [--idempotency-key <key>]` | Begin bounded graceful shutdown |
+| `GET health` | Process and required-service liveness |
+| `GET ready` | Admission readiness |
+| `GET status` | Bounded service, TLS, control, and capacity status |
+| `GET metrics` | Prometheus-compatible metrics with readable comments |
+| `POST reload {}` | Rebuild and publish control state from the durable store |
+| `POST shutdown {}` | Begin bounded graceful shutdown |
 
-`--format` currently selects an accepted presentation request but both forms
-retain the same Prometheus-compatible numeric series and readable comments.
 Static JSON configuration is not reread by `reload`.
 
 All health and metrics access is authenticated and exists only in the
@@ -110,16 +59,15 @@ management API. Local and remote management expose the same resources.
 
 ## 5. Administrator management
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `admin add --name <name> [--expires <duration>]` | Create an administrator and show-once initial token; expiry applies to that token |
-| `admin list` | List administrators and state |
-| `admin enable <admin>` | Re-enable an administrator |
-| `admin disable <admin>` | Disable all access for an administrator |
-| `admin token list` | List token metadata without raw secrets |
-| `admin token issue <admin> [--label <text>] [--expires <duration>]` | Issue one show-once token |
-| `admin token revoke <token-id>` | Revoke one token |
-| `admin token rotate <token-id>` | Replace one token and show the replacement once |
+| `POST admins {"name","expires_in_seconds"?}` | Create an administrator and show-once initial token; expiry applies to that token |
+| `GET admins` | List administrators and state |
+| `POST admin-state {"name","state":"enabled"\|"disabled"}` | Re-enable or disable all access for an administrator |
+| `GET admin-tokens` | List token metadata without raw secrets |
+| `POST admin-token-issue {"admin","label"?,"expires_in_seconds"?}` | Issue one show-once token |
+| `POST admin-token-revoke {"token_id"}` | Revoke one token |
+| `POST admin-token-rotate {"token_id"}` | Replace one token and show the replacement once |
 
 Administrators are equal full administrators. Every authenticated action is
 attributed to both administrator and token. Remote requests also record a
@@ -128,28 +76,25 @@ The last enabled administrator cannot be disabled.
 
 ## 6. User lifecycle
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `user add --name <name> [--issue-http-passkey]` | Create an enabled tracker user, optionally with one HTTP passkey |
-| `user list` | List users and state |
-| `user enable <user>` | Re-enable a user |
-| `user disable <user>` | Immediately deny that user’s private access |
-| `user delete <user> --yes` | Soft-delete the user while preserving required history |
-| `user group add <user> <group>` | Add membership |
-| `user group remove <user> <group>` | Remove membership |
+| `POST users {"name","issue_http_passkey"?}` | Create an enabled tracker user, optionally with one HTTP passkey |
+| `GET users` | List users and state |
+| `POST user-state {"user","state":"enabled"\|"disabled"\|"deleted"}` | Re-enable, immediately deny private access, or soft-delete while preserving required history |
+| `POST user-groups {"user","group","action":"add"\|"remove"}` | Change membership |
 
 User identifiers accepted by management reads may be a numeric ID or display
 name where the command supports either.
 
 ## 7. Tracker passkeys
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `user passkey issue <user> --channel http\|udp` | Issue a show-once channel-specific passkey |
-| `user passkey list` | List credential IDs, user/channel, state, and expiry metadata |
-| `user passkey rotate <user> --channel http\|udp --grace <duration>` | Issue a replacement and expire old channel credentials after grace |
-| `user passkey revoke <credential-id>` | Revoke immediately |
-| `user passkey expire <credential-id> --in <duration>` | Set bounded future expiry |
+| `POST user-passkeys {"user","channel":"http"\|"udp"}` | Issue a show-once channel-specific passkey |
+| `GET user-passkeys` | List credential IDs, user/channel, state, and expiry metadata |
+| `POST user-passkey-rotate {"user","channel","grace_seconds"}` | Issue a replacement and expire old channel credentials after grace |
+| `POST user-passkey-revoke {"credential_id"}` | Revoke immediately |
+| `POST user-passkey-expire {"credential_id","expires_in_seconds"}` | Set bounded future expiry |
 
 HTTP and UDP credentials have distinct scopes. Only digests are durable. A
 token cannot be recovered after the issuance response is lost.
@@ -159,42 +104,30 @@ operators should rotate it into separate HTTP and UDP credentials.
 
 ## 8. Per-user resource policy
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `user limits show` | Show default limits |
-| `user limits show <user>` | Show one user’s effective/default and override values |
-| `user limits set --default <all limit options>` | Replace defaults |
-| `user limits set <user> <all limit options>` | Set a complete per-user override |
-| `user limits clear <user>` | Remove override and return to defaults |
+| `GET user-limits` | Show default limits |
+| `GET user-limits/users/<user>` | Show one user’s effective/default and override values |
+| `POST user-limits {"action":"set","user"?,...}` | Set defaults (no `user`) or a complete per-user override |
+| `POST user-limits {"action":"clear","user",...null}` | Remove an override and return to defaults |
 
-Set options:
-
-```text
---max-sessions <count>
---max-leech-torrents <count>
---max-seed-torrents <count>
---max-sessions-per-torrent <count>
---max-source-prefixes <count>
---requests-per-second <count>
---request-burst <count>
---minimum-announce-interval <duration>
-```
-
-Numeric limits accept `unlimited`, represented by the bounded maximum integer
-in policy state. The minimum interval requires `s`, `m`, `h`, `d`, or `w`.
+Limit fields: `max_sessions`, `max_leech_torrents`, `max_seed_torrents`,
+`max_sessions_per_torrent`, `max_source_prefixes`, `requests_per_second`,
+`request_burst`, `minimum_announce_interval_seconds`. Unlimited is the
+maximum `u32` value, `4294967295`.
 
 Limits are applied in the announce hot path from an immutable control
 generation and produce explicit low-cardinality rejection counters.
 
 ## 9. Groups
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `group add --name <name>` | Create a group |
-| `group list` | List groups |
-| `group delete <group> --yes` | Delete a group after safe membership/policy handling |
-| `user group add\|remove <user> <group>` | Change user membership |
-| `torrent group add\|remove <hash> <group>` | Change torrent authorization |
+| `POST groups {"name"}` | Create a group |
+| `GET groups` | List groups |
+| `POST group-delete {"name"}` | Delete a group after safe membership/policy handling |
+| `POST user-groups {"user","group","action"}` | Change user membership |
+| `POST torrent-groups {"info_hash","group","action"}` | Change torrent authorization |
 
 Groups provide scalable many-to-many private-torrent authorization. Group bit
 positions are safely published and can be reused only after old state can no
@@ -202,48 +135,39 @@ longer grant access.
 
 ## 10. Torrent policy and lifecycle
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `torrent add --torrent-file <path> --access public\|private\|denied` | Derive hash and size from bounded v1/v2/hybrid metainfo |
-| `torrent add --info-hash <hex> --size <bytes> --access <class>` | Register an explicit tracker hash and size |
-| `torrent personalize --torrent-file <path> --tracker-base <url> --passkey-stdin --out <path>` | Write a recipient-specific private torrent without changing its tracker hash |
-| `torrent list` | List durable torrent records |
-| `torrent show <hash-or-id>` | Show full policy/lifecycle details |
-| `torrent remove <hash-or-id>` | Soft-remove/disable a torrent |
-| `torrent access set <hash> public\|private\|denied` | Atomically change access class |
-| `torrent group add\|remove <hash> <group>` | Change private group policy |
-| `torrent multiplier set <hash> --upload <factor> --download <factor>` | Set exact accounting multipliers |
-| `torrent seed-policy set <hash> ...` | Set per-torrent seed obligation policy |
+| `POST torrents {"info_hash","size_bytes","access":"public"\|"private"\|"denied"}` | Register an explicit tracker hash and size |
+| `GET torrents` | List durable torrent records |
+| `GET torrents/<hash-or-id>` | Show full policy/lifecycle details |
+| `POST torrent-remove {"identifier"}` | Soft-remove/disable a torrent |
+| `POST torrent-access {"info_hash","access"}` | Atomically change access class |
+| `POST torrent-groups {"info_hash","group","action"}` | Change private group policy |
+| `POST torrent-multipliers {"info_hash","upload_bp","download_bp"}` | Set exact accounting multipliers |
+| `POST torrent-seed-policy {"info_hash","required_seed_seconds","minimum_ratio_bp","completion_grace_seconds","deadline_seconds","allowed_active_violations"}` | Set per-torrent seed obligation policy |
 
-Seed-policy options:
-
-```text
---minimum-seed <duration>
---minimum-ratio <factor>
---completion-grace <duration>
---deadline <duration>
---allowed-active-violations <count>
-```
+The tracker hash is the v1 SHA-1 info hash or the first 20 bytes of the v2
+SHA-256 info hash, as 40 hexadecimal characters.
 
 Access transitions evict incompatible live peer/session state before the new
 generation becomes visible. Historical accounting is preserved.
 
 ## 11. Accounting queries and correction
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `accounting user <user>` | User totals, exact ratio, policy, and history summary |
-| `accounting torrent <torrent>` | Torrent totals |
-| `accounting user-torrent <user> <torrent>` | One user/torrent aggregate |
-| `accounting sessions` | Bounded recent/current session history |
-| `accounting snatches` | Bounded completion and obligation records |
-| `accounting reconcile --dry-run` | Verify derived accounting consistency without writes |
-| `accounting adjust <user> [--torrent <torrent>] [--upload-credit <signed-bytes>] [--download-charge <signed-bytes>] --reason <text>` | Audited manual correction |
+| `GET accounting/users/<user>` | User totals, exact ratio, policy, and history summary |
+| `GET accounting/torrents/<torrent>` | Torrent totals |
+| `GET accounting/user-torrents/<user>/<torrent>` | One user/torrent aggregate |
+| `GET accounting/sessions` | Bounded recent/current session history |
+| `GET accounting/snatches` | Bounded completion and obligation records |
+| `GET accounting/reconcile` | Verify derived accounting consistency without writes |
+| `POST accounting/adjust {"user","torrent"?,"upload_credit_delta","download_charge_delta","reason"}` | Audited manual correction (signed byte deltas) |
 
 Accounting features:
 
 - bounded per-worker observation reservation;
-- off-hot-path SQLite batching;
+- off-hot-path batched store writes;
 - monotonic counter-delta reduction;
 - client counter reset handling;
 - completion deduplication;
@@ -251,7 +175,7 @@ Accounting features:
 - seed-time accumulation;
 - durable sessions and snatches;
 - history-key fingerprinting;
-- WAL checkpoint policy;
+- periodic durable sync policy;
 - crash recovery and idempotent observation reduction;
 - fail-closed behavior when a required private observation cannot be retained.
 
@@ -260,49 +184,21 @@ correction.
 
 ## 12. Ratio enforcement
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `ratio policy show` | Show global policy |
-| `ratio policy show --user <user>` | Show one user’s effective policy |
-| `ratio policy set [--user <user>] ...` | Set global or per-user policy |
-
-Required options:
-
-```text
---minimum <factor>
---download-grace <bytes>
---account-age-grace <duration>
---maximum-hit-and-runs <count>
-```
-
-Restriction choice:
-
-```text
---restriction <duration>
-```
-
-or:
-
-```text
---until-recovered
-```
-
-Optional:
-
-```text
---seed-only-recovery <true|false>
-```
+| `GET ratio-policy` | Show global policy |
+| `GET ratio-policy/users/<user>` | Show one user’s effective policy |
+| `POST ratio-policy {"user"?,"minimum_ratio_bp","download_grace_bytes","account_age_grace_seconds","maximum_hit_and_runs","restriction_seconds","seed_only_recovery"}` | Set global or per-user policy; `restriction_seconds: null` restricts until recovered |
 
 Enforcement is evaluated incrementally. It can restrict leeching while
 allowing recovery behavior and stopped/cleanup state transitions.
 
 ## 13. Hit-and-run obligations
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `hit-and-run list` | List open, missed, satisfied, waived, and reset obligations |
-| `hit-and-run waive <snatch-id> --reason <text>` | Audited waiver |
-| `hit-and-run reset <snatch-id> --reason <text>` | Audited reset/re-evaluation |
+| `GET accounting/snatches` | List open, missed, satisfied, waived, and reset obligations |
+| `POST hit-and-run {"snatch_id","action":"waive"\|"reset","reason"}` | Audited waiver or reset/re-evaluation |
 
 Obligations are created from completion plus the torrent seed policy. Minimum
 seed time, minimum ratio, grace, deadline, and allowed simultaneous violations
@@ -310,54 +206,27 @@ are evaluated without blocking announce workers on database I/O.
 
 ## 14. Bonus points
 
-| Command | Purpose |
+| Request | Purpose |
 |---|---|
-| `bonus show <user>` | Show point balance and bonus history summary |
-| `bonus grant <user> <points> --reason <text>` | Audited manual grant |
-| `bonus deduct <user> <points> --reason <text>` | Audited manual deduction |
-| `bonus redeem <user> <points> --upload-credit <bytes> --reason <text>` | Convert points into upload credit |
-| `bonus policy show` | Show accrual/redemption policy |
-| `bonus policy set ...` | Replace bonus policy |
+| `GET bonus/users/<user>` | Show point balance and bonus history summary |
+| `POST bonus {"user","action":"grant"\|"deduct","micropoints","upload_credit_bytes":null,"reason"}` | Audited manual grant or deduction |
+| `POST bonus {"user","action":"redeem","micropoints","upload_credit_bytes","reason"}` | Convert points into upload credit |
+| `GET bonus-policy` | Show accrual/redemption policy |
+| `POST bonus-policy {...}` | Replace bonus policy |
 
-Required policy options:
-
-```text
---enabled <true|false>
---points-per-seed-hour <points>
---maximum-credited-torrents <count>
---minimum-seed <duration>
---balance-cap <points>
-```
-
-Optional automatic redemption requires all three:
-
-```text
---automatic-threshold <points>
---automatic-redeem <points>
---automatic-upload-credit <bytes>
-```
-
-Points use exact integer micropoints internally; the CLI accepts up to six
-decimal places.
+Policy fields: `enabled`, `micropoints_per_seed_hour`,
+`maximum_credited_torrents`, `minimum_seed_seconds`, `balance_cap_micropoints`.
+Optional automatic redemption requires all three of
+`automatic_threshold_micropoints`, `automatic_redemption_micropoints` and
+`automatic_upload_credit_bytes` (otherwise all `null`).
 
 ## 15. Bans
 
-Create exactly one subject per command:
-
-```text
-ban add --user <name> --reason <text> [--expires <duration>]
-ban add --ip <address-or-prefix> --reason <text> [--expires <duration>]
-ban add --credential <id> --reason <text> [--expires <duration>]
-ban add --torrent <hash> --reason <text> [--expires <duration>]
-ban add --client-prefix <bytes> --reason <text> [--expires <duration>]
-```
-
-Other commands:
-
-```text
-ban list
-ban remove <ban-id>
-```
+| Request | Purpose |
+|---|---|
+| `POST bans {"subject_type","subject","reason","expires_in_seconds"?}` | Ban one subject; `subject_type` is `user`, `ip`, `prefix`, `credential`, `torrent` or `client` |
+| `GET bans` | List bans |
+| `POST ban-remove {"ban_id"}` | Remove a ban |
 
 IPv4 and IPv6 single addresses and prefixes are canonicalized. Expired bans
 fall out of published policy. Torrent bans prevent unsafe public full-scrape
@@ -365,15 +234,11 @@ enumeration.
 
 ## 16. Client rules
 
-```text
-client-rule add --allow|--deny|--warn \
-  [--peer-prefix <bytes>] \
-  [--user-agent <pattern>] \
-  --reason <text> [--expires <duration>]
-
-client-rule list
-client-rule remove <rule-id>
-```
+| Request | Purpose |
+|---|---|
+| `POST client-rules {"action":"allow"\|"deny"\|"warn","peer_id_prefix"?,"user_agent_pattern"?,"reason","expires_in_seconds"?}` | Add a rule |
+| `GET client-rules` | List rules |
+| `POST client-rule-remove {"rule_id"}` | Remove a rule |
 
 A rule must contain a peer-ID prefix, User-Agent pattern, or both.
 
@@ -386,20 +251,11 @@ UDP has peer ID but no HTTP User-Agent; HTTP may supply both.
 
 ## 17. Anomaly evidence policy
 
-Global deterministic thresholds:
-
-```text
-anomaly policy show
-
-anomaly policy set \
-  --maximum-upload-bytes-per-second <bytes> \
-  --maximum-download-bytes-per-second <bytes> \
-  --large-baseline-bytes <bytes> \
-  --identity-window <duration> \
-  --maximum-keys-per-peer <count> \
-  --maximum-sources-per-credential <count> \
-  --retention <duration>
-```
+Global deterministic thresholds are read with `GET anomaly-policy` and
+replaced with `POST anomaly-policy` using the fields
+`maximum_upload_bytes_per_second`, `maximum_download_bytes_per_second`,
+`large_baseline_bytes`, `identity_window_seconds`, `maximum_keys_per_peer`,
+`maximum_sources_per_credential` and `retention_seconds`.
 
 The policy detects bounded forms of:
 
@@ -414,47 +270,23 @@ The policy detects bounded forms of:
 - warned client claims;
 - optional endpoint unreachability.
 
-Evidence can be inspected and transitioned:
-
-```text
-anomaly list
-anomaly show <id>
-anomaly review <id> --reason <text>
-anomaly resolve <id> --reason <text>
-anomaly dismiss <id> --reason <text>
-```
+Evidence is listed with `GET anomalies`, shown with `GET anomalies/<id>` and
+transitioned with `POST anomalies {"id","action":"review"|"resolve"|"dismiss","reason"}`.
 
 Transitions and reasons are durable and audited.
 
 ## 18. Heuristic response policy
 
-The heuristic layer is disabled until explicitly configured:
+The heuristic layer is disabled until explicitly configured with
+`POST heuristic-policy` (read with `GET heuristic-policy`). Fields: `enabled`,
+`decay_interval_seconds`, `decay_points`, `maximum_score`, `warn_threshold`,
+`throttle_threshold`, `hold_credit_threshold`, `quarantine_threshold`,
+`restrict_leech_threshold`, `response_duration_seconds`,
+`throttle_requests_per_second`, `throttle_request_burst` and
+`throttle_minimum_interval_seconds`.
 
-```text
-anomaly heuristic show
-
-anomaly heuristic set \
-  --enabled <bool> \
-  --decay-interval <duration> \
-  --decay-points <points> \
-  --maximum-score <points> \
-  --warn-threshold <points> \
-  --throttle-threshold <points> \
-  --hold-credit-threshold <points> \
-  --quarantine-threshold <points> \
-  --restrict-leech-threshold <points> \
-  --response-duration <duration> \
-  --throttle-rate <requests-per-second> \
-  --throttle-burst <count> \
-  --throttle-minimum-interval <duration>
-```
-
-Per-kind scoring:
-
-```text
-anomaly kind set <kind> \
-  --enabled <bool> --points <points> --cap <points>
-```
+Per-kind scoring uses
+`POST anomaly-kind-policy {"kind","enabled","points","contribution_cap"}`.
 
 Known kinds:
 
@@ -485,13 +317,8 @@ Responses progress through observe, warn, throttle, hold credit, quarantine new
 endpoints, and restrict leeching. Contributions decay and are capped per kind
 so one repeating evidence record cannot grow without bound.
 
-Held credits:
-
-```text
-anomaly held-credit list
-anomaly held-credit restore <id> --reason <text>
-```
-
+Held credits are listed with `GET held-credits` and restored with
+`POST held-credits/restore {"id","reason"}`.
 Restoration creates an audited accounting adjustment rather than mutating
 history.
 
@@ -516,10 +343,7 @@ automatic ban signal.
 
 ## 20. Dynamic settings
 
-```text
-settings get
-settings set <key> <value>
-```
+`GET settings` lists records; `POST settings {"key","value"}` sets one.
 
 Settings are versioned UTF-8 key/value records published in the immutable
 control snapshot and audited on mutation. Keys may use lowercase letters,
@@ -528,13 +352,11 @@ reserved `control.generation`. Values are bounded non-empty printable UTF-8.
 
 Settings are a durable extension/configuration namespace. Dedicated behavior
 such as ratio, bonus, limits, and anomaly policy should be managed through its
-typed command rather than inventing an unrelated setting key.
+typed route rather than inventing an unrelated setting key.
 
 ## 21. Audit
 
-```text
-audit list
-```
+`GET audit` returns events newest first.
 
 The bounded newest-first response includes:
 
@@ -551,8 +373,9 @@ private keys are not included.
 
 ## 22. Idempotency and transactions
 
-Every management mutation requires an idempotency key. The CLI generates a
-cryptographically random key when the operator does not supply one.
+Every management mutation requires an `Idempotency-Key` header (428 when
+missing). The WebUI generates a random key per confirmed change and keeps it
+for retries.
 
 Supplying the same key with the same authenticated administrator and request:
 
@@ -567,7 +390,7 @@ Control mutations:
 
 1. authenticate the administrator token;
 2. validate the complete bounded request;
-3. execute one SQLite transaction;
+3. execute one store transaction;
 4. append audit and idempotency state;
 5. commit;
 6. build and publish a complete immutable control generation.
@@ -577,7 +400,7 @@ known-stale private policy.
 
 ## 23. Management API behavior
 
-The CLI uses the versioned `/admin/v1/*` HTTP/JSON API.
+The WebUI and automation use the versioned `/admin/v1/*` HTTP/JSON API.
 
 Properties:
 
@@ -591,8 +414,9 @@ Properties:
 - fixed management workers and no unbounded request queue;
 - oversized or slow requests fail without consuming unlimited memory.
 
-The CLI is the supported operator interface and handles authentication,
-escaping, TLS verification, idempotency, and bounded response parsing.
+The WebUI is the supported interactive operator interface. Automation
+clients must handle authentication, TLS verification, idempotency, and
+bounded response parsing themselves.
 
 ## 24. Metrics and observability
 
@@ -622,18 +446,18 @@ per-passkey, or per-torrent labels.
 
 ## 25. Storage and durability
 
-SQLite capabilities:
+libmdbx store capabilities (see [Storage](storage.md)):
 
-- strict schema with transactional numbered migrations;
-- integrity checking;
-- write-ahead logging;
-- bounded busy timeout;
+- typed tables with explicit uniqueness, check and cascade rules;
+- a format record with migrate-on-open and fail-closed newer formats;
+- integrity checking of every row and index;
+- copy-on-write MVCC: durable commits, no recovery step after a crash;
+- a bounded writer wait for the accounting pipeline;
 - bounded accounting batches;
-- byte/time-triggered WAL checkpoints;
-- online SQLite backup creation and verification;
+- online, compacted backup creation and verification;
 - durable control, accounting, audit, enforcement, and idempotency state;
 - crash-safe observation identifiers and reduction;
-- no SQLite access from tracker announce workers.
+- no storage access from tracker announce workers.
 
 Live swarms, sessions, and endpoints are intentionally not persisted. Clients
 repopulate them through normal announce after restart.

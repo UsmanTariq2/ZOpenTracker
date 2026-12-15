@@ -10,6 +10,6 @@ zopentracker import-v1 \
   --dry-run
 ```
 
-They are not ZOpenTracker runtime configuration. ZOpenTracker 0.2 uses SQLite-backed
+They are not ZOpenTracker runtime configuration. ZOpenTracker 0.2 uses store-backed
 management state and does not load policy or credential JSON files while
 serving.

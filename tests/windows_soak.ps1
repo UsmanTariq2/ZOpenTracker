@@ -13,7 +13,7 @@ if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
 }
 $ProjectRoot = [System.IO.Path]::GetFullPath($ProjectRoot)
 if ([string]::IsNullOrWhiteSpace($Executable)) {
-    $Executable = Join-Path $ProjectRoot "zig-out\bin\zopentracker.exe"
+    $Executable = Join-Path $ProjectRoot "zig-out\bin\zopentracker-test-driver.exe"
 }
 if ([string]::IsNullOrWhiteSpace($LoadGenerator)) {
     $LoadGenerator = Join-Path $ProjectRoot "zig-out\bin\zopentracker-loadgen.exe"

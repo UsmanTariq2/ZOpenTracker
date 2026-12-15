@@ -6,6 +6,7 @@ pub const Options = struct {
     data_dir: []const u8,
     admin_name: []const u8 = "admin",
     plaintext: bool = false,
+    local_only: bool = false,
 };
 
 pub const Result = struct {
@@ -44,13 +45,14 @@ pub fn initialize(
         &.{ options.data_dir, "zopentracker.db" },
     );
     defer allocator.free(database_path);
-    const config_path = try std.fs.path.join(
+    const output_config = try std.fs.path.join(
         allocator,
         &.{ options.data_dir, "zopentracker.json" },
     );
-    defer allocator.free(config_path);
+    defer allocator.free(output_config);
 
-    const generated = try policy.generatePasskey(io);
+    var generated = try policy.generatePasskey(io);
+    defer std.crypto.secureZero(u8, &generated.token);
     const digest = try policy.decodeHex(32, &generated.digest);
 
     var store = try control_store.ControlStore.initialize(
@@ -68,8 +70,8 @@ pub fn initialize(
     try store.integrityCheck(allocator);
 
     try cwd.writeFile(io, .{
-        .sub_path = config_path,
-        .data = if (options.plaintext) plaintext_config else tls_config,
+        .sub_path = output_config,
+        .data = if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
         .flags = .{ .exclusive = true },
     });
     return .{
@@ -269,14 +271,14 @@ test "initialization creates TLS-default database and rejects reuse" {
         path,
     ));
 
-    const config_path = try std.fs.path.join(
+    const output_config = try std.fs.path.join(
         std.testing.allocator,
         &.{ path, "zopentracker.json" },
     );
-    defer std.testing.allocator.free(config_path);
+    defer std.testing.allocator.free(output_config);
     const config = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
-        config_path,
+        output_config,
         std.testing.allocator,
         .limited(64 * 1024),
     );
@@ -325,14 +327,14 @@ test "explicit plaintext initialization never pretends to be TLS" {
         .{ .data_dir = path, .plaintext = true },
         1234,
     );
-    const config_path = try std.fs.path.join(
+    const output_config = try std.fs.path.join(
         std.testing.allocator,
         &.{ path, "zopentracker.json" },
     );
-    defer std.testing.allocator.free(config_path);
+    defer std.testing.allocator.free(output_config);
     const config = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
-        config_path,
+        output_config,
         std.testing.allocator,
         .limited(64 * 1024),
     );
@@ -392,4 +394,139 @@ test "bootstrap backup is verified and never overwrites" {
             output,
         ),
     );
+}
+
+fn formatCertificateTime(seconds: u64) ![15:0]u8 {
+    const epoch = std.time.epoch.EpochSeconds{ .secs = seconds };
+    const year_day = epoch.getEpochDay().calculateYearDay();
+    if (year_day.year > 9999) return error.InvalidCertificateTime;
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = epoch.getDaySeconds();
+    var result: [15:0]u8 = @splat(0);
+    const formatted = try std.fmt.bufPrint(
+        result[0..14],
+        "{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}",
+        .{
+            year_day.year,
+            month_day.month.numeric(),
+            @as(u8, month_day.day_index) + 1,
+            day_seconds.getHoursIntoDay(),
+            day_seconds.getMinutesIntoHour(),
+            day_seconds.getSecondsIntoMinute(),
+        },
+    );
+    if (formatted.len != 14) return error.InvalidCertificateTime;
+    return result;
+}
+
+fn privateKeyPermissions() std.Io.File.Permissions {
+    if (comptime @import("builtin").os.tag == .windows)
+        return .default_file;
+    return std.Io.File.Permissions.fromMode(0o600);
+}
+
+fn writeGeneratedPair(
+    io: std.Io,
+    public_path: []const u8,
+    public_bytes: []const u8,
+    private_path: []const u8,
+    private_bytes: []const u8,
+) !void {
+    if (std.mem.eql(u8, public_path, private_path))
+        return error.OutputPathsMustDiffer;
+    const cwd = std.Io.Dir.cwd();
+    var private_atomic = try cwd.createFileAtomic(io, private_path, .{
+        .permissions = privateKeyPermissions(),
+    });
+    defer private_atomic.deinit(io);
+    var public_atomic = try cwd.createFileAtomic(io, public_path, .{});
+    defer public_atomic.deinit(io);
+
+    try private_atomic.file.writeStreamingAll(io, private_bytes);
+    try private_atomic.file.sync(io);
+    try public_atomic.file.writeStreamingAll(io, public_bytes);
+    try public_atomic.file.sync(io);
+
+    try private_atomic.link(io);
+    public_atomic.link(io) catch |err| {
+        cwd.deleteFile(io, private_path) catch {};
+        return err;
+    };
+}
+
+const staging = ".tracker-data.initializing";
+pub const config_path = "tracker-data/zopentracker.json";
+const local_config =
+    \\{
+    \\  "version": 2,
+    \\  "data": {"database_file": "zopentracker.db"},
+    \\  "network": {"mode": "ipv6_only", "bind": "::1"},
+    \\  "tracker": {"auto_register_public": false},
+    \\  "tracker_tcp": {"transport": "tls", "tls": {
+    \\    "certificate_chain_file": "tls/tracker-chain.pem",
+    \\    "private_key_file": "tls/tracker-key.pem"
+    \\  }},
+    \\  "private": {"enabled": false},
+    \\  "admin": {"enabled": true, "bind": "::1", "port": 9090},
+    \\  "management": {"remote_enabled": false},
+    \\  "accounting": {"enabled": true, "history_key_file": "accounting-history.key"}
+    \\}
+;
+
+/// Create only an entirely new workspace. An incomplete existing workspace
+/// must be recovered by the operator. Never replace it or reissue credentials.
+pub fn ensureLocal(io: std.Io, allocator: std.mem.Allocator) !bool {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, "tracker-data", .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind != .directory) return error.InvalidDataDirectory;
+        return false;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    if (comptime @import("builtin").os.tag == .windows) {
+        try createPrivateWindowsDirectory();
+    } else {
+        try cwd.createDir(io, staging, .fromMode(0o700));
+    }
+    // Only the process that created this directory can populate or clean it.
+    errdefer cwd.deleteTree(io, staging) catch {};
+    const seconds = std.Io.Clock.real.now(io).toSeconds();
+    if (seconds < 0) return error.InvalidCertificateTime;
+    var result = try initialize(io, allocator, .{ .data_dir = staging, .local_only = true }, seconds);
+    defer std.crypto.secureZero(u8, &result.credential.token);
+    const now: u64 = @intCast(seconds);
+    const start = try formatCertificateTime(now -| 60);
+    const end = try formatCertificateTime(now + 365 * std.time.s_per_day);
+    const tls = @import("../tls/mbedtls.zig");
+    var cert: [8192]u8 = undefined;
+    var key: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key);
+    var diagnostic: [tls.error_buffer_length]u8 = @splat(0);
+    const pair = try tls.generateSelfSigned(allocator, "localhost", &start, &end, &cert, &key, &diagnostic);
+    try writeGeneratedPair(io, staging ++ "/tls/tracker-chain.pem", pair.certificate, staging ++ "/tls/tracker-key.pem", pair.private_key);
+    try cwd.writeFile(io, .{
+        .sub_path = staging ++ "/initial-admin.token",
+        .data = &result.credential.token,
+        .flags = .{ .exclusive = true, .permissions = privateKeyPermissions() },
+    });
+    try cwd.renamePreserve(staging, cwd, "tracker-data", io);
+    return true;
+}
+
+fn createPrivateWindowsDirectory() !void {
+    const win = struct {
+        const Attributes = extern struct { size: u32, descriptor: ?*anyopaque, inherit: i32 };
+        extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) i32;
+        extern "kernel32" fn LocalFree(?*anyopaque) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn CreateDirectoryW([*:0]const u16, *const Attributes) callconv(.winapi) i32;
+    };
+    // Protected DACL. Only the owner and SYSTEM inherit access to the files.
+    const sddl = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    var attrs = win.Attributes{ .size = @sizeOf(win.Attributes), .descriptor = null, .inherit = 0 };
+    if (win.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, &attrs.descriptor, null) == 0)
+        return error.CannotProtectDataDirectory;
+    defer _ = win.LocalFree(attrs.descriptor);
+    if (win.CreateDirectoryW(std.unicode.utf8ToUtf16LeStringLiteral(staging), &attrs) == 0)
+        return error.CannotCreateDataDirectory;
 }

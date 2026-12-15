@@ -27,7 +27,9 @@ and bundles Preact components into the embedded browser asset.
 (cd webui && bun install --frozen-lockfile --ignore-scripts && bun run test && bun run build)
 zig build
 python3 -B tests/web_ui.py --executable zig-out/bin/zopentracker
-python3 -B tests/posix_remote_management.py --executable zig-out/bin/zopentracker
+zig build install-test-driver
+python3 -B tests/posix_remote_management.py --executable zig-out/bin/zopentracker-test-driver
+python3 -B tests/management_operations.py --executable zig-out/bin/zopentracker-test-driver
 ```
 
 The [client unit tests](../webui/client.test.ts) run under Node with native
@@ -36,10 +38,15 @@ authentication expiry, cancellation, retries, secret replay and form bounds.
 The build runs strict type checking before bundling.
 
 The first Python test creates a temporary deployment and checks static assets,
-local and TLS listener isolation, API access, IPv6 CLI login, all list resources,
+local and TLS listener isolation, API access, IPv6 token login, all list resources,
 mutations, retries, and continuation across a large escaped response. It tests
 HTTP responses directly by default. The second Python test exercises the TLS management transport, including certificate validation,
-revocation, overload and shutdown.
+revocation, overload and shutdown. The third drives every management operation
+(administrators and tokens, idempotency, users, passkeys, limits, torrents and
+their policies, accounting, bonus, ratio, client rules, bans, audit, reload,
+shutdown). The fixture harness only bootstraps data directories and writes
+test certificates; it never talks to a running tracker. The Windows scripts
+call the same routes through `tests/ManagementApi.ps1`.
 
 To include a browser run, set `ZOT_BROWSER` to a Chromium-family executable.
 The harness launches [the TypeScript browser test](../webui/browser.test.ts)
@@ -125,7 +132,7 @@ a short page.
 
 For example, `GET /admin/v1/users?limit=25` can return
 `"next_cursor":"42"`. Continue with `GET /admin/v1/users?limit=25&cursor=42`.
-SQLite uses an exclusive key boundary and fetches at most one extra row.
+The store resumes after an exclusive key boundary and reads at most one extra row.
 Each request sees current state. A traversal can span multiple database versions.
 A new audit event inserted ahead of the cursor appears on a fresh first page.
 
@@ -166,8 +173,8 @@ write so it can reuse the key and exact JSON bytes. A successful retry of
 an issuance may return only the credential ID. The editor then reports that
 the original secret is unavailable.
 
-The console covers the common mutations above. The CLI and authenticated API
-also support administrative token rotation, enforcement changes, accounting
+The console covers the common mutations above. The authenticated API
+also supports administrative token rotation, enforcement changes, accounting
 adjustments, TLS reload and shutdown. See [the administrator guide](administrator-guide.md)
 and [the request dispatcher](../src/server.zig) for the complete current
 operation set. For authorization failures expect HTTP 401 and
@@ -191,7 +198,7 @@ from any in-process tracker instances.
 | Identity and queries | [Service](../src/management/service.zig), `authenticate` and `listPage` | Authenticate before dispatch. Bind query parameters, redact secrets and finish each bounded response before releasing the service gate. |
 | Mutations | [Server handlers](../src/server.zig) and [service transactions](../src/management/service.zig) | Check the body, idempotency key and authenticated principal. Persist the change, audit record and sanitized replay result together for transactional management writes. |
 | Runtime policy | [Control cache](../src/control/cache.zig), `Snapshot.build`, and `Server.publishControlState` | Publish a complete generation to the tracker. On publication failure mark the control plane unready and block private disclosure until recovery. |
-| Client presentation | [CLI client](../src/management/client.zig) and [browser](../webui/main.tsx) | Keep credentials out of request paths. Do not let response rendering decide authorization or commit state. |
+| Client presentation | [Browser](../webui/main.tsx) and [test client](../tests/management_api.py) | Keep credentials out of request paths. Do not let response rendering decide authorization or commit state. |
 
 The service mutex serializes control database work. Additional network workers
 can make concurrent progress on handshakes and sockets, while SQL and snapshot
@@ -274,7 +281,7 @@ service query with a deterministic indexed key and the same continuation
 contract. Register it in `Service.listPage` and test the loopback and TLS
 transports with invalid cursors, exact page boundaries and insertions between
 pages. Update the route table in this guide. Add the matching response key
-and view in the browser and ensure the CLI has an explicit traversal strategy.
+and view in the browser and cover the route in `tests/management_operations.py`.
 
 For a new write, specify required body fields, units, bounds, replay behavior
 and errors before implementing the handler. Include a transaction rollback

@@ -12,6 +12,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from management_api import Client, Endpoint
+
 
 def free_ipv6_port() -> int:
     with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
@@ -19,37 +21,20 @@ def free_ipv6_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def run_cli(
-    executable: Path,
-    arguments: list[str],
-    environment: dict[str, str],
-    *,
-    token: str | None = None,
-    expect_success: bool | None = True,
-) -> subprocess.CompletedProcess[str]:
+def run_fixture(executable: Path, arguments: list[str]) -> str:
+    """Offline fixture work only (bootstrap, certificates)."""
     result = subprocess.run(
-        [str(executable), *arguments, "--json"],
-        input=None if token is None else token + "\n",
+        [str(executable), *arguments],
         text=True,
         capture_output=True,
-        env=environment,
         timeout=15,
         check=False,
     )
-    if expect_success is True and result.returncode != 0:
+    if result.returncode != 0:
         raise AssertionError(
-            f"CLI failed ({' '.join(arguments)}): "
+            f"fixture failed ({' '.join(arguments)}): "
             f"{result.stdout}\n{result.stderr}"
         )
-    if expect_success is False and result.returncode == 0:
-        raise AssertionError(
-            f"CLI unexpectedly succeeded ({' '.join(arguments)}): "
-            f"{result.stdout}"
-        )
-    return result
-
-
-def cli_output(result: subprocess.CompletedProcess[str]) -> str:
     return result.stdout + result.stderr
 
 
@@ -139,15 +124,12 @@ def main() -> None:
     ) as temporary:
         root = Path(temporary)
         data = root / "data"
-        profiles = root / "profiles"
         certificate = root / "management-chain.pem"
         private_key = root / "management-key.pem"
         wrong_certificate = root / "wrong-chain.pem"
         wrong_key = root / "wrong-key.pem"
-        environment = os.environ.copy()
-        environment["XDG_CONFIG_HOME"] = str(profiles)
 
-        initialized = run_cli(
+        initialized = run_fixture(
             executable,
             [
                 "init",
@@ -157,16 +139,15 @@ def main() -> None:
                 "remote-primary",
                 "--plaintext",
             ],
-            environment,
         )
         token_match = re.search(
             r"admin token \(show once\): ([0-9a-f]{64})",
-            cli_output(initialized),
+            initialized,
         )
         if token_match is None:
             raise AssertionError("bootstrap omitted administrator token")
         primary_token = token_match.group(1)
-        run_cli(
+        run_fixture(
             executable,
             [
                 "tls",
@@ -180,9 +161,8 @@ def main() -> None:
                 "--key-out",
                 str(private_key),
             ],
-            environment,
         )
-        run_cli(
+        run_fixture(
             executable,
             [
                 "tls",
@@ -196,7 +176,6 @@ def main() -> None:
                 "--key-out",
                 str(wrong_key),
             ],
-            environment,
         )
 
         ports: set[int] = set()
@@ -253,7 +232,6 @@ def main() -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=environment,
         )
         try:
             for _ in range(80):
@@ -289,22 +267,12 @@ def main() -> None:
                 certificate,
             )[0] == 404
 
-            endpoint = f"https://localhost:{management_port}"
-            local_endpoint = f"http://[::1]:{admin_port}"
-            run_cli(
-                executable,
-                [
-                    "auth",
-                    "login",
-                    "--endpoint",
-                    local_endpoint,
-                    "--token-stdin",
-                    "--profile",
-                    "local-primary",
-                ],
-                environment,
-                token=primary_token,
+            local = Client(Endpoint("::1", admin_port), primary_token)
+            remote = Client(
+                Endpoint("::1", management_port, ca_file=certificate),
+                primary_token,
             )
+            local.get("whoami")
             slow_clients: list[socket.socket] = []
             try:
                 for _ in range(2):
@@ -316,12 +284,7 @@ def main() -> None:
                     client.connect(("::1", management_port))
                     slow_clients.append(client)
                 time.sleep(0.25)
-                saturated = run_cli(
-                    executable,
-                    ["metrics", "--profile", "local-primary"],
-                    environment,
-                )
-                saturated_text = cli_output(saturated)
+                saturated_text = local.get("metrics").text
                 if (
                     metric_value(
                         saturated_text,
@@ -337,11 +300,7 @@ def main() -> None:
                     raise AssertionError(
                         "slow TLS clients did not occupy the bounded workers"
                     )
-                run_cli(
-                    executable,
-                    ["health", "--profile", "local-primary"],
-                    environment,
-                )
+                local.get("health")
             finally:
                 for client in slow_clients:
                     client.close()
@@ -365,13 +324,7 @@ def main() -> None:
                         plain.close()
                         raise
                 time.sleep(0.1)
-                held_metrics = cli_output(
-                    run_cli(
-                        executable,
-                        ["metrics", "--profile", "local-primary"],
-                        environment,
-                    )
-                )
+                held_metrics = local.get("metrics").text
                 if (
                     metric_value(
                         held_metrics,
@@ -400,13 +353,7 @@ def main() -> None:
                     raise AssertionError(
                         "management accepted a connection above capacity"
                     )
-                capacity_metrics = cli_output(
-                    run_cli(
-                        executable,
-                        ["metrics", "--profile", "local-primary"],
-                        environment,
-                    )
-                )
+                capacity_metrics = local.get("metrics").text
                 if (
                     metric_value(
                         capacity_metrics,
@@ -453,35 +400,11 @@ def main() -> None:
             if plaintext_response.startswith(b"HTTP/"):
                 raise AssertionError("remote listener accepted plaintext")
 
-            run_cli(
-                executable,
-                [
-                    "auth",
-                    "login",
-                    "--endpoint",
-                    endpoint,
-                    "--ca",
-                    str(certificate),
-                    "--token-stdin",
-                    "--profile",
-                    "remote-primary",
-                ],
-                environment,
-                token=primary_token,
-            )
-            run_cli(
-                executable,
-                ["health", "--profile", "remote-primary"],
-                environment,
-            )
-            metrics = run_cli(
-                executable,
-                ["metrics", "--profile", "remote-primary"],
-                environment,
-            )
-            if "zopentracker_uptime_seconds" not in cli_output(metrics):
+            remote.get("whoami")
+            remote.get("health")
+            metrics_text = remote.get("metrics").text
+            if "zopentracker_uptime_seconds" not in metrics_text:
                 raise AssertionError("remote metrics unavailable")
-            metrics_text = cli_output(metrics)
             expected_capacity = {
                 "zopentracker_management_remote_enabled": 1,
                 "zopentracker_management_workers": 2,
@@ -501,112 +424,44 @@ def main() -> None:
             ):
                 if metric_value(metrics_text, name) < 1:
                     raise AssertionError(f"{name} did not observe live traffic")
-            run_cli(
-                executable,
-                [
-                    "reload",
-                    "--profile",
-                    "remote-primary",
-                    "--idempotency-key",
-                    "posix-service-reload",
-                ],
-                environment,
-            )
-            run_cli(
-                executable,
-                [
-                    "reload",
-                    "--profile",
-                    "remote-primary",
-                    "--idempotency-key",
-                    "posix-service-reload",
-                ],
-                environment,
-            )
+            first_reload = remote.post("reload", {}, "posix-service-reload")
+            replayed_reload = remote.post("reload", {}, "posix-service-reload")
+            if first_reload.body != replayed_reload.body:
+                raise AssertionError("idempotent reload replay diverged")
 
-            created = run_cli(
-                executable,
-                [
-                    "admin",
-                    "add",
-                    "--name",
-                    "remote-secondary",
-                    "--expires",
-                    "1h",
-                    "--profile",
-                    "remote-primary",
-                    "--idempotency-key",
-                    "posix-admin-add",
-                ],
-                environment,
+            created = remote.post(
+                "admins",
+                {"name": "remote-secondary", "expires_in_seconds": 3600},
+                "posix-admin-add",
             )
             secondary_match = re.search(
                 r'"token":\{"id":([0-9]+),"value":"([0-9a-f]{64})"',
-                cli_output(created),
+                created.text,
             )
             if secondary_match is None:
                 raise AssertionError("secondary token omitted")
-            secondary_token_id = secondary_match.group(1)
-            secondary_token = secondary_match.group(2)
-            run_cli(
-                executable,
-                [
-                    "auth",
-                    "login",
-                    "--endpoint",
-                    endpoint,
-                    "--ca",
-                    str(certificate),
-                    "--token-stdin",
-                    "--profile",
-                    "remote-secondary",
-                ],
-                environment,
-                token=secondary_token,
+            secondary_token_id = int(secondary_match.group(1))
+            secondary = Client(remote.endpoint, secondary_match.group(2))
+            secondary.get("whoami")
+            secondary.get("health")
+            remote.post(
+                "admin-token-revoke",
+                {"token_id": secondary_token_id},
+                "posix-token-revoke",
             )
-            run_cli(
-                executable,
-                ["health", "--profile", "remote-secondary"],
-                environment,
-            )
-            run_cli(
-                executable,
-                [
-                    "admin",
-                    "token",
-                    "revoke",
-                    secondary_token_id,
-                    "--profile",
-                    "remote-primary",
-                    "--idempotency-key",
-                    "posix-token-revoke",
-                ],
-                environment,
-            )
-            run_cli(
-                executable,
-                ["health", "--profile", "remote-secondary"],
-                environment,
-                expect_success=False,
-            )
-            audit = run_cli(
-                executable,
-                ["audit", "list", "--profile", "remote-primary"],
-                environment,
-            )
+            secondary.get("health", expect=401)
+            audit = remote.get("audit")
             if re.search(
                 r'"remote_source_fingerprint":"[0-9a-f]{32}"',
-                cli_output(audit),
+                audit.text,
             ) is None:
                 raise AssertionError("remote audit fingerprint omitted")
 
             def principal_request(_: int) -> int:
-                return run_cli(
-                    executable,
-                    ["health", "--profile", "remote-primary"],
-                    environment,
-                    expect_success=None,
-                ).returncode
+                try:
+                    return remote.raw("GET", "health").status
+                except (OSError, ssl.SSLError):
+                    return 0
 
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=2
@@ -614,18 +469,12 @@ def main() -> None:
                 principal_results = list(
                     executor.map(principal_request, range(30))
                 )
-            principal_limited = any(code != 0 for code in principal_results)
+            principal_limited = any(code != 200 for code in principal_results)
             if not principal_limited:
                 raise AssertionError(
                     "administrator-token rate limit did not fail closed"
                 )
-            rate_metrics = cli_output(
-                run_cli(
-                    executable,
-                    ["metrics", "--profile", "local-primary"],
-                    environment,
-                )
-            )
+            rate_metrics = local.get("metrics").text
             if (
                 metric_value(
                     rate_metrics,
@@ -648,13 +497,7 @@ def main() -> None:
                 except OSError:
                     pass
             time.sleep(0.5)
-            source_metrics = cli_output(
-                run_cli(
-                    executable,
-                    ["metrics", "--profile", "local-primary"],
-                    environment,
-                )
-            )
+            source_metrics = local.get("metrics").text
             if (
                 metric_value(
                     source_metrics,
@@ -667,17 +510,7 @@ def main() -> None:
                 )
             time.sleep(2)
 
-            run_cli(
-                executable,
-                [
-                    "shutdown",
-                    "--profile",
-                    "remote-primary",
-                    "--idempotency-key",
-                    "posix-service-shutdown",
-                ],
-                environment,
-            )
+            remote.post("shutdown", {}, "posix-service-shutdown")
             if process.wait(timeout=10) != 0:
                 raise AssertionError("clean remote shutdown failed")
         finally:
@@ -687,7 +520,7 @@ def main() -> None:
 
     print(
         "POSIX remote management integration passed: separate AF_INET6 "
-        "TLS-only listener, certificate validation, authenticated CLI "
+        "TLS-only listener, certificate validation, authenticated API "
         "health/metrics, route isolation, equal admins, independent "
         "revocation, protected audit source fingerprint, idempotent reload, "
         "dedicated management counters/capacities, bounded oversized bodies, "
