@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const principal_activity = @import("principal_activity.zig");
 const session_set = @import("session_set.zig");
+const maintenance = @import("maintenance.zig");
 
 pub const StoreError = error{
     SwarmNotFound,
@@ -106,7 +107,21 @@ pub const AnnounceTransition = struct {
     seeder_after: bool = false,
 };
 
+pub const ExpireShard = struct {
+    removed_endpoints: usize = 0,
+    /// Due swarms visited plus endpoints checked.
+    work: usize = 0,
+    /// False when the budget ran out. Call again to continue.
+    done: bool = false,
+};
+
+/// Work under one shard lock, plus at most about 200 sessions.
+const lock_quantum = 256;
+const sweep_group = 64;
+const never = std.math.maxInt(u64);
+
 const Swarm = struct {
+    info_hash: types.InfoHash,
     access: types.Access,
     groups: u64,
     completed: u64 = 0,
@@ -264,8 +279,51 @@ const ClearCounts = struct {
 const Shard = struct {
     mutex: std.Io.Mutex = .init,
     swarms: std.AutoHashMapUnmanaged(types.InfoHash, *Swarm) = .empty,
-    sweep_keys: std.ArrayList(types.InfoHash) = .empty,
-    sweep_cursor: usize = 0,
+    removals: maintenance.Removals = .{},
+    /// Every swarm, in no particular order. `sweep_index` points back.
+    sweep: std.ArrayList(Scheduled) = .empty,
+    /// The earliest `due` in each run of `sweep_group` entries, or earlier.
+    sweep_groups: std.ArrayList(u64) = .empty,
+
+    /// `due` is never later than the first moment at which the swarm can have
+    /// something to clean up. It may be earlier: renewals do not touch it.
+    const Scheduled = struct { due: u64, swarm: *Swarm };
+
+    fn ensureUnused(self: *Shard, allocator: std.mem.Allocator, additional: usize) !void {
+        try self.sweep.ensureUnusedCapacity(allocator, additional);
+        try self.sweep_groups.ensureUnusedCapacity(allocator, additional / sweep_group + 1);
+    }
+
+    fn appendAssumeCapacity(self: *Shard, swarm: *Swarm, due: u64) void {
+        swarm.sweep_index = self.sweep.items.len;
+        self.sweep.appendAssumeCapacity(.{ .due = due, .swarm = swarm });
+        if (swarm.sweep_index % sweep_group == 0)
+            self.sweep_groups.appendAssumeCapacity(never);
+        self.scheduleBy(swarm, due);
+    }
+
+    /// Moves a swarm's due time forward if it is later than `due`.
+    fn scheduleBy(self: *Shard, swarm: *const Swarm, due: u64) void {
+        const entry = &self.sweep.items[swarm.sweep_index];
+        entry.due = @min(entry.due, due);
+        const group = &self.sweep_groups.items[swarm.sweep_index / sweep_group];
+        group.* = @min(group.*, entry.due);
+    }
+
+    /// Unlinks a swarm. The caller still owns its peers and memory.
+    fn remove(self: *Shard, hash: types.InfoHash) ?*Swarm {
+        const swarm = (self.swarms.fetchRemove(hash) orelse return null).value;
+        self.removals.note(&self.swarms, std.hash_map.AutoContext(types.InfoHash){});
+        const last_index = self.sweep.items.len - 1;
+        _ = self.sweep.swapRemove(swarm.sweep_index);
+        if (last_index % sweep_group == 0) _ = self.sweep_groups.pop();
+        if (swarm.sweep_index != last_index) {
+            const moved = self.sweep.items[swarm.sweep_index];
+            moved.swarm.sweep_index = swarm.sweep_index;
+            self.scheduleBy(moved.swarm, moved.due);
+        }
+        return swarm;
+    }
 };
 
 pub const Store = struct {
@@ -324,7 +382,8 @@ pub const Store = struct {
                 self.allocator.destroy(swarm);
             }
             shard.swarms.deinit(self.allocator);
-            shard.sweep_keys.deinit(self.allocator);
+            shard.sweep.deinit(self.allocator);
+            shard.sweep_groups.deinit(self.allocator);
         }
         self.allocator.free(self.shards);
         self.activity.deinit();
@@ -404,7 +463,7 @@ pub const Store = struct {
         const shard = self.shardFor(hash);
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
-        const swarm = removeSwarmLocked(shard, hash) orelse return false;
+        const swarm = shard.remove(hash) orelse return false;
         self.evictLocked(hash, swarm);
         self.allocator.destroy(swarm);
         _ = self.swarm_count.fetchSub(1, .monotonic);
@@ -423,11 +482,11 @@ pub const Store = struct {
         const shard = &self.shards[index];
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
-        const remaining = shard.sweep_keys.items.len -| skip;
+        const remaining = shard.sweep.items.len -| skip;
         const n = @min(out.len, remaining);
         for (out[0..n], 0..) |*item, i| {
-            const hash = shard.sweep_keys.items[skip + i];
-            item.* = ManagementEntry.copy(hash, shard.swarms.get(hash).?);
+            const swarm = shard.sweep.items[skip + i].swarm;
+            item.* = ManagementEntry.copy(swarm.info_hash, swarm);
         }
         return .{ .written = n, .visited = n, .done = n == remaining };
     }
@@ -510,10 +569,7 @@ pub const Store = struct {
                     self.allocator,
                     @intCast(additional),
                 );
-                try shard.sweep_keys.ensureUnusedCapacity(
-                    self.allocator,
-                    additional,
-                );
+                try shard.ensureUnused(self.allocator, additional);
             }
         }
         for (stages.items) |*stage| {
@@ -521,6 +577,7 @@ pub const Store = struct {
             if (shard.swarms.contains(stage.hash)) continue;
             const node = try self.allocator.create(Swarm);
             node.* = .{
+                .info_hash = stage.hash,
                 .access = stage.rule.access,
                 .groups = stage.rule.groups,
                 .completed = stage.rule.completed,
@@ -534,7 +591,7 @@ pub const Store = struct {
         var cleared: ClearCounts = .{};
         for (remove_hashes.items) |hash| {
             const shard = &self.shards[self.shardIndex(hash)];
-            const removed = removeSwarmLocked(shard, hash).?;
+            const removed = shard.remove(hash).?;
             var removal_context: RemovalContext = .{
                 .store = self,
                 .info_hash = hash,
@@ -568,8 +625,7 @@ pub const Store = struct {
                 swarm.registered = true;
             } else {
                 const node = stage.node.?;
-                node.sweep_index = shard.sweep_keys.items.len;
-                shard.sweep_keys.appendAssumeCapacity(stage.hash);
+                shard.appendAssumeCapacity(node, self.nextDue(node));
                 shard.swarms.putAssumeCapacity(stage.hash, node);
                 stage.inserted = true;
             }
@@ -598,7 +654,7 @@ pub const Store = struct {
         }
     }
 
-    fn shardIndex(self: *const Store, hash: types.InfoHash) usize {
+    pub fn shardIndex(self: *const Store, hash: types.InfoHash) usize {
         const hashed = std.hash.Wyhash.hash(self.shard_seed, &hash);
         return @as(usize, @truncate(hashed)) & (self.shards.len - 1);
     }
@@ -618,15 +674,16 @@ pub const Store = struct {
         const swarm = try self.allocator.create(Swarm);
         errdefer self.allocator.destroy(swarm);
         swarm.* = .{
+            .info_hash = hash,
             .access = access,
             .groups = groups,
             .last_activity_seconds = now_seconds,
             .registered = registered,
-            .sweep_index = shard.sweep_keys.items.len,
+            .sweep_index = 0,
         };
-        try shard.sweep_keys.append(self.allocator, hash);
-        errdefer _ = shard.sweep_keys.pop();
+        try shard.ensureUnused(self.allocator, 1);
         try shard.swarms.put(self.allocator, hash, swarm);
+        shard.appendAssumeCapacity(swarm, self.nextDue(swarm));
         return swarm;
     }
 
@@ -701,6 +758,10 @@ pub const Store = struct {
         if (swarm.access == .denied) return error.AccessDenied;
 
         swarm.last_activity_seconds = request.now_seconds;
+        // True for the first peer of an empty swarm, or after a clock step.
+        const oldest_before = swarm.sessions.oldest;
+        defer if (swarm.sessions.oldest < oldest_before)
+            shard.scheduleBy(swarm, self.nextDue(swarm));
         const seeder = request.left == 0;
         const completed = request.event == .completed;
         const replacement_cutoff =
@@ -753,8 +814,11 @@ pub const Store = struct {
                 activity_guard.?.commit(activity_change.?);
             if (stopped.removed_endpoint)
                 _ = self.peer_count.fetchSub(1, .monotonic);
-            if (stopped.removed_session)
+            if (stopped.removed_session) {
                 _ = self.session_count.fetchSub(1, .monotonic);
+                if (swarm.peerCount() == 0)
+                    shard.scheduleBy(swarm, self.nextDue(swarm));
+            }
             if (stopped.ceased_multi_endpoint)
                 _ = self.multi_endpoint_session_count.fetchSub(
                     1,
@@ -908,13 +972,15 @@ pub const Store = struct {
         result.downloaded = swarm.completed;
         result.interval_seconds = self.options.announce_interval_seconds;
 
-        if (wanted != 0) swarm.sessions.sampleCompact(
+        // Clean-up may lag behind the timeout. Replies do not.
+        if (wanted != 0) swarm.sessions.sampleLive(
             result,
             wanted,
             session_tag,
             request.source,
             if (request.response_mode == .same_family) request.source.family() else null,
             random_seed,
+            replacement_cutoff,
         );
     }
 
@@ -982,7 +1048,7 @@ pub const Store = struct {
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
 
-        const initial_count = shard.sweep_keys.items.len;
+        const initial_count = shard.sweep.items.len;
         if (skip >= initial_count)
             return .{ .written = 0, .visited = 0, .done = true };
         var visited: usize = 0;
@@ -991,8 +1057,7 @@ pub const Store = struct {
             visited < max_examined and
             written < out.len)
         {
-            const hash = shard.sweep_keys.items[skip + visited];
-            const swarm = shard.swarms.get(hash).?;
+            const swarm = shard.sweep.items[skip + visited].swarm;
             visited += 1;
             if (swarm.access != .public) continue;
             const complete: u32 = @intCast(@min(
@@ -1000,7 +1065,7 @@ pub const Store = struct {
                 std.math.maxInt(u32),
             ));
             out[written] = .{
-                .info_hash = hash,
+                .info_hash = swarm.info_hash,
                 .stats = .{
                     .complete = complete,
                     .incomplete = @intCast(@min(
@@ -1019,88 +1084,128 @@ pub const Store = struct {
         };
     }
 
+    /// Cleans every shard, stopping early once `budget` is spent. The next
+    /// call continues at the shard where this one stopped. One unit pays for
+    /// visiting a swarm that has something due or for checking one endpoint;
+    /// a call can exceed its budget by about 200 sessions. Returns the
+    /// number of endpoints removed. Safe to call from several threads.
     pub fn expire(self: *Store, now_seconds: u64, budget: usize) usize {
-        if (budget == 0 or self.shards.len == 0) return 0;
-        const cutoff = now_seconds -| self.options.peer_timeout_seconds;
-        const empty_cutoff = now_seconds -| self.options.empty_swarm_timeout_seconds;
         var removed: usize = 0;
-        var removed_sessions: usize = 0;
-        var removed_seeds: usize = 0;
-        var ceased_multi_endpoint_sessions: usize = 0;
-        var removed_swarms: usize = 0;
-        var examined: usize = 0;
-        const start = self.sweep_cursor.fetchAdd(1, .monotonic) % self.shards.len;
-        for (0..self.shards.len) |offset| {
-            if (examined >= budget) break;
-            const shard = &self.shards[(start + offset) % self.shards.len];
-            shard.mutex.lockUncancelable(self.io);
-            const maximum_visits = @min(
-                shard.sweep_keys.items.len,
-                budget - examined,
-            );
-            var visits: usize = 0;
-            while (visits < maximum_visits and
-                shard.sweep_keys.items.len != 0 and
-                examined < budget)
-            {
-                if (shard.sweep_cursor >= shard.sweep_keys.items.len)
-                    shard.sweep_cursor = 0;
-                const hash = shard.sweep_keys.items[shard.sweep_cursor];
-                const swarm = shard.swarms.get(hash).?;
-                visits += 1;
-                examined += 1;
-                // Spending the last unit on the same live swarm every
-                // round can starve it forever. Retry it at the next visit.
-                // A one-unit budget can only do empty-swarm housekeeping.
-                if (examined == budget and budget > 1 and swarm.peerCount() != 0) break;
-                const seeds_before = swarm.sessions.seed_count;
-                var removal_context: RemovalContext = .{
-                    .store = self,
-                    .info_hash = hash,
-                };
-                const expired = swarm.sessions.expireBeforeObserved(
-                    self.allocator,
-                    cutoff,
-                    // Never spend a full quantum circling one live endpoint.
-                    @min(64, swarm.peerCount(), budget - examined),
-                    .{
-                        .context = &removal_context,
-                        .on_removal = observeRemoval,
-                    },
-                );
-                examined += expired.examined_endpoints;
-                removed += expired.removed_endpoints;
-                removed_sessions += expired.removed_sessions;
-                removed_seeds += seeds_before - swarm.sessions.seed_count;
-                ceased_multi_endpoint_sessions +=
-                    expired.ceased_multi_endpoint_sessions;
-
-                if (!swarm.registered and swarm.peerCount() == 0 and
-                    swarm.last_activity_seconds <= empty_cutoff)
-                {
-                    const removed_swarm = removeSwarmLocked(shard, hash).?;
-                    removed_swarm.deinit(self.allocator);
-                    self.allocator.destroy(removed_swarm);
-                    removed_swarms += 1;
-                } else {
-                    shard.sweep_cursor += 1;
-                }
-            }
-            shard.mutex.unlock(self.io);
+        var left = budget;
+        for (0..self.shards.len) |_| {
+            if (left == 0) break;
+            const cursor = self.sweep_cursor.load(.monotonic);
+            const result = self.expireShard(cursor % self.shards.len, now_seconds, left);
+            removed += result.removed_endpoints;
+            left -|= result.work;
+            if (!result.done) break;
+            _ = self.sweep_cursor.cmpxchgStrong(cursor, cursor +% 1, .monotonic, .monotonic);
         }
-        if (removed != 0) _ = self.peer_count.fetchSub(removed, .monotonic);
-        if (removed_sessions != 0)
-            _ = self.session_count.fetchSub(removed_sessions, .monotonic);
-        if (removed_seeds != 0)
-            _ = self.seed_count.fetchSub(removed_seeds, .monotonic);
-        if (ceased_multi_endpoint_sessions != 0)
-            _ = self.multi_endpoint_session_count.fetchSub(
-                ceased_multi_endpoint_sessions,
-                .monotonic,
-            );
-        if (removed_swarms != 0)
-            _ = self.swarm_count.fetchSub(removed_swarms, .monotonic);
         return removed;
+    }
+
+    /// Cleans one shard within `budget`, which must not be zero. The lock is
+    /// released after at most `lock_quantum` units, so announces get through.
+    pub fn expireShard(self: *Store, index: usize, now_seconds: u64, budget: usize) ExpireShard {
+        const shard = &self.shards[index];
+        var total: ExpireShard = .{};
+        var group: usize = 0;
+        while (!total.done and total.work < budget) {
+            var cleared: ClearCounts = .{};
+            var removed_swarms: usize = 0;
+            shard.mutex.lockUncancelable(self.io);
+            const quantum = @min(budget - total.work, lock_quantum);
+            var unused: session_set.SessionSet.Unused = .{};
+            const work = self.expireLocked(shard, now_seconds, quantum, &group, &cleared, &removed_swarms, &unused);
+            total.done = group >= shard.sweep_groups.items.len;
+            maintenance.unlockForOthers(&shard.mutex, self.io);
+            unused.release(self.allocator);
+            total.work += work;
+            total.removed_endpoints += cleared.endpoints;
+            if (cleared.endpoints != 0) {
+                _ = self.peer_count.fetchSub(cleared.endpoints, .monotonic);
+                _ = self.session_count.fetchSub(cleared.sessions, .monotonic);
+                _ = self.seed_count.fetchSub(cleared.seeds, .monotonic);
+                _ = self.multi_endpoint_session_count.fetchSub(cleared.multi_endpoint_sessions, .monotonic);
+            }
+            if (removed_swarms != 0)
+                _ = self.swarm_count.fetchSub(removed_swarms, .monotonic);
+        }
+        return total;
+    }
+
+    /// Advances `group` past every group that has nothing left to do.
+    fn expireLocked(
+        self: *Store,
+        shard: *Shard,
+        now_seconds: u64,
+        quantum: usize,
+        group: *usize,
+        cleared: *ClearCounts,
+        removed_swarms: *usize,
+        unused: *session_set.SessionSet.Unused,
+    ) usize {
+        const cutoff = now_seconds -| self.options.peer_timeout_seconds;
+        var work: usize = 0;
+        while (group.* < shard.sweep_groups.items.len) : (group.* += 1) {
+            if (shard.sweep_groups.items[group.*] > now_seconds) continue;
+            var earliest: u64 = never;
+            var i = group.* * sweep_group;
+            while (i < @min((group.* + 1) * sweep_group, shard.sweep.items.len)) {
+                const entry = &shard.sweep.items[i];
+                if (entry.due > now_seconds) {
+                    earliest = @min(earliest, entry.due);
+                    i += 1;
+                    continue;
+                }
+                if (work >= quantum) return work;
+                work += 1;
+                const swarm = entry.swarm;
+                if (swarm.peerCount() != 0) {
+                    const seeds_before = swarm.sessions.seed_count;
+                    var context: RemovalContext = .{ .store = self, .info_hash = swarm.info_hash };
+                    const expired = swarm.sessions.expireBeforeObserved(
+                        self.allocator,
+                        cutoff,
+                        @max(quantum -| work, 1),
+                        .{ .context = &context, .on_removal = observeRemoval },
+                    );
+                    work += expired.examined_endpoints;
+                    cleared.add(.{
+                        .endpoints = expired.removed_endpoints,
+                        .sessions = expired.removed_sessions,
+                        .seeds = seeds_before - swarm.sessions.seed_count,
+                        .multi_endpoint_sessions = expired.ceased_multi_endpoint_sessions,
+                    });
+                    if (!expired.done) return work;
+                }
+                var freed = swarm.sessions.compact(self.allocator);
+                entry.due = self.nextDue(swarm);
+                if (swarm.peerCount() == 0 and entry.due <= now_seconds) {
+                    // The last swarm moves to `i`, so do not advance.
+                    _ = shard.remove(swarm.info_hash);
+                    swarm.deinit(self.allocator);
+                    self.allocator.destroy(swarm);
+                    removed_swarms.* += 1;
+                }
+                if (freed.large()) {
+                    unused.* = freed;
+                    return work;
+                }
+                freed.release(self.allocator);
+            }
+            if (group.* < shard.sweep_groups.items.len)
+                shard.sweep_groups.items[group.*] = earliest;
+        }
+        return work;
+    }
+
+    /// When `expireLocked` next has to look at this swarm, or earlier.
+    fn nextDue(self: *const Store, swarm: *const Swarm) u64 {
+        if (swarm.peerCount() != 0)
+            return swarm.sessions.oldest +| self.options.peer_timeout_seconds +| 1;
+        if (swarm.registered) return never;
+        return swarm.last_activity_seconds +| self.options.empty_swarm_timeout_seconds;
     }
 
     pub fn snapshotRecords(
@@ -1157,20 +1262,6 @@ pub const Store = struct {
         swarm.completed = @max(swarm.completed, record.completed);
     }
 };
-
-fn removeSwarmLocked(shard: *Shard, hash: types.InfoHash) ?*Swarm {
-    const removed = shard.swarms.fetchRemove(hash) orelse return null;
-    const index = removed.value.sweep_index;
-    const last_index = shard.sweep_keys.items.len - 1;
-    const moved_hash = shard.sweep_keys.items[last_index];
-    _ = shard.sweep_keys.swapRemove(index);
-    if (index != last_index) {
-        shard.swarms.get(moved_hash).?.sweep_index = index;
-    }
-    if (shard.sweep_cursor > shard.sweep_keys.items.len)
-        shard.sweep_cursor = shard.sweep_keys.items.len;
-    return removed.value;
-}
 
 test "public announce, self exclusion, completion, and scrape" {
     var store = try Store.init(std.testing.io, std.testing.allocator, .{ .shard_count = 8 });
@@ -2534,7 +2625,7 @@ test "same-family announce returns only an eligible sibling across stop and poli
     try std.testing.expectEqual(@as(usize, 0), result.totalPeers());
 }
 
-test "last budget unit cannot starve an expired swarm after a full live quantum" {
+test "a live swarm cannot starve an expired one of a small budget" {
     var store = try Store.init(std.testing.io, std.testing.allocator, .{
         .shard_count = 1,
         .peer_timeout_seconds = 10,
@@ -2560,14 +2651,14 @@ test "last budget unit cannot starve an expired swarm after a full live quantum"
     req.request_class = .{ .private = .{ .id = 7, .groups = 1 } };
     try store.registerSwarm(req.info_hash, .private, 1, 1);
     try store.announce(req, &result);
-    try std.testing.expectEqual(0, store.expire(101, 66));
-    try std.testing.expectEqual(1, store.expire(101, 66));
+    // The live swarm has nothing due, so it cannot use up the budget.
+    try std.testing.expectEqual(1, store.expire(101, 2));
     try std.testing.expectEqual(64, store.peer_count.load(.monotonic));
     try std.testing.expectEqual(0, store.seed_count.load(.monotonic));
     try std.testing.expect(store.activity.counts(7) == null);
 }
 
-test "fresh singletons charge one endpoint, including mixed three-unit sweeps" {
+test "only due singletons are charged, one unit per visit and per endpoint" {
     var store = try Store.init(std.testing.io, std.testing.allocator, .{
         .shard_count = 1,
         .peer_timeout_seconds = 10,
@@ -2583,13 +2674,12 @@ test "fresh singletons charge one endpoint, including mixed three-unit sweeps" {
         .now_seconds = if (i % 2 == 0) 100 else 1,
     }, &result);
     try std.testing.expectEqual(0, store.expire(101, 0));
-    try std.testing.expectEqual(2, store.expire(101, 8));
-    try std.testing.expectEqual(0, store.expire(101, 3));
-    try std.testing.expectEqual(1, store.expire(101, 3));
-    try std.testing.expectEqual(0, store.expire(101, 3));
-    try std.testing.expectEqual(1, store.expire(101, 3));
+    try std.testing.expectEqual(2, store.expire(101, 4));
+    try std.testing.expectEqual(1, store.expire(101, 2));
+    // A visit always checks at least one group, even for a budget of one.
+    try std.testing.expectEqual(1, store.expire(101, 1));
+    try std.testing.expectEqual(0, store.expire(101, 100));
     try std.testing.expectEqual(4, store.session_count.load(.monotonic));
-    try std.testing.expectEqual(0, store.expire(111, 1));
     try std.testing.expectEqual(0, store.expire(110, 32));
     try std.testing.expectEqual(4, store.expire(111, 32));
 }

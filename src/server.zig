@@ -64,6 +64,16 @@ const Http3Listener = struct {
     private_key_file: [:0]u8,
 };
 
+/// Every store shard is cleaned once in this time, so a peer is removed at
+/// most this long after its timeout, plus the time the clean-up itself takes.
+const expiry_rotation_seconds = 30;
+/// One of a rate limiter's 64 shards is cleaned this often, so an idle entry
+/// stays at most about four minutes longer than `rate_limit_idle_seconds`.
+const prune_interval_seconds = 4;
+const rate_limit_idle_seconds = 600;
+/// Clean-up work between two looks at cancellation: a few milliseconds.
+const expiry_step = 16 * 1024;
+
 /// Compile-time feature selection from the build (`-Dwebui`, `-Dprofile`).
 const features = @import("features");
 const udp_io = @import("runtime/udp_io.zig");
@@ -350,6 +360,7 @@ pub const Server = struct {
                     .{ self, worker_index },
                 );
         try self.background_tasks.concurrent(self.io, sweepTask, .{self});
+        try self.background_tasks.concurrent(self.io, expiryTask, .{self});
         if (admin_server) |*admin|
             try self.background_tasks.concurrent(self.io, adminTask, .{ self, admin });
         if (management_server) |*remote|
@@ -369,7 +380,7 @@ pub const Server = struct {
         const expected_background: usize =
             handshake_workers +
             self.config.network.tcp_workers +
-            self.config.udp.workers + 1 + http3_tasks +
+            self.config.udp.workers + 2 + http3_tasks +
             self.config.reachability.workers *
                 @intFromBool(self.reachability != null) +
             @intFromBool(admin_server != null) +
@@ -1969,6 +1980,43 @@ pub const Server = struct {
         return true;
     }
 
+    /// Removes peers that stopped announcing and idle rate-limit entries. Runs
+    /// on its own thread, so a long clean-up delays nothing in `sweepTask`.
+    fn expiryTask(self: *Server) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        const second: std.Io.Duration = .fromSeconds(1);
+        const shards = self.store.shardCount();
+        const shards_per_second = std.math.divCeil(usize, shards, expiry_rotation_seconds) catch unreachable;
+        var shard: usize = 0;
+        var next = std.Io.Clock.awake.now(self.io).addDuration(second);
+        var tick: usize = 0;
+        while (true) : (tick +%= 1) {
+            const started = std.Io.Clock.awake.now(self.io);
+            if (started.nanoseconds < next.nanoseconds) {
+                try self.io.sleep(started.durationTo(next), .awake);
+            } else next = started; // Behind: continue without a pause.
+            next = next.addDuration(second);
+            if (tick % prune_interval_seconds == 0) {
+                const cutoff = nowSeconds(self.io) -| rate_limit_idle_seconds;
+                for ([_]?*RateLimiter{
+                    self.rate_limiter,
+                    self.handshake_rate_limiter,
+                    self.management_rate_limiter,
+                    self.management_principal_rate_limiter,
+                }) |limiter| {
+                    if (limiter) |value| _ = value.pruneNextShard(cutoff);
+                }
+            }
+            for (0..shards_per_second) |_| {
+                while (true) {
+                    try self.io.checkCancel();
+                    if (self.store.expireShard(shard, nowSeconds(self.io), expiry_step).done) break;
+                }
+                shard = (shard + 1) % shards;
+            }
+        }
+    }
+
     fn sweepTask(self: *Server) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         var previous_time = nowSeconds(self.io);
@@ -1992,10 +2040,6 @@ pub const Server = struct {
             previous_time = now;
             previous_http = current_http;
             previous_udp = current_udp;
-            _ = self.store.expire(now, 10_000);
-            if (self.rate_limiter) |limiter| _ = limiter.prune(now -| 600, 128);
-            if (self.handshake_rate_limiter) |limiter|
-                _ = limiter.prune(now -| 600, 128);
             const wall_now = realNowSeconds(self.io);
             if (self.management) |service| {
                 // A busy writer must not skip the rest of the tick: an already

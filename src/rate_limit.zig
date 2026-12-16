@@ -1,8 +1,10 @@
 const std = @import("std");
 const types = @import("types.zig");
+const maintenance = @import("core/maintenance.zig");
 
 const Key = [9]u8;
-const shard_count = 64;
+pub const shard_count = 64;
+const prune_quantum = 256;
 
 const Bucket = struct {
     tokens: u64,
@@ -16,6 +18,7 @@ const Shard = struct {
     buckets: std.AutoHashMapUnmanaged(Key, Bucket) = .empty,
     sweep_keys: std.ArrayList(Key) = .empty,
     sweep_cursor: usize = 0,
+    removals: maintenance.Removals = .{},
 };
 
 pub const RateLimiter = struct {
@@ -106,38 +109,52 @@ pub const RateLimiter = struct {
         return true;
     }
 
+    /// Drops entries last used before the cutoff and looks at up to `budget`
+    /// of them.
     pub fn prune(self: *RateLimiter, cutoff_seconds: u64, budget: usize) usize {
         if (budget == 0) return 0;
-        const start = self.prune_cursor.fetchAdd(1, .monotonic) % shard_count;
+        const start = self.prune_cursor.fetchAdd(1, .monotonic);
         var removed: usize = 0;
-        var examined: usize = 0;
+        var left = budget;
         for (0..shard_count) |offset| {
-            if (examined >= budget) break;
-            const shard = &self.shards[(start + offset) % shard_count];
+            if (left == 0) break;
+            removed += self.pruneShard(start +% offset, cutoff_seconds, &left);
+        }
+        return removed;
+    }
+
+    /// Looks at every entry of one shard, a different one in each call:
+    /// `shard_count` calls cover the table, whatever its size.
+    pub fn pruneNextShard(self: *RateLimiter, cutoff_seconds: u64) usize {
+        var unlimited: usize = std.math.maxInt(usize);
+        return self.pruneShard(self.prune_cursor.fetchAdd(1, .monotonic), cutoff_seconds, &unlimited);
+    }
+
+    /// At most one lap over the shard. The lock is released after every
+    /// `prune_quantum` entries.
+    fn pruneShard(self: *RateLimiter, index: usize, cutoff_seconds: u64, left: *usize) usize {
+        const shard = &self.shards[index % shard_count];
+        var removed: usize = 0;
+        var lap: ?usize = null;
+        while (left.* != 0 and lap != 0) {
             shard.mutex.lockUncancelable(self.io);
-            const maximum_visits = @min(
-                shard.sweep_keys.items.len,
-                budget - examined,
-            );
-            var visits: usize = 0;
-            while (visits < maximum_visits and
-                shard.sweep_keys.items.len != 0 and
-                examined < budget)
-            {
+            defer maintenance.unlockForOthers(&shard.mutex, self.io);
+            const entries = shard.sweep_keys.items.len;
+            const visits = @min(left.*, prune_quantum, lap orelse entries, entries);
+            if (visits == 0) break;
+            lap = (lap orelse entries) - visits;
+            left.* -= visits;
+            for (0..visits) |_| {
                 if (shard.sweep_cursor >= shard.sweep_keys.items.len)
                     shard.sweep_cursor = 0;
                 const key = shard.sweep_keys.items[shard.sweep_cursor];
-                const bucket = shard.buckets.get(key).?;
-                visits += 1;
-                examined += 1;
-                if (bucket.last_seen_seconds < cutoff_seconds) {
+                if (shard.buckets.get(key).?.last_seen_seconds < cutoff_seconds) {
                     removeBucketLocked(shard, key);
                     removed += 1;
                 } else {
                     shard.sweep_cursor += 1;
                 }
             }
-            shard.mutex.unlock(self.io);
         }
         if (removed != 0)
             _ = self.bucket_count.fetchSub(removed, .monotonic);
@@ -187,6 +204,7 @@ pub const RateLimiter = struct {
 
 fn removeBucketLocked(shard: *Shard, key: Key) void {
     const removed = shard.buckets.fetchRemove(key).?;
+    shard.removals.note(&shard.buckets, std.hash_map.AutoContext(Key){});
     const index = removed.value.sweep_index;
     const last_index = shard.sweep_keys.items.len - 1;
     const moved_key = shard.sweep_keys.items[last_index];
@@ -421,6 +439,31 @@ test "small prune budgets eventually reclaim all stale prefixes" {
     for (0..256) |_| removed += limiter.prune(2, 3);
     try std.testing.expectEqual(@as(usize, 128), removed);
     try std.testing.expectEqual(@as(usize, 0), limiter.bucket_count.load(.monotonic));
+}
+
+test "one round over the shards drops every idle prefix at any size" {
+    for ([_]usize{ 50, 60_000 }) |prefixes| {
+        var limiter = RateLimiter.init(std.testing.io, std.testing.allocator, 1, 1, prefixes);
+        defer limiter.deinit();
+        for (0..prefixes) |i| {
+            const source: types.IpAddress = .{ .v4 = .{ 11, @truncate(i >> 8), @truncate(i), 1 } };
+            // One in ten is still in use.
+            try std.testing.expect(limiter.allow(source, if (i % 10 == 0) 2000 else 1));
+        }
+        var removed: usize = 0;
+        for (0..shard_count) |_| removed += limiter.pruneNextShard(1000);
+        try std.testing.expectEqual(prefixes - prefixes / 10, removed);
+        try std.testing.expectEqual(prefixes / 10, limiter.bucket_count.load(.monotonic));
+        var entries: usize = 0;
+        for (&limiter.shards) |*shard| {
+            entries += shard.buckets.count();
+            for (shard.sweep_keys.items, 0..) |key, i|
+                try std.testing.expectEqual(i, shard.buckets.get(key).?.sweep_index);
+        }
+        try std.testing.expectEqual(prefixes / 10, entries);
+        // The room is usable at once.
+        try std.testing.expect(limiter.allow(.{ .v4 = .{ 12, 0, 0, 1 } }, 2000));
+    }
 }
 
 fn insertPrefixTask(limiter: *RateLimiter, i: usize) std.Io.Cancelable!void {

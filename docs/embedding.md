@@ -170,10 +170,13 @@ pub fn main(init: std.process.Init) !void {
   duration of the call.
 - Call `maintain(tracker.now(), budget)` periodically, for example once a
   second with a budget of 4096. The budget applies separately to prefix
-  pruning and peer expiry. A swarm visit also costs one unit, so a budget
-  of one cannot expire endpoints. Tune the budget to cover active swarms
-  and endpoints within the desired timeout. Empty shard scans and lock
-  waits add work. The return value counts expired endpoints.
+  pruning and peer expiry. Expiry spends it only where something is due: one
+  unit for visiting a swarm and one for each endpoint checked. The next call
+  continues where a budget ran out. A call can exceed its budget by about 200
+  sessions. Scanning shards that have nothing due costs no budget but takes
+  time. The return value counts expired endpoints.
+- Announce replies never contain a peer past `peer_timeout_seconds`, however
+  rarely you call `maintain`. Counts and quotas do include it until then.
 - Use `tracker.now()` for typed requests and maintenance. It reads the same
   monotonic clock as the transport adapters. Mixing Unix time and monotonic
   time can retain peers indefinitely or expire them immediately.

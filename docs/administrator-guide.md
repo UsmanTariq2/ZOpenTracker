@@ -571,13 +571,20 @@ Planning figures (the first is measured, the others are calculated):
   180 million UDP announces per 1,800-second interval.
 - **Source networks:** with rate limits on, a request from a new /24 or /64 is
   refused while `rate_limits.max_prefixes` (100,000) networks are tracked.
-  Idle ones are dropped after 10 minutes, at most 128 per second. Set the limit
-  above the number of networks you expect, and watch
+  Networks idle for 10 minutes are dropped within about another 4 minutes and
+  20 seconds, whatever the size of the table. Set the limit above the number of
+  networks you expect within 15 minutes, and watch
   `zopentracker_rate_limited_total`.
-- **Expiry:** clean-up visits at most 10,000 swarms and peers per second. With
-  2 million swarms and 20 million peers, one pass takes about 37 minutes, so a
-  client that vanishes without a `stopped` event can stay counted that much
-  longer than `peer_timeout_seconds`.
+- **Expiry:** a client that vanishes without a `stopped` event is removed
+  within about 30 seconds after `peer_timeout_seconds`, whatever the number of
+  peers, swarms and shards. Replies leave it out as soon as the timeout has
+  passed; scrape and status counts can include it for those 30 seconds. If very
+  many peers vanish at once, add the time to remove them, roughly one second
+  for each 10 million in a test of the peer store alone.
+- **Cost of expiry:** one thread does it. Its work follows the number of
+  announces, not the population: 35 to 100 ns for each announce with up to 10
+  peers per swarm, less in large swarms. At 300 million peers and 1,800 seconds
+  that is an estimated 1 to 5 percent of one core.
 
 Automatic worker counts stop at 8. That cap comes from the scaling runs in
 [UDP](../bench/results/2026-07-26-wsl-udp-comparison.md) and

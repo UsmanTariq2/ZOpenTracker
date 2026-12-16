@@ -224,11 +224,12 @@ Before you plan for that scale:
 - **Many networks:** the rate limiter is on by default. It remembers at most
   100,000 source networks (IPv4 /24 or IPv6 /64) and refuses new ones when it
   is full. A large public tracker must raise `rate_limits.max_prefixes` to
-  reach these numbers.
+  reach these numbers. Idle networks are dropped after 10 minutes, plus a few
+  minutes for the clean-up, however large the table is.
 - **Above 20 million:** raise `max_peers` and `max_sessions`, and `max_swarms`
-  (default 2 million) if needed. Test first: clean-up checks at most 10,000
-  entries per second, so clients that vanish without saying goodbye stay
-  counted for longer as the population grows.
+  (default 2 million) if needed, and test first. Clean-up keeps up by itself:
+  a client that vanishes without saying goodbye is removed about 30 seconds
+  after its timeout, and is never handed to other clients past it.
 - **One server only:** there is no clustering. Two instances do not share
   peers.
 

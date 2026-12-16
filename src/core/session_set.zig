@@ -1,29 +1,20 @@
 const std = @import("std");
 const types = @import("../types.zig");
+const TagIndex = @import("tag_index.zig").TagIndex;
 
 pub const SessionTag = [16]u8;
 pub const max_endpoints_per_session: usize = 4;
 pub const max_endpoints_per_family: usize = 2;
 const index_upgrade_threshold = 48;
 const index_downgrade_threshold = 24;
+/// Sessions that share one expiry lower bound. Also the smallest unit of work
+/// that clean-up does in one call.
+pub const group_size = 64;
+const never = std.math.maxInt(u64);
+/// Expired sessions one announce may skip while it picks peers. Only reached
+/// when a large part of a swarm vanished since the last clean-up.
+const max_expired_skips = 512;
 const SipHash = std.crypto.auth.siphash.SipHash128(2, 4);
-
-const TagContext = struct {
-    pub fn hash(_: TagContext, tag: SessionTag) u64 {
-        return std.mem.readInt(u64, tag[0..8], .little) ^
-            std.math.rotl(
-                u64,
-                std.mem.readInt(u64, tag[8..16], .little),
-                23,
-            );
-    }
-
-    pub fn eql(_: TagContext, a: SessionTag, b: SessionTag) bool {
-        return std.mem.eql(u8, &a, &b);
-    }
-};
-
-const Index = std.HashMapUnmanaged(SessionTag, u32, TagContext, 80);
 
 pub const EndpointRecord = struct {
     address: types.IpAddress,
@@ -77,6 +68,8 @@ pub const ExpireResult = struct {
     removed_endpoints: usize = 0,
     removed_sessions: usize = 0,
     ceased_multi_endpoint_sessions: usize = 0,
+    /// False when the budget ran out. Call again to continue.
+    done: bool = false,
 };
 
 pub const Sample = struct {
@@ -180,14 +173,23 @@ const Filter = struct {
 
 pub const SessionSet = struct {
     records: std.ArrayList(Record) = .empty,
-    index: ?Index = null,
+    index: ?TagIndex = null,
     seed_count: u32 = 0,
     visible_count: usize = 0,
     endpoint_count: usize = 0,
     // Includes hidden and non-publishable addresses, just like endpoint_count.
     ipv6_endpoint_count: usize = 0,
-    expiry_session_cursor: usize = 0,
-    expiry_endpoint_cursor: u8 = 0,
+    // No endpoint was last seen before `oldest`. `groups` holds the same bound
+    // for each run of `group_size` records and stays empty until the set
+    // outgrows one group. A renewal leaves the bounds alone (a later time
+    // keeps them valid), so clean-up looks at a group again only once its
+    // bound is past the timeout.
+    oldest: u64 = never,
+    groups: std.ArrayList(u64) = .empty,
+    // Progress of a clean-up pass that spans several calls: the next group,
+    // and the bound over everything before it.
+    pass_group: usize = 0,
+    pass_oldest: u64 = never,
     filter: ?*Filter = null,
     next_incarnation: u64 = 1,
 
@@ -197,6 +199,7 @@ pub const SessionSet = struct {
         }
         if (self.filter) |filter| filter.deinit(allocator);
         self.records.deinit(allocator);
+        self.groups.deinit(allocator);
         if (self.index) |*index| index.deinit(allocator);
         self.* = .{};
     }
@@ -261,6 +264,27 @@ pub const SessionSet = struct {
         }
     }
 
+    fn lowerBound(self: *SessionSet, i: usize, seen: u64) void {
+        self.oldest = @min(self.oldest, seen);
+        self.pass_oldest = @min(self.pass_oldest, seen);
+        if (self.groups.items.len != 0) {
+            const group = &self.groups.items[i / group_size];
+            group.* = @min(group.*, seen);
+        }
+    }
+
+    /// Call after appending a record. `groups` must have room for two.
+    fn appendBound(self: *SessionSet, seen: u64) void {
+        const i = self.count() - 1;
+        if (i >= group_size) {
+            if (self.groups.items.len == 0)
+                self.groups.appendAssumeCapacity(self.oldest);
+            if (i / group_size == self.groups.items.len)
+                self.groups.appendAssumeCapacity(never);
+        }
+        self.lowerBound(i, seen);
+    }
+
     pub fn visibleCount(self: *const SessionSet) usize {
         return self.visible_count;
     }
@@ -275,7 +299,7 @@ pub const SessionSet = struct {
 
     pub fn findIndex(self: *const SessionSet, tag: SessionTag) ?usize {
         if (self.index) |index| {
-            return if (index.get(tag)) |value| @intCast(value) else null;
+            return index.find(self.records.items, tag);
         }
         for (self.records.items, 0..) |record, i| {
             if (std.mem.eql(u8, &record.tag, &tag)) return i;
@@ -382,15 +406,14 @@ pub const SessionSet = struct {
         if (self.index != null or
             self.records.items.len < index_upgrade_threshold)
             return;
-        var index: Index = .empty;
-        errdefer index.deinit(allocator);
-        try index.ensureTotalCapacity(
-            allocator,
-            @intCast(self.records.items.len),
-        );
+        self.index = try self.indexFor(allocator, self.count());
+    }
+
+    fn indexFor(self: *const SessionSet, allocator: std.mem.Allocator, capacity: usize) !TagIndex {
+        var index: TagIndex = try .init(allocator, capacity);
         for (self.records.items, 0..) |record, i|
-            index.putAssumeCapacity(record.tag, @intCast(i));
-        self.index = index;
+            index.insert(allocator, record.tag, i) catch unreachable;
+        return index;
     }
 
     pub fn upsert(
@@ -464,6 +487,9 @@ pub const SessionSet = struct {
             const record = &self.records.items[record_index];
             if (record.owner_id != owner_id)
                 return error.SessionOwnerMismatch;
+            // Only a caller whose clock reads earlier can get here.
+            if (now_seconds < record.last_seen_seconds)
+                self.lowerBound(record_index, now_seconds);
             if (reset_completion) record.completed_reported = false;
             var endpoint_index: usize = 0;
             while (endpoint_index < record.endpoint_count) : (endpoint_index += 1) {
@@ -572,6 +598,8 @@ pub const SessionSet = struct {
         if (self.next_incarnation == std.math.maxInt(u64))
             return error.SessionIncarnationExhausted;
         const incarnation = self.next_incarnation;
+        if (self.count() >= group_size)
+            try self.groups.ensureUnusedCapacity(allocator, 2);
         try self.records.append(allocator, .{
             .tag = tag,
             .owner_id = owner_id,
@@ -591,11 +619,7 @@ pub const SessionSet = struct {
             },
         });
         if (self.index) |*index| {
-            index.put(
-                allocator,
-                tag,
-                @intCast(self.records.items.len - 1),
-            ) catch |err| {
+            index.insert(allocator, tag, self.records.items.len - 1) catch |err| {
                 _ = self.records.pop();
                 return err;
             };
@@ -603,6 +627,7 @@ pub const SessionSet = struct {
             self.buildIndex(allocator) catch {};
         }
         self.appendFilter(allocator);
+        self.appendBound(now_seconds);
         self.next_incarnation += 1;
         self.retainEndpoint(endpoint.address);
         self.visible_count += 1;
@@ -658,6 +683,9 @@ pub const SessionSet = struct {
             removeEndpointAt(self, allocator, record, endpoint_index);
             if (record.endpoint_count == 0) {
                 self.removeSessionAt(allocator, record_index);
+                // The last record moved here, perhaps from another group.
+                if (record_index < self.count())
+                    self.lowerBound(record_index, oldestEndpointTime(&self.records.items[record_index]));
                 return .{
                     .observed_session = true,
                     .removed_endpoint = true,
@@ -702,6 +730,8 @@ pub const SessionSet = struct {
         };
     }
 
+    /// The caller covers the record that moves to `index_value` with
+    /// `lowerBound`, or by looking at it next.
     fn removeSessionAt(
         self: *SessionSet,
         allocator: std.mem.Allocator,
@@ -720,16 +750,22 @@ pub const SessionSet = struct {
         _ = self.records.swapRemove(index_value);
         self.removeFilter(allocator, index_value);
         if (self.index) |*index| {
-            _ = index.remove(removed.tag);
+            index.remove(removed.tag, index_value);
             if (index_value != last_index)
-                index.getPtr(moved_tag).?.* = @intCast(index_value);
-            if (self.records.items.len < index_downgrade_threshold) {
+                index.move(moved_tag, last_index, index_value);
+            // `compact` frees a large index outside the lock.
+            if (self.records.items.len < index_downgrade_threshold and index.slots.len <= 4096) {
                 index.deinit(allocator);
                 self.index = null;
             }
         }
-        if (self.expiry_session_cursor > self.records.items.len)
-            self.expiry_session_cursor = self.records.items.len;
+        if (self.groups.items.len != 0 and last_index % group_size == 0)
+            _ = self.groups.pop();
+        if (last_index == 0) {
+            self.oldest = never;
+            self.pass_group = 0;
+            self.pass_oldest = never;
+        }
     }
 
     pub fn expireBefore(
@@ -746,6 +782,10 @@ pub const SessionSet = struct {
         );
     }
 
+    /// Removes endpoints last seen before `cutoff_seconds`. Looks only at
+    /// groups whose bound is past the cutoff, and always at one of them, so a
+    /// call can exceed its budget by a few hundred endpoints. Once `done`, `oldest` is the
+    /// bound over everything that remains.
     pub fn expireBeforeObserved(
         self: *SessionSet,
         allocator: std.mem.Allocator,
@@ -754,62 +794,164 @@ pub const SessionSet = struct {
         observer: ?RemovalObserver,
     ) ExpireResult {
         var result: ExpireResult = .{};
-        while (result.examined_endpoints < endpoint_budget and
-            self.records.items.len != 0)
-        {
-            if (self.expiry_session_cursor >= self.records.items.len) {
-                self.expiry_session_cursor = 0;
-                self.expiry_endpoint_cursor = 0;
-            }
-            const record = &self.records.items[self.expiry_session_cursor];
-            if (self.expiry_endpoint_cursor >= record.endpoint_count)
-                self.expiry_endpoint_cursor = 0;
-            const expired = endpointAt(
-                record,
-                self.expiry_endpoint_cursor,
-            ).last_seen_seconds < cutoff_seconds;
-            result.examined_endpoints += 1;
-            if (expired) {
-                const removed_endpoint = endpointAt(
-                    record,
-                    self.expiry_endpoint_cursor,
-                );
-                if (observer) |value| value.on_removal(value.context, .{
-                    .owner_id = record.owner_id,
-                    .address = removed_endpoint.address,
-                    .seeder = record.seeder,
-                    .removed_session = record.endpoint_count == 1,
-                });
-                const ceased_multi_endpoint = record.endpoint_count == 2;
-                removeEndpointAt(
-                    self,
-                    allocator,
-                    record,
-                    self.expiry_endpoint_cursor,
-                );
-                result.removed_endpoints += 1;
-                if (ceased_multi_endpoint)
-                    result.ceased_multi_endpoint_sessions += 1;
-                if (record.endpoint_count == 0) {
-                    self.removeSessionAt(
-                        allocator,
-                        self.expiry_session_cursor,
-                    );
-                    result.removed_sessions += 1;
-                    self.expiry_endpoint_cursor = 0;
-                    continue;
+        var skipped: usize = 0;
+        while (self.pass_group * group_size < self.count()) {
+            // Reading a bound is far cheaper than looking at an endpoint.
+            if (result.examined_endpoints + skipped / 32 >= endpoint_budget) return result;
+            const group = self.pass_group;
+            var bound = if (self.groups.items.len == 0) self.oldest else self.groups.items[group];
+            if (bound < cutoff_seconds) {
+                bound = self.expireGroup(allocator, group, cutoff_seconds, observer, &result);
+                if (group < self.groups.items.len) self.groups.items[group] = bound;
+                // Expired records moved in from the end. Stay here.
+                if (bound < cutoff_seconds) continue;
+            } else skipped += 1;
+            self.pass_oldest = @min(self.pass_oldest, bound);
+            self.pass_group += 1;
+        }
+        self.oldest = self.pass_oldest;
+        self.pass_group = 0;
+        self.pass_oldest = never;
+        result.done = true;
+        return result;
+    }
+
+    /// Checks each record of a group, and those that move in from the end of
+    /// the set until `checks` runs out. Returns the oldest time that is left.
+    fn expireGroup(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        group: usize,
+        cutoff_seconds: u64,
+        observer: ?RemovalObserver,
+        result: *ExpireResult,
+    ) u64 {
+        var oldest: u64 = never;
+        var checks: usize = group_size * 2;
+        const first = group * group_size;
+        var i = @min(first + group_size, self.count());
+        while (i > first) {
+            i -= 1;
+            while (i < self.count()) {
+                if (checks != 0 and self.expireRecord(allocator, i, cutoff_seconds, observer, result)) {
+                    checks -= 1;
+                    continue; // The last record moved to `i`, if any is left.
                 }
-                self.updateFilter(self.expiry_session_cursor);
-                record.last_seen_seconds = newestEndpointTime(record);
-                continue;
-            }
-            self.expiry_endpoint_cursor += 1;
-            if (self.expiry_endpoint_cursor >= record.endpoint_count) {
-                self.expiry_endpoint_cursor = 0;
-                self.expiry_session_cursor += 1;
+                oldest = @min(oldest, oldestEndpointTime(&self.records.items[i]));
+                break;
             }
         }
-        return result;
+        return oldest;
+    }
+
+    /// True if the record lost its last endpoint and is gone.
+    fn expireRecord(
+        self: *SessionSet,
+        allocator: std.mem.Allocator,
+        i: usize,
+        cutoff_seconds: u64,
+        observer: ?RemovalObserver,
+        result: *ExpireResult,
+    ) bool {
+        const record = &self.records.items[i];
+        var endpoint_index: usize = 0;
+        while (endpoint_index < record.endpoint_count) {
+            const endpoint = endpointAt(record, endpoint_index);
+            result.examined_endpoints += 1;
+            if (endpoint.last_seen_seconds >= cutoff_seconds) {
+                endpoint_index += 1;
+                continue;
+            }
+            if (observer) |value| value.on_removal(value.context, .{
+                .owner_id = record.owner_id,
+                .address = endpoint.address,
+                .seeder = record.seeder,
+                .removed_session = record.endpoint_count == 1,
+            });
+            if (record.endpoint_count == 2)
+                result.ceased_multi_endpoint_sessions += 1;
+            removeEndpointAt(self, allocator, record, endpoint_index);
+            result.removed_endpoints += 1;
+            if (record.endpoint_count == 0) {
+                self.removeSessionAt(allocator, i);
+                result.removed_sessions += 1;
+                return true;
+            }
+            self.updateFilter(i);
+            record.last_seen_seconds = newestEndpointTime(record);
+        }
+        return false;
+    }
+
+    const shrink_step = 1024 * 1024;
+
+    /// Memory that `compact` replaced. Release it after unlocking: returning
+    /// a large block to the system can take milliseconds.
+    pub const Unused = struct {
+        records: []Record = &.{},
+        index: TagIndex = .{},
+
+        pub fn large(self: *const Unused) bool {
+            return self.records.len * @sizeOf(Record) + self.index.slots.len * 8 > 64 * 1024;
+        }
+
+        pub fn release(self: *Unused, allocator: std.mem.Allocator) void {
+            freeInSteps(allocator, self.records);
+            freeInSteps(allocator, self.index.slots);
+            self.* = .{};
+        }
+
+        /// Unmapping one large block makes every thread that needs new
+        /// memory wait until it is done.
+        fn freeInSteps(allocator: std.mem.Allocator, block: anytype) void {
+            var left = block;
+            const step = shrink_step / @sizeOf(@typeInfo(@TypeOf(block)).pointer.child);
+            while (left.len > step) left = allocator.remap(left, left.len - step) orelse break;
+            allocator.free(left);
+        }
+    };
+
+    /// Gives up memory that a shrunken set no longer needs. One call copies
+    /// at most 1,024 records or returns at most 1 MiB in place, so that it
+    /// stays short under a lock. A larger set shrinks over several calls.
+    pub fn compact(self: *SessionSet, allocator: std.mem.Allocator) Unused {
+        var unused: Unused = .{};
+        const n = self.count();
+        if (n == 0) {
+            unused.records = self.records.allocatedSlice();
+            self.records = .empty;
+            self.groups.clearAndFree(allocator);
+            if (self.index) |index| unused.index = index;
+            self.index = null;
+            return unused;
+        }
+        const old = self.records.allocatedSlice();
+        if (old.len >= n * 4 and old.len > 8) {
+            if (n > 1024) {
+                const capacity = @max(n * 2, old.len -| shrink_step / @sizeOf(Record));
+                if (allocator.remap(old, capacity)) |memory| {
+                    self.records.items.ptr = memory.ptr;
+                    self.records.capacity = capacity;
+                }
+            } else if (allocator.alloc(Record, n * 2)) |memory| {
+                @memcpy(memory[0..n], self.records.items);
+                self.records.items = memory[0..n];
+                self.records.capacity = memory.len;
+                unused.records = old;
+            } else |_| {}
+        }
+        if (self.index) |index| {
+            if (n < index_downgrade_threshold) {
+                unused.index = index;
+                self.index = null;
+            } else if (n <= 1024 and index.slots.len >= n * 8) {
+                if (self.indexFor(allocator, n * 2)) |smaller| {
+                    unused.index = index;
+                    self.index = smaller;
+                } else |_| {}
+            }
+        }
+        return unused;
     }
 
     /// Reports every endpoint which will be discarded by `deinit`. The
@@ -839,7 +981,7 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
     ) usize {
-        return self.sampleInto(output, output.len, exclude, requester, required_family, random_seed);
+        return self.sampleInto(output, output.len, exclude, requester, required_family, random_seed, 0);
     }
 
     /// Write peers directly into an announce result, preserving its statistics.
@@ -852,9 +994,24 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
     ) void {
+        self.sampleLive(result, wanted, exclude, requester, required_family, random_seed, 0);
+    }
+
+    /// `sampleCompact` without endpoints last seen before `cutoff_seconds`,
+    /// which clean-up has not removed yet.
+    pub fn sampleLive(
+        self: *const SessionSet,
+        result: *types.AnnounceResult,
+        wanted: usize,
+        exclude: ?SessionTag,
+        requester: types.IpAddress,
+        required_family: ?types.AddressFamily,
+        random_seed: u64,
+        cutoff_seconds: u64,
+    ) void {
         result.peers_v4_len = 0;
         result.peers_v6_len = 0;
-        _ = self.sampleInto(result, @min(wanted, types.max_numwant), exclude, requester, required_family, random_seed);
+        _ = self.sampleInto(result, @min(wanted, types.max_numwant), exclude, requester, required_family, random_seed, cutoff_seconds);
     }
 
     // At most one returned peer per eligible endpoint. Hidden sessions,
@@ -892,6 +1049,7 @@ pub const SessionSet = struct {
         requester: types.IpAddress,
         required_family: ?types.AddressFamily,
         random_seed: u64,
+        cutoff_seconds: u64,
     ) usize {
         if (self.visible_count == 0 or limit == 0) return 0;
         const wanted = if (required_family) |family| self.familyLimit(limit, exclude, family) else limit;
@@ -923,16 +1081,16 @@ pub const SessionSet = struct {
                 if (candidates.count == 1) {
                     const i = candidates.xor;
                     const record = &self.records.items[i];
-                    if (chooseEndpoint(record, requester, requester_scope, required_family, random_seed ^ i)) |endpoint| {
+                    if (chooseEndpoint(record, requester, requester_scope, required_family, random_seed ^ i, cutoff_seconds)) |endpoint| {
                         emit(output, 0, record, endpoint);
                         return 1;
                     }
                     return 0;
                 }
-                return self.walk(output, @min(limit, candidates.count), exclude, requester, requester_scope, required_family, random_seed, true, bits);
+                return self.walk(output, @min(limit, candidates.count), exclude, requester, requester_scope, required_family, random_seed, cutoff_seconds, true, bits);
             }
         }
-        return self.walk(output, wanted, exclude, requester, requester_scope, required_family, random_seed, false, 0);
+        return self.walk(output, wanted, exclude, requester, requester_scope, required_family, random_seed, cutoff_seconds, false, 0);
     }
 
     inline fn walk(
@@ -944,6 +1102,7 @@ pub const SessionSet = struct {
         requester_scope: types.AddressScope,
         required_family: ?types.AddressFamily,
         random_seed: u64,
+        cutoff_seconds: u64,
         comptime filtered: bool,
         bits: u8,
     ) usize {
@@ -958,6 +1117,7 @@ pub const SessionSet = struct {
         var cursor: usize = @intCast(random_seed % count_value);
         var visited: usize = 0;
         var written: usize = 0;
+        var expired: usize = 0;
         while (visited < count_value and written < wanted) : (visited += 1) {
             if (filtered) {
                 if (self.filter.?.masks[cursor] & bits == 0) {
@@ -967,7 +1127,10 @@ pub const SessionSet = struct {
                 }
             }
             const record = &self.records.items[cursor];
-            if (record.visible and (exclude == null or
+            if (record.last_seen_seconds < cutoff_seconds) {
+                expired += 1;
+                if (expired == max_expired_skips) break;
+            } else if (record.visible and (exclude == null or
                 !std.mem.eql(u8, &record.tag, &exclude.?)))
             {
                 if (chooseEndpoint(
@@ -976,6 +1139,7 @@ pub const SessionSet = struct {
                     requester_scope,
                     required_family,
                     random_seed ^ cursor,
+                    cutoff_seconds,
                 )) |endpoint| {
                     emit(output, written, record, endpoint);
                     written += 1;
@@ -1160,15 +1324,26 @@ fn newestEndpointTime(record: *const Record) u64 {
     return newest;
 }
 
-fn chooseEndpoint(
+fn oldestEndpointTime(record: *const Record) u64 {
+    var oldest: u64 = never;
+    for (0..record.endpoint_count) |i|
+        oldest = @min(oldest, endpointAt(record, i).last_seen_seconds);
+    return oldest;
+}
+
+/// Inlined so that the sampling loop does not branch on the address family of
+/// each peer; that branch is unpredictable in a mixed swarm.
+inline fn chooseEndpoint(
     record: *const Record,
     requester: types.IpAddress,
     requester_scope: types.AddressScope,
     required_family: ?types.AddressFamily,
     rotation_seed: u64,
+    cutoff_seconds: u64,
 ) ?EndpointRecord {
     if (record.endpoint_count == 1) {
         const endpoint = record.inline_endpoint;
+        if (endpoint.last_seen_seconds < cutoff_seconds) return null;
         if (required_family) |family| {
             if (endpoint.address.family() != family) return null;
         }
@@ -1184,6 +1359,7 @@ fn chooseEndpoint(
     var equivalent: usize = 0;
     for (0..record.endpoint_count) |i| {
         const endpoint = endpointAt(record, i);
+        if (endpoint.last_seen_seconds < cutoff_seconds) continue;
         if (!types.IpAddress.canReachScoped(
             requester,
             requester_scope,
@@ -1905,7 +2081,7 @@ fn expectFamilyParity(set: *const SessionSet, requester: types.IpAddress, exclud
                 const cursor: usize = @intCast((seed % n + i * stride) % n);
                 const record = &set.records.items[cursor];
                 if (!record.visible or (exclude != null and std.mem.eql(u8, &record.tag, &exclude.?))) continue;
-                const slot = chooseEndpoint(record, requester, requester.scope(), family, seed ^ cursor) orelse continue;
+                const slot = chooseEndpoint(record, requester, requester.scope(), family, seed ^ cursor, 0) orelse continue;
                 try std.testing.expect(expected < actual);
                 try std.testing.expectEqual(record.tag, samples[expected].tag);
                 try std.testing.expectEqual(slot, samples[expected].endpoint);

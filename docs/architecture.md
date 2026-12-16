@@ -152,11 +152,11 @@ unlock.
 
 ## State model and invariants
 
-A shard maps an info hash to a separately allocated swarm and tracks sweep
-keys and a cursor. One swarm owns its access class, groups, completion count
+A shard maps an info hash to a separately allocated swarm and lists the due
+time of each for clean-up. One swarm owns its access class, groups, completion count
 and SessionSet. Dense records use swap removal. A small set uses linear
-lookup, attempts an index at 48 records and drops it below 24. The moved
-record's tag must point to its new slot. Index creation can fall back to
+lookup, attempts an index ([tag_index.zig](../src/core/tag_index.zig)) at 48
+records and drops it below 24. The moved record's tag must point to its new slot. Index creation can fall back to
 linear lookup on allocation failure. A record stores one endpoint inline and
 allocates three overflow slots only when needed. Limits are four addresses
 total and two per family or lower configured values.
@@ -197,10 +197,34 @@ still requires the normal visibility, family and scope checks. The
 [implementation and measurements](core-implementation.md#8-measured-results)
 show the workload where this helps and the cost per swarm.
 
-The sweeper rotates shards and charges for swarm visits and endpoint checks,
-with up to 64 endpoint checks per visit. Empty shard traversal and lock waits
-still consume wall time. Budget both sweep frequency and work per call.
-Avoid interpreting a budget of one as one endpoint guaranteed to expire.
+**Clean-up.** Expired endpoints are found without scanning the population.
+Every level keeps a time that is never later than the truth:
+
+| Level | Bound | Space |
+| --- | --- | --- |
+| 64 sessions of a swarm | Oldest endpoint in the group | 8 bytes per group, only above 64 sessions |
+| Swarm | Oldest endpoint; with the timeout it gives the swarm's due time | 8 bytes in the swarm, 8 in the shard's list |
+| 64 swarms of a shard | Earliest due time | 8 bytes per group |
+
+A renewal only makes the truth later, so it updates no bound. An insertion or
+an earlier clock lowers the bounds it affects. Clean-up opens a group when its
+bound has passed, removes what expired and stores the exact new bound. A live
+group is therefore opened about once per `peer_timeout_seconds` minus the age of
+its oldest peer, and the work follows the announce rate.
+
+- The service cleans every shard once in 30 seconds, on a thread of its own.
+  Accounting, status, metrics and database maintenance run on other threads.
+  It looks for cancellation every few milliseconds.
+- A shard lock covers at most 256 units of work plus about 200 sessions. Between
+  two holds a waiting announce goes first (`maintenance.unlockForOthers`).
+- Sampling skips endpoints past their timeout itself and gives up after 512
+  expired sessions, so a swarm that just lost most of its peers can return fewer
+  peers than it has until it is cleaned.
+- Memory of expired peers is reused for other swarms. Large blocks go back to
+  the system in steps of 1 MiB, outside the lock.
+- Timeouts release principal quotas but queue no accounting observation. They do
+  not depend on the accounting queues.
+- `Store.expire(now, budget)` serves embedded hosts with the same mechanism.
 
 ## Accounting and cache behavior
 

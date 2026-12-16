@@ -12,6 +12,24 @@ release version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Clients that vanish without a `stopped` event are now removed about 30 seconds
+  after `peer_timeout_seconds`, however many peers, swarms and shards there are.
+  Before, large swarms could keep them for hours or days.
+- Announce replies no longer contain peers past their timeout.
+- The tracker no longer slows down as peers come and go. Finding a new peer in a
+  large swarm, a new torrent or a new source network took longer and longer.
+- Memory of expired peers can be used by other swarms.
+- The rate limiter drops idle source networks within minutes at any table size,
+  instead of checking 128 per second, and now also for remote management.
+
+### Changed
+
+- Clean-up runs on its own thread. Its work follows the number of announces,
+  and it holds no lock for long.
+- Swarms with thousands of peers need about 15 percent less memory.
+
 ## [0.3.1] - 2026-12-16
 
 ZOpenTracker is a modern, lightweight BitTorrent tracker for public trackers,
