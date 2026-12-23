@@ -50,7 +50,6 @@ pub const Snapshot = struct {
     accounting_committed: u64 = 0,
     accounting_queue_full: u64 = 0,
     accounting_rejected: u64 = 0,
-    accounting_reconciliation_rejected: u64 = 0,
     accounting_unpersisted_stops: u64 = 0,
     accounting_incident_persist_failures: u64 = 0,
     accounting_commit_failures: u64 = 0,
@@ -64,6 +63,7 @@ pub const Snapshot = struct {
     accounting_last_checkpoint_age_seconds: u64 = 0,
     accounting_evidence_pruned: u64 = 0,
     accounting_evidence_prune_failures: u64 = 0,
+    accounting_history_pruned: u64 = 0,
     accounting_last_evidence_prune_age_seconds: u64 = 0,
     reachability_enabled: bool = false,
     reachability_workers: usize = 0,
@@ -356,9 +356,6 @@ pub const Metrics = struct {
             \\# Private announces rejected because accounting capacity was unavailable
             \\zopentracker_accounting_rejected_total {d}
             \\
-            \\# Private announces rejected during an exact reconciliation fence
-            \\zopentracker_accounting_reconciliation_rejected_total {d}
-            \\
             \\# Stopped announces applied to memory without a durable accounting observation
             \\zopentracker_accounting_unpersisted_stops_total {d}
             \\
@@ -398,6 +395,9 @@ pub const Metrics = struct {
             \\# Bounded evidence-retention transactions that failed
             \\zopentracker_accounting_evidence_prune_failures_total {d}
             \\
+            \\# Old announce history rows merged into totals and removed
+            \\zopentracker_accounting_history_pruned_total {d}
+            \\
             \\# Seconds since the most recent evidence-retention attempt
             \\zopentracker_accounting_last_evidence_prune_age_seconds {d}
             \\
@@ -433,7 +433,6 @@ pub const Metrics = struct {
             snapshot.accounting_committed,
             snapshot.accounting_queue_full,
             snapshot.accounting_rejected,
-            snapshot.accounting_reconciliation_rejected,
             snapshot.accounting_unpersisted_stops,
             snapshot.accounting_incident_persist_failures,
             snapshot.accounting_commit_failures,
@@ -447,6 +446,7 @@ pub const Metrics = struct {
             snapshot.accounting_last_checkpoint_age_seconds,
             snapshot.accounting_evidence_pruned,
             snapshot.accounting_evidence_prune_failures,
+            snapshot.accounting_history_pruned,
             snapshot.accounting_last_evidence_prune_age_seconds,
             @intFromBool(snapshot.reachability_enabled),
             snapshot.reachability_queue_depth,
@@ -620,13 +620,13 @@ test "metrics schema has bounded labels and no attacker values" {
         .udp_workers = 5,
         .ready = true,
         .accounting_wal_bytes = 4096,
-        .accounting_reconciliation_rejected = 3,
         .accounting_incident_persist_failures = 4,
         .accounting_checkpoints = 7,
         .accounting_checkpoint_failures = 2,
         .accounting_last_checkpoint_age_seconds = 13,
         .accounting_evidence_pruned = 17,
         .accounting_evidence_prune_failures = 1,
+        .accounting_history_pruned = 23,
         .accounting_last_evidence_prune_age_seconds = 19,
         .reachability_enabled = true,
         .reachability_workers = 2,
@@ -724,7 +724,6 @@ test "metrics schema has bounded labels and no attacker values" {
         "zopentracker_management_active_connections 2\n",
         "zopentracker_management_active_tls_handshakes 1\n",
         "zopentracker_accounting_wal_bytes 4096\n",
-        "zopentracker_accounting_reconciliation_rejected_total 3\n",
         "zopentracker_accounting_incident_persist_failures_total 4\n",
         "zopentracker_accounting_checkpoints_total 7\n",
         "zopentracker_accounting_checkpoint_failures_total 2\n",

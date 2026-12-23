@@ -39,6 +39,15 @@ pub fn check(rc: c_int) Error!void {
     };
 }
 
+/// Whether the last error says that the file's size limit does not fit into the
+/// address space.
+pub fn lastWasAddressSpace() bool {
+    return switch (last_code) {
+        c.MDBX_ENOMEM, c.MDBX_TOO_LARGE, c.MDBX_UNABLE_EXTEND_MAPSIZE => true,
+        else => false,
+    };
+}
+
 pub fn lastErrorText() []const u8 {
     return std.mem.span(c.mdbx_strerror(last_code));
 }
@@ -61,6 +70,15 @@ pub const Durability = enum {
     safe_nosync,
 };
 
+/// 32-bit targets map the whole file into a 2-4 GiB address space: libmdbx
+/// caps them at MAX_MAPSIZE32 (0x7f000000, or 0x38000000 = 896 MiB on 32-bit
+/// Windows), so they get 768 MiB, which fits both limits with room for the
+/// process.
+pub const default_size_upper: isize = if (@bitSizeOf(usize) >= 64)
+    1024 * 1024 * 1024 * 1024
+else
+    768 * 1024 * 1024;
+
 pub const OpenOptions = struct {
     read_only: bool = false,
     create: bool = false,
@@ -68,14 +86,10 @@ pub const OpenOptions = struct {
     /// keeps others out until the environment is closed.
     exclusive: bool = false,
     durability: Durability = .durable,
-    /// Hard upper bound of the data file. 32-bit targets map the whole file
-    /// into a 2-4 GiB address space: libmdbx caps them at MAX_MAPSIZE32
-    /// (0x7f000000, or 0x38000000 = 896 MiB on 32-bit Windows), so they
-    /// get 768 MiB, which fits both limits with room for the process.
-    size_upper: isize = if (@bitSizeOf(usize) >= 64)
-        64 * 1024 * 1024 * 1024
-    else
-        768 * 1024 * 1024,
+    /// Hard upper bound of the data file. It reserves address space, not
+    /// memory or disk, and is stored in the file. Null keeps the bound an
+    /// existing file has.
+    size_upper: ?isize = default_size_upper,
     growth_step: isize = 16 * 1024 * 1024,
     shrink_threshold: isize = 64 * 1024 * 1024,
     max_readers: u64 = 256,
@@ -84,7 +98,23 @@ pub const OpenOptions = struct {
 pub const Env = struct {
     handle: *c.MDBX_env,
 
+    /// Some systems have too little address space for a large bound, such as
+    /// 64-bit RISC-V with 39-bit addresses. Those get the largest half,
+    /// quarter and so on that can be mapped, down to 64 GiB.
     pub fn open(path: []const u8, options: OpenOptions) !Env {
+        var attempt = options;
+        while (true) {
+            return openOnce(path, attempt) catch |err| {
+                const size: i64 = attempt.size_upper orelse return err;
+                if (!lastWasAddressSpace() or options.read_only or size <= 64 << 30)
+                    return err;
+                attempt.size_upper = @intCast(@divTrunc(size, 2));
+                continue;
+            };
+        }
+    }
+
+    fn openOnce(path: []const u8, options: OpenOptions) !Env {
         quietLogging();
         var raw: ?*c.MDBX_env = null;
         try check(c.mdbx_env_create(&raw));
@@ -92,12 +122,12 @@ pub const Env = struct {
         errdefer _ = c.mdbx_env_close_ex(env, true);
         try check(c.mdbx_env_set_option(env, c.MDBX_opt_max_db, 4));
         try check(c.mdbx_env_set_option(env, c.MDBX_opt_max_readers, options.max_readers));
-        if (!options.read_only)
+        if (!options.read_only) if (options.size_upper) |size_upper|
             try check(c.mdbx_env_set_geometry(
                 env,
                 -1,
                 -1,
-                options.size_upper,
+                size_upper,
                 options.growth_step,
                 options.shrink_threshold,
                 -1,

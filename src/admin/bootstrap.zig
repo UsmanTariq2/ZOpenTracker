@@ -227,9 +227,9 @@ const tls_config =
     \\  "accounting": {
     \\    "enabled": true,
     \\    "history_key_file": "accounting-history.key",
-    \\    "queue_capacity": 4096,
+    \\    "queue_capacity": 16384,
     \\    "maximum_batch": 4096,
-    \\    "commit_interval_milliseconds": 100,
+    \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
     \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,
@@ -277,9 +277,9 @@ const plaintext_config =
     \\  "accounting": {
     \\    "enabled": true,
     \\    "history_key_file": "accounting-history.key",
-    \\    "queue_capacity": 4096,
+    \\    "queue_capacity": 16384,
     \\    "maximum_batch": 4096,
-    \\    "commit_interval_milliseconds": 100,
+    \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
     \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,

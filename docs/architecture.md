@@ -273,8 +273,8 @@ loses only uncommitted transactions, and no recovery runs at startup.
 ([commands.zig](../src/runtime/commands.zig)). Stores from
 the SQLite builds are refused (`LegacySqliteDatabase`) and must be
 re-initialised; there is no import before 1.0. [Storage](storage.md) has
-the layout, invariants, recovery, migration rules, measurements and supply
-chain.
+the layout, what the ledger keeps, invariants, recovery, migration rules,
+measurements and supply chain.
 
 ## UDP sockets, I/O backends and batching
 

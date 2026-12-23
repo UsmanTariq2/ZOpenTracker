@@ -13,7 +13,7 @@ pub const model = @import("model.zig");
 pub const Tx = table.Tx;
 
 /// On-disk format version of the key spaces and record layouts.
-pub const current_format: u32 = 1;
+pub const current_format: u32 = 2;
 const magic = "zopentracker-control-store";
 
 const magic_key = [_]u8{ 0, 0, 'm' };
@@ -69,6 +69,8 @@ pub const Store = struct {
     /// accounting pipeline uses it so a stalled writer degrades admission
     /// instead of stalling the commit loop (docs/storage.md).
     busy_timeout: ?BusyTimeout = null,
+    /// Which numbers new rows take when several stores share one sequence.
+    numbering: Tx.Numbering = .{},
 
     pub const BusyTimeout = struct {
         io: std.Io,
@@ -76,7 +78,7 @@ pub const Store = struct {
     };
 
     pub fn initialize(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
-        var store = try acquire(allocator, path, .create);
+        var store = try acquire(allocator, path, .create, null);
         errdefer store.close();
         var tx = try store.write();
         defer tx.deinit();
@@ -93,7 +95,7 @@ pub const Store = struct {
     /// writes the whole initialization transaction and exits the process
     /// with `exit_code` before committing, as a crash would.
     pub fn crashDuringInitialization(allocator: std.mem.Allocator, path: []const u8, exit_code: u8) !noreturn {
-        var store = try acquire(allocator, path, .create);
+        var store = try acquire(allocator, path, .create, null);
         var tx = try store.write();
         try writeInitialFormat(&tx, 0);
         std.process.exit(exit_code);
@@ -106,7 +108,7 @@ pub const Store = struct {
     /// administrator, matching the state an interrupted SQLite migration
     /// used to leave). Any other store without the magic is refused.
     pub fn migrate(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
-        var store = try acquire(allocator, path, .existing);
+        var store = try acquire(allocator, path, .existing, null);
         errdefer store.close();
         {
             var tx = try store.write();
@@ -126,7 +128,20 @@ pub const Store = struct {
     /// Opens an existing store. Writable opens upgrade older formats in
     /// place, in one transaction, before returning.
     pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) !Store {
-        var store = try acquire(allocator, path, if (read_only) .read_only else .existing);
+        return openWithLimit(allocator, path, read_only, null);
+    }
+
+    /// `open` with an upper bound for the file size, in GiB. Null keeps the
+    /// bound stored in the file, so that a command run beside the tracker does
+    /// not change it. The first handle to a file decides for all others of the
+    /// process.
+    pub fn openWithLimit(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        read_only: bool,
+        maximum_size_gib: ?u32,
+    ) !Store {
+        var store = try acquire(allocator, path, if (read_only) .read_only else .existing, maximum_size_gib);
         errdefer store.close();
         try store.checkFormat(!read_only);
         return store;
@@ -135,7 +150,7 @@ pub const Store = struct {
     /// Opens an existing store for writing and keeps every other process
     /// out. error.Busy when one, such as a running tracker, has it open.
     pub fn openExclusive(allocator: std.mem.Allocator, path: []const u8) !Store {
-        var store = try acquire(allocator, path, .exclusive);
+        var store = try acquire(allocator, path, .exclusive, null);
         errdefer store.close();
         try store.checkFormat(true);
         return store;
@@ -160,7 +175,12 @@ pub const Store = struct {
         self.* = undefined;
     }
 
-    fn acquire(allocator: std.mem.Allocator, path: []const u8, mode: OpenMode) !Store {
+    fn acquire(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        mode: OpenMode,
+        maximum_size_gib: ?u32,
+    ) !Store {
         if (path.len == 0) return error.InvalidDatabasePath;
         lockRegistry();
         defer unlockRegistry();
@@ -178,11 +198,15 @@ pub const Store = struct {
         if (mode == .existing or mode == .exclusive) {
             // libmdbx creates missing files on read-write open; probe with
             // a read-only open first so a missing store is an error.
-            var probe = mdbx.Env.open(path, .{ .read_only = true }) catch |err| switch (err) {
+            if (mdbx.Env.open(path, .{ .read_only = true })) |opened| {
+                var probe = opened;
+                probe.close();
+            } else |err| switch (err) {
                 error.FileNotFound => return error.DatabaseNotFound,
-                else => return err,
-            };
-            probe.close();
+                // A file from a machine with more address space may have a
+                // bound this one cannot map. The open below lowers it.
+                else => if (!mdbx.lastWasAddressSpace()) return err,
+            }
         }
         const shared = try std.heap.page_allocator.create(Shared);
         errdefer std.heap.page_allocator.destroy(shared);
@@ -195,10 +219,17 @@ pub const Store = struct {
             .next = registry,
         };
         errdefer std.heap.page_allocator.free(shared.path);
+        const size_upper: ?isize = if (mode == .create or @bitSizeOf(usize) < 64)
+            mdbx.default_size_upper
+        else if (maximum_size_gib) |gib|
+            @intCast(@as(i64, gib) << 30)
+        else
+            null;
         shared.env = mdbx.Env.open(path, .{
             .read_only = mode.readsOnly(),
             .create = mode == .create,
             .exclusive = mode == .exclusive or mode == .exclusive_read_only,
+            .size_upper = size_upper,
         }) catch |err| switch (err) {
             error.FileNotFound => return if (mode == .create) err else error.DatabaseNotFound,
             else => return err,
@@ -256,6 +287,7 @@ pub const Store = struct {
             .txn = txn,
             .dbi = self.shared.dbi,
             .arena = .init(self.allocator),
+            .numbering = self.numbering,
         };
     }
 
@@ -269,6 +301,7 @@ pub const Store = struct {
             .txn = try self.beginWriteWithin(.{ .io = io, .milliseconds = milliseconds }),
             .dbi = self.shared.dbi,
             .arena = .init(self.allocator),
+            .numbering = self.numbering,
         };
     }
 
@@ -300,6 +333,7 @@ pub const Store = struct {
             .txn = try self.shared.env.beginChild(parent.txn),
             .dbi = self.shared.dbi,
             .arena = .init(self.allocator),
+            .numbering = parent.numbering,
         };
     }
 
@@ -343,7 +377,7 @@ pub const Store = struct {
             if (space == 0) continue;
             var known = false;
             inline for (model.all_tables) |T| {
-                if (T.space == space) known = true;
+                if (T.space == space and (current.key[2] != 0 or T.owns(current.key))) known = true;
             }
             if (!known) return error.IntegrityCheckFailed;
         }
@@ -360,7 +394,7 @@ pub const Store = struct {
     }
 
     pub fn verifyBackup(allocator: std.mem.Allocator, path: []const u8) !void {
-        var backup = try acquire(allocator, path, .exclusive_read_only);
+        var backup = try acquire(allocator, path, .exclusive_read_only, null);
         defer backup.close();
         try backup.checkFormat(false);
         try backup.integrityCheck(allocator);
@@ -628,7 +662,7 @@ test "explicit migrate completes an interrupted initialization only" {
     {
         // The environment exists but the initialization transaction never
         // committed, as after a crash inside `initialize`.
-        var bare = try Store.acquire(std.testing.allocator, path, .create);
+        var bare = try Store.acquire(std.testing.allocator, path, .create, null);
         bare.close();
     }
     try std.testing.expectError(error.SchemaNotInitialized, Store.open(std.testing.allocator, path, false));
@@ -712,4 +746,20 @@ test "bounded writes fail with DatabaseBusy while another writer holds the slot"
     holder.deinit();
     var after = try fixture.store.writeWithin(std.testing.io, 50);
     after.deinit();
+}
+
+test "an existing store takes over a new size limit and keeps it" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const created = (try fixture.store.info()).map_size;
+    try std.testing.expect(created >= 64 << 30);
+    for ([_]?u32{ 64, null, 8192, null }, [_]u64{ 64, 64, 8192, 8192 }) |gib, expected| {
+        fixture.store.close();
+        fixture.store = try Store.openWithLimit(std.testing.allocator, fixture.path, false, gib);
+        const size = (try fixture.store.info()).map_size;
+        // Systems with little address space get less than they ask for.
+        try std.testing.expect(size == expected << 30 or size <= created);
+        try fixture.store.integrityCheck(std.testing.allocator);
+    }
 }

@@ -85,16 +85,15 @@ test suite.
 - `mdbx_env_copy` gives a consistent, compacted online backup.
 - A single amalgamated C file with no threads or global constructors. It
   builds unmodified with `zig cc` for every target the tracker ships.
-- It saved 348–406 KB per binary and the accounting pipeline is about 4.7x
-  faster (numbers below).
+- It saved 348–406 KB per binary, and the accounting pipeline was about 4.7x
+  faster than with SQLite in the best case (numbers below).
 
 Trade-offs accepted:
 
 - One writer. Writes from the management API and the accounting pipeline
   serialise. Both use a bounded wait (see "Writer contention").
 - The data file is pre-allocated in 16 MiB growth steps, so a small store
-  occupies more disk than SQLite did (about 48 MiB after 100,000 ledger rows,
-  versus 11 MiB).
+  occupies more disk than SQLite did.
 - The upstream author distributes primary sources outside GitHub only
   (see "Supply chain").
 
@@ -109,17 +108,39 @@ Binary size, stripped, `-Doptimize=small -Dtls-backend=mbedtls
 | aarch64-linux | 1,730,096 | 1,323,840 | 406,256 (23.5%) |
 | x86_64-windows | 2,241,024 | 1,854,464 | 386,560 (17.2%) |
 
-Accounting pipeline throughput, `zig build bench-accounting` (ReleaseFast,
-100,000 observations over 1,024 sessions, 4,000 observations per batch,
-durable commit per batch, one x86_64 Linux machine, three alternating runs):
+Accounting throughput, `zig build bench-accounting` (ReleaseFast, a durable
+commit per batch of up to 4,096 announces). Ryzen 7 9700X, WD Blue SN5000 NVMe
+drive, btrfs with zstd compression, 2026-12-22, lowest and highest of three
+alternating runs. Other work used the drive at the same time, so compare within
+a row:
 
-| Store | Admission (obs/s) | Durable (obs/s) | Commit latency p50 / p99 | File after run |
-| --- | ---: | ---: | --- | ---: |
-| SQLite 3.55, WAL | 39,306 – 39,426 | 37,039 – 37,136 | ≤131 ms / ≤131 ms | 11,669,504 |
-| libmdbx 0.14.4 | 183,433 – 186,120 | 173,108 – 175,522 | ≤33 ms / ≤33 ms | 50,331,648 |
+| Workload | 0.3.1, updates/s | Now, updates/s | File, 0.3.1 | File, now |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000 sessions, 5,000 users, 10,000 torrents | 9,100 – 10,300 | 14,000 – 17,300 | 480 MiB | 304 MiB |
+| The same with a bonus policy on | 7,300 – 10,100 | 8,800 – 12,700 | 480 MiB | 400 MiB |
+| 500,000 sessions, 25,000 users, 50,000 torrents | 4,000 – 4,800 | 4,900 – 5,000 | 1,200 MiB | 1,056 MiB |
+| Best case: 1,024 sessions, one user, one torrent | 88,000 – 130,000 | 110,000 – 217,000 | 48 MiB | 16 MiB |
 
-The benchmark covers the queue, reducer, ledger and aggregate writes and the
-durable drain. It excludes networking and TLS.
+- The best case rewrites the same few pages. It shows the cost of the code, not
+  the speed of a tracker. Earlier versions of this page gave only that workload,
+  as 173,000 – 175,500 updates/s.
+- The rate falls as the database grows, because each announce changes several
+  pages in different places.
+- With memory limited to 600 MB and a 2.4 GB file, the rate fell to between 360
+  and 1,900 updates/s.
+- The benchmark covers the queue, reducer, database writes and the final drain.
+  It excludes networking and TLS.
+
+When libmdbx replaced SQLite 3.55, SQLite managed 37,039 – 37,136 updates/s in
+the best case, against 173,108 – 175,522 with libmdbx.
+
+**Read-ahead** is left to libmdbx, which turns it off when the file is larger
+than the free memory. Turning it off always was tested with that 2.4 GB file and
+rejected: after a cold start, the first 40,000 updates ran at 1,500 – 2,200/s
+instead of 2,600 – 3,800/s, and a cold reconciliation took 12 seconds instead of
+1.5. Loading the accounts took the same time. It did help under the 600 MB
+limit, by a factor of about two to three, because libmdbx does not see the
+memory limit of a container.
 
 ## Layout
 
@@ -129,8 +150,15 @@ next to it. The lock file holds no data and is recreated if deleted while no
 process has the store open.
 
 Environment flags: `MDBX_NOSUBDIR | MDBX_NOSTICKYTHREADS | MDBX_LIFORECLAIM`.
-Commits are durable (`fsync`) by default. Geometry: upper bound 64 GiB,
-growth step 16 MiB, shrink threshold 64 MiB, 256 reader slots.
+Commits are durable (`fsync`) by default. Geometry: growth step 16 MiB, shrink
+threshold 64 MiB, 256 reader slots.
+
+**Size limit.** `data.maximum_size_gib` sets the upper bound of the file, 1,024
+GiB by default. It reserves address space, not memory or disk. The tracker
+applies it to an existing file at every start, so a file made by 0.3.1, which
+stopped at 64 GiB, can grow further. The bound is stored in the file, and
+commands such as `database migrate` leave it alone. If the system cannot map
+that much, the tracker tries half, a quarter and so on, down to 64 GiB.
 
 Everything lives in the unnamed main map. Keys start with a two-byte,
 big-endian space id:
@@ -186,11 +214,33 @@ and covered by tests.
   its score contribution. Creating a user also creates its totals row
   (`model.createUser`).
 - **Reconciliation.** `reconcileAccounting` recomputes user and per-torrent
-  totals from the ledger and manual adjustments inside one read transaction
-  and reports any difference.
+  totals from the ledger, manual adjustments and the bonus ledger inside one
+  read transaction and reports any difference.
 - **Integrity check.** `Store.integrityCheck` (used by `database check`)
   verifies the format record, that every index entry points at a row whose
   re-encoded index key matches, and that no key belongs to an unknown space.
+
+### What the ledger keeps
+
+The ledger does not hold a row for every announce:
+
+| Row | When | Kept |
+| --- | --- | --- |
+| `completion` | A download finishes | For good |
+| Any announce with seeding time | Only while a bonus policy is on, because accrual reads these rows | Until credited and 24 hours old |
+| `rollup` | One per user and torrent: the sum of all other announces and of removed rows | For good |
+
+- Rollup rows have a negative id and no time, so no scan for new or overlapping
+  seeding rows sees them. With them, reconciliation still adds up exactly.
+- Manual adjustments, held credits and bonus entries are separate tables, and
+  every row of them is kept.
+- Up to 0.3.1 each announce left a row for good. The accounting writer removes
+  those rows in the background once they are 24 hours old and adds them to the
+  rollups. Each step is one transaction of 64 to 4,096 rows, sized to take about
+  25 ms, and the steps take at most half of the writer's time.
+  `zopentracker_accounting_history_pruned_total` counts the removed rows.
+- The file does not get smaller unless free space is at its end. New data
+  reuses the space. A `backup create` copy is compact.
 
 Errors keep their old HTTP mapping. Unique, duplicate and check violations
 surface as `DatabaseConstraintOrWriteFailed` (409).
@@ -243,9 +293,11 @@ default mode.
   (`zig build install-test-driver`) completes it with
   the current format and default policy rows, but no administrator. A file
   that has any keys but no magic is never touched.
-- **Accounting.** Recovery semantics are unchanged from the SQLite design:
-  - Every observation carries a unique `source_observation_id`, so replaying
-    a batch after a crash cannot double-count it.
+- **Accounting.**
+  - Queued announces are in memory only, so a crash cannot replay them. A batch
+    whose transaction fails left nothing behind and is tried again. If an error
+    comes after the commit may have reached the disk, libmdbx refuses all
+    further work until the tracker is restarted.
   - Sessions persist their last cumulative counters. The next announce after
     a restart computes the delta against the durable baseline.
   - A stopped-cleanup transition that could not be persisted is recorded as
@@ -368,5 +420,6 @@ needs more than one core of write throughput, the planned design is:
   each copy's last transaction id. Restoring needs a matching shard count.
   Resharding is an offline rewrite.
 
-At the measured ~175,000 durable observations per second on one writer, this
-is not needed now.
+One writer saves about 5,000 announces per second with 500,000 sessions, far more
+than they send. A more compact record layout comes first, because page writes and
+not the processor are the limit.

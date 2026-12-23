@@ -5,6 +5,7 @@ const policy = @import("../core/policy.zig");
 const passkey = @import("../core/passkey.zig");
 const control_store = @import("../storage/control_store.zig");
 const accounting_arithmetic = @import("../accounting/arithmetic.zig");
+const accounting_bonus = @import("../accounting/bonus.zig");
 const model = control_store.model;
 const Tx = control_store.Tx;
 
@@ -132,12 +133,6 @@ pub const EnforcementEvaluation = struct {
 pub const ObligationEvaluation = struct {
     examined: usize,
     transitions: usize,
-};
-
-pub const BonusEvaluation = struct {
-    examined: usize,
-    awarded_micropoints: u64,
-    automatic_redemptions: usize,
 };
 
 pub const CredentialChannel = enum {
@@ -282,7 +277,7 @@ pub const Service = struct {
     /// holder that is waiting for the writer.
     gate: std.Io.Mutex = .init,
     ratio_scan_cursor: i64 = 0,
-    obligation_scan_cursor: i64 = 0,
+    obligation_scan_cursor: ObligationCursor = .{},
     /// Longest wait of a management mutation for the writer slot before it
     /// fails with error.DatabaseBusy (HTTP 503).
     write_timeout_milliseconds: u32 = 1000,
@@ -548,8 +543,6 @@ pub const Service = struct {
                 if (row.enabled) enabled += 1;
             }
             if (enabled <= 1) return error.LastEnabledAdmin;
-            if (admin.enabled and !try accessOutlasts(&tx, .{ .admin = admin.id }, now))
-                return error.LastLiveAdminToken;
         }
         admin.enabled = state == .enabled;
         try updateRow(model.Admins, &tx, admin);
@@ -756,7 +749,7 @@ pub const Service = struct {
         var token = try model.AdminTokens.get(&tx, .{@as(i64, @intCast(token_id))}) orelse
             return error.AdminTokenNotFound;
         if (!liveToken(token, now)) return error.AdminTokenNotFound;
-        if (!try accessOutlasts(&tx, .{ .token = token.id }, now)) return error.LastLiveAdminToken;
+        if (try countLiveEnabledTokens(&tx, token.id, now) == 0) return error.LastLiveAdminToken;
         token.revoked_at = now;
         try updateRow(model.AdminTokens, &tx, token);
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
@@ -1247,8 +1240,7 @@ pub const Service = struct {
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, identifier);
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
-        const totals = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
-            return error.NamedObjectNotFound;
+        const totals = try model.userTotals(&tx, user);
         const active_sessions = try countActiveSessions(&tx, user_id);
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
@@ -1310,14 +1302,14 @@ pub const Service = struct {
         // Every change below belongs to one write transaction: a deduction
         // that would make an aggregate negative fails its CHECK and rolls
         // the immutable adjustment record back as well.
-        var global = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
-            return error.NamedObjectNotFound;
+        const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
+        var global = try model.userTotals(&tx, user);
         global.credited_uploaded = std.math.add(i64, global.credited_uploaded, upload_credit_delta) catch
             return error.DatabaseConstraintOrWriteFailed;
         global.charged_downloaded = std.math.add(i64, global.charged_downloaded, download_charge_delta) catch
             return error.DatabaseConstraintOrWriteFailed;
         global.updated_at = now;
-        try updateRow(model.UserTotalsTable, &tx, global);
+        upsert(model.UserTotalsTable, &tx, global) catch |err| return mapConstraint(err);
 
         if (torrent_id) |id| {
             var per_torrent = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, id }) orelse
@@ -1765,8 +1757,7 @@ pub const Service = struct {
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, user_identifier);
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
-        const totals = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
-            return error.NamedObjectNotFound;
+        const totals = try model.userTotals(&tx, user);
         var earned: i64 = 0;
         var adjusted: i64 = 0;
         var spent: i64 = 0;
@@ -1841,9 +1832,9 @@ pub const Service = struct {
             try writer.writeAll("null");
         }
         try writer.print(
-            ",\"accrue_after_ledger_id\":{d},\"generation\":{d}," ++
+            ",\"generation\":{d}," ++
                 "\"updated_at\":{d}}}}}",
-            .{ row.accrue_after_ledger_id, row.generation, row.updated_at },
+            .{ row.generation, row.updated_at },
         );
         return writer.buffered();
     }
@@ -1896,7 +1887,6 @@ pub const Service = struct {
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
-        const watermark = try maxLedgerId(&tx);
         var row = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
             return error.BonusPolicyMissing;
         row.enabled = enabled;
@@ -1907,12 +1897,13 @@ pub const Service = struct {
         row.automatic_redemption_threshold_micropoints = automatic_threshold_micropoints;
         row.automatic_redemption_micropoints = automatic_redemption_micropoints;
         row.automatic_upload_credit_bytes = automatic_upload_credit_bytes;
-        row.accrue_after_ledger_id = watermark;
+        // Seeding from before the change earns nothing under the new policy, and
+        // progress towards the next point starts again: both carry the
+        // generation they belong to.
         row.generation += 1;
         row.updated_at = now;
         row.updated_by = principal.admin_id;
         try updateRow(model.BonusPolicies, &tx, row);
-        try clearTable(model.BonusAccrualStates, &tx);
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(&tx, principal, request_id, "bonus.policy.set", "bonus_policy", 1, now);
         const response_json = try std.fmt.allocPrint(
@@ -1921,8 +1912,7 @@ pub const Service = struct {
                 "\"enabled\":{s},\"micropoints_per_seed_hour\":{d}," ++
                 "\"maximum_credited_torrents\":{d}," ++
                 "\"minimum_seed_seconds\":{d}," ++
-                "\"balance_cap_micropoints\":{d}," ++
-                "\"accrue_after_ledger_id\":{d}}}}}",
+                "\"balance_cap_micropoints\":{d}}}}}",
             .{
                 generation,
                 if (enabled) "true" else "false",
@@ -1930,7 +1920,6 @@ pub const Service = struct {
                 maximum_credited_torrents,
                 minimum_seconds,
                 balance_cap_micropoints,
-                watermark,
             },
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
@@ -2015,8 +2004,8 @@ pub const Service = struct {
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
         const user_id = try resolveUserIdentifier(&tx, user_identifier);
-        var totals = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
-            return error.NamedObjectNotFound;
+        const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
+        var totals = try model.userTotals(&tx, user);
         const next_bonus = std.math.add(
             i64,
             totals.bonus_micropoints,
@@ -2032,7 +2021,7 @@ pub const Service = struct {
         totals.bonus_micropoints = next_bonus;
         totals.credited_uploaded = next_upload;
         totals.updated_at = now;
-        try updateRow(model.UserTotalsTable, &tx, totals);
+        upsert(model.UserTotalsTable, &tx, totals) catch |err| return mapConstraint(err);
         const ledger = try insertRow(model.BonusLedger, &tx, .{
             .user_id = user_id,
             .occurred_at = now,
@@ -2787,6 +2776,9 @@ pub const Service = struct {
         };
     }
 
+    /// `now` must not be later than the time up to which every announce is
+    /// stored. A deadline then never expires while seeding that meets it waits
+    /// to be written.
     pub fn evaluateSeedObligations(
         self: *Service,
         maximum_snatches: usize,
@@ -2818,178 +2810,35 @@ pub const Service = struct {
             }
             try tx.commit();
         }
-        self.obligation_scan_cursor = if (scan.count < maximum_snatches)
-            0
-        else
-            scan.last_id;
+        self.obligation_scan_cursor = scan.next;
         return .{
             .examined = scan.count,
             .transitions = transitions,
         };
     }
 
+    /// Settles the bonus of seeding intervals that are complete, up to about
+    /// `maximum_intervals` of them.
     pub fn evaluateBonusAccrual(
         self: *Service,
-        maximum_sources: usize,
+        maximum_intervals: usize,
         now: i64,
-        settlement_seconds: u64,
-    ) !BonusEvaluation {
-        if (maximum_sources == 0 or maximum_sources > 256 or now < 0)
+        horizon: accounting_bonus.Horizon,
+    ) !accounting_bonus.Settlement {
+        if (maximum_intervals == 0 or now < 0 or horizon.longest_interval < 0)
             return error.InvalidBonusEvaluation;
-        const settlement = std.math.cast(i64, settlement_seconds) orelse
-            return error.InvalidBonusEvaluation;
-        const empty: BonusEvaluation = .{
-            .examined = 0,
-            .awarded_micropoints = 0,
-            .automatic_redemptions = 0,
-        };
-        const cutoff = std.math.sub(i64, now, settlement) catch return empty;
-
         {
             var tx = try self.store.read();
             defer tx.deinit();
-            const bonus_policy = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
-                return error.BonusPolicyMissing;
-            if (!bonus_policy.enabled or bonus_policy.micropoints_per_seed_hour == 0) return empty;
-            var probe: [1]model.LedgerEntry = undefined;
-            if (try collectBonusSources(&tx, bonus_policy.accrue_after_ledger_id, cutoff, &probe) == 0)
-                return empty;
+            if (!try accounting_bonus.due(&tx, horizon)) return .{};
         }
-
         var tx = try self.beginBackgroundWrite();
         defer tx.deinit();
         const bonus_policy = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
             return error.BonusPolicyMissing;
-        if (!bonus_policy.enabled or bonus_policy.micropoints_per_seed_hour == 0) return empty;
-        const rate = bonus_policy.micropoints_per_seed_hour;
-        var candidates: [256]model.LedgerEntry = undefined;
-        const candidate_count = try collectBonusSources(
-            &tx,
-            bonus_policy.accrue_after_ledger_id,
-            cutoff,
-            candidates[0..maximum_sources],
-        );
-        if (candidate_count == 0) return empty;
-
-        var awarded_total: u64 = 0;
-        var automatic_redemptions: usize = 0;
-        for (candidates[0..candidate_count]) |candidate| {
-            const competing = try countCompetingTorrents(&tx, candidate);
-            const eligible = competing < bonus_policy.maximum_credited_torrents;
-
-            var award: i64 = 0;
-            if (eligible) {
-                var state = try model.BonusAccrualStates.get(&tx, .{ candidate.user_id, candidate.torrent_id }) orelse
-                    model.BonusAccrualState{
-                        .user_id = candidate.user_id,
-                        .torrent_id = candidate.torrent_id,
-                        .updated_at = now,
-                    };
-                state.eligible_seed_seconds = std.math.add(
-                    i64,
-                    state.eligible_seed_seconds,
-                    candidate.seed_seconds_delta,
-                ) catch return error.BonusAccrualOverflow;
-                const source_numerator = std.math.mul(
-                    i64,
-                    candidate.seed_seconds_delta,
-                    rate,
-                ) catch return error.BonusAccrualOverflow;
-                if (!state.qualified and
-                    state.eligible_seed_seconds < bonus_policy.minimum_seed_seconds)
-                {
-                    state.pending_numerator = std.math.add(
-                        i64,
-                        state.pending_numerator,
-                        source_numerator,
-                    ) catch return error.BonusAccrualOverflow;
-                } else {
-                    state.qualified = true;
-                    var numerator = std.math.add(
-                        i64,
-                        state.pending_numerator,
-                        source_numerator,
-                    ) catch return error.BonusAccrualOverflow;
-                    numerator = std.math.add(
-                        i64,
-                        numerator,
-                        state.remainder_numerator,
-                    ) catch return error.BonusAccrualOverflow;
-                    award = @divFloor(numerator, 3600);
-                    state.remainder_numerator = @mod(numerator, 3600);
-                    state.pending_numerator = 0;
-                }
-                state.updated_at = now;
-                try upsert(model.BonusAccrualStates, &tx, state);
-            }
-
-            var totals = try model.UserTotalsTable.get(&tx, .{candidate.user_id}) orelse
-                return error.DatabaseError;
-            if (award > 0) {
-                const available = @max(
-                    @as(i64, 0),
-                    bonus_policy.balance_cap_micropoints -| totals.bonus_micropoints,
-                );
-                award = @min(award, available);
-            }
-            if (award > 0) {
-                totals.bonus_micropoints = std.math.add(i64, totals.bonus_micropoints, award) catch
-                    return error.BonusAccrualOverflow;
-                _ = try model.BonusLedger.insert(&tx, .{
-                    .user_id = candidate.user_id,
-                    .occurred_at = now,
-                    .kind = "accrual",
-                    .micropoints_delta = award,
-                    .reason = "automatic seed-time accrual",
-                    .source_ledger_id = candidate.id,
-                });
-                awarded_total = std.math.add(
-                    u64,
-                    awarded_total,
-                    @intCast(award),
-                ) catch return error.BonusAccrualOverflow;
-            }
-
-            if (award > 0 and bonus_policy.automatic_redemption_threshold_micropoints != null and
-                totals.bonus_micropoints >= bonus_policy.automatic_redemption_threshold_micropoints.? and
-                totals.bonus_micropoints >= bonus_policy.automatic_redemption_micropoints.?)
-            {
-                const points = bonus_policy.automatic_redemption_micropoints.?;
-                const upload = bonus_policy.automatic_upload_credit_bytes.?;
-                totals.bonus_micropoints -= points;
-                totals.credited_uploaded = std.math.add(i64, totals.credited_uploaded, upload) catch
-                    return error.BonusAccrualOverflow;
-                _ = try model.BonusLedger.insert(&tx, .{
-                    .user_id = candidate.user_id,
-                    .occurred_at = now,
-                    .kind = "automatic_redemption",
-                    .micropoints_delta = -points,
-                    .upload_credit_delta = upload,
-                    .reason = "automatic bonus redemption",
-                    .source_ledger_id = candidate.id,
-                });
-                automatic_redemptions += 1;
-            }
-            totals.updated_at = now;
-            try model.UserTotalsTable.update(&tx, totals);
-
-            _ = try model.BonusAccrualSources.insert(&tx, .{
-                .source_ledger_id = candidate.id,
-                .user_id = candidate.user_id,
-                .torrent_id = candidate.torrent_id,
-                .source_seed_seconds = candidate.seed_seconds_delta,
-                .eligible = eligible,
-                .micropoints_awarded = award,
-                .policy_generation = bonus_policy.generation,
-                .processed_at = now,
-            });
-        }
+        const result = try accounting_bonus.settle(self.store, &tx, bonus_policy, horizon, maximum_intervals, now);
         try tx.commit();
-        return .{
-            .examined = candidate_count,
-            .awarded_micropoints = awarded_total,
-            .automatic_redemptions = automatic_redemptions,
-        };
+        return result;
     }
 
     pub fn showTorrentAccounting(
@@ -3104,7 +2953,7 @@ pub const Service = struct {
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
-        var it = try model.Sessions.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        var it = try model.Clients.scanIndexFrom(&tx, 0, .{}, .{PageRows.descendingStart(page)}, .{ .reverse = true });
         defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"sessions\":[");
@@ -3115,6 +2964,9 @@ pub const Service = struct {
             if (!rows.admit(&writer, session.id)) break;
             if (!first) try writer.writeByte(',');
             first = false;
+            // A client with several announce keys is one session. The key that
+            // announced last speaks for it.
+            const latest = session.latest();
             try writer.print(
                 "{{\"id\":{d},\"user_id\":{d},\"user_name\":{f}," ++
                     "\"torrent_id\":{d},\"info_hash\":\"{x}\"," ++
@@ -3128,20 +2980,20 @@ pub const Service = struct {
                     std.json.fmt(user.name, .{}),
                     session.torrent_id,
                     torrent.info_hash[0..],
-                    session.counter_epoch,
-                    session.last_sequence,
-                    session.last_uploaded,
-                    session.last_downloaded,
-                    session.last_left,
-                    session.first_seen_at,
-                    session.last_seen_at,
+                    latest.counter_epoch,
+                    latest.last_sequence,
+                    latest.last_uploaded,
+                    latest.last_downloaded,
+                    latest.last_left,
+                    session.firstSeen(),
+                    latest.last_seen_at,
                 },
             );
-            try writeOptionalInt(&writer, session.stopped_at);
+            try writeOptionalInt(&writer, if (latest.stopped) latest.last_seen_at else null);
             try writer.print(
-                ",\"state\":\"{s}\",\"anomaly_score\":{d}," ++
+                ",\"state\":\"{s}\",\"announce_keys\":{d}," ++
                     "\"session_incarnation\":{d}}}",
-                .{ @tagName(session.state), session.anomaly_score, session.session_incarnation },
+                .{ @tagName(session.state()), session.keys.len, latest.session_incarnation },
             );
         }
         try rows.finish(&writer);
@@ -3159,7 +3011,7 @@ pub const Service = struct {
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
-        var it = try model.Snatches.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        var it = try model.Snatches.scanIndexFrom(&tx, 0, .{}, .{PageRows.descendingStart(page)}, .{ .reverse = true });
         defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"snatches\":[");
@@ -3223,7 +3075,7 @@ pub const Service = struct {
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
-        var snatch = try model.Snatches.get(&tx, .{snatch_id}) orelse return error.ObligationNotFound;
+        var snatch = try model.Snatches.getUnique(&tx, 0, .{snatch_id}) orelse return error.ObligationNotFound;
         const completed_at = snatch.completed_at;
         if (snatch.required_seed_seconds < 0 or snatch.required_ratio_bp < 0 or completed_at < 0)
             return error.InvalidObligationRecord;
@@ -3283,6 +3135,8 @@ pub const Service = struct {
         return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
     }
 
+    /// Works on a snapshot, so announces go on meanwhile. `pending` are those
+    /// not in the store yet, and for information only.
     pub fn reconcileAccounting(
         self: *Service,
         pending_observations: usize,
@@ -3294,33 +3148,27 @@ pub const Service = struct {
         const consistent = report.user_mismatches == 0 and
             report.user_torrent_mismatches == 0 and
             report.bonus_mismatches == 0 and
-            report.bonus_source_mismatches == 0 and
-            report.snatch_rows == report.completion_rows and
-            report.stopped_cleanup_losses == 0 and
-            pending_observations == 0;
+            report.stopped_cleanup_losses == 0;
         return std.fmt.bufPrint(
             output,
             "{{\"ok\":true,\"dry_run\":true,\"consistent\":{s}," ++
-                "\"pending_observations\":{d},\"ledger_rows\":{d}," ++
-                "\"adjustment_rows\":{d}," ++
-                "\"bonus_rows\":{d},\"bonus_mismatches\":{d}," ++
-                "\"bonus_source_mismatches\":{d}," ++
+                "\"pending_observations\":{d},\"users\":{d},\"user_torrents\":{d}," ++
+                "\"adjustment_rows\":{d},\"bonus_rows\":{d},\"snatch_rows\":{d}," ++
                 "\"user_mismatches\":{d}," ++
                 "\"user_torrent_mismatches\":{d}," ++
-                "\"snatch_rows\":{d},\"completion_rows\":{d}," ++
+                "\"bonus_mismatches\":{d}," ++
                 "\"stopped_cleanup_losses\":{d}}}",
             .{
                 if (consistent) "true" else "false",
                 pending_observations,
-                report.ledger_rows,
+                report.users,
+                report.torrents,
                 report.adjustment_rows,
                 report.bonus_rows,
-                report.bonus_mismatches,
-                report.bonus_source_mismatches,
+                report.snatch_rows,
                 report.user_mismatches,
                 report.user_torrent_mismatches,
-                report.snatch_rows,
-                report.completion_rows,
+                report.bonus_mismatches,
                 report.stopped_cleanup_losses,
             },
         );
@@ -5013,27 +4861,17 @@ fn liveToken(token: model.AdminToken, now: i64) bool {
         (token.expires_at == null or token.expires_at.? > now);
 }
 
-const forever = std.math.maxInt(i64);
-
-/// Whether administrators keep access for at least as long without `removed`
-/// as with it. A token without expiry lasts forever, so the last one of those
-/// stays. While every token expires, the one that lasts longest does.
-fn accessOutlasts(tx: *Tx, removed: union(enum) { token: i64, admin: i64 }, now: i64) !bool {
-    var kept: i64 = 0;
-    var lost: i64 = 0;
+/// Live tokens of enabled administrators other than `excluded_token_id`.
+fn countLiveEnabledTokens(tx: *Tx, excluded_token_id: i64, now: i64) !usize {
+    var total: usize = 0;
     var it = try model.AdminTokens.scan(tx, .{}, .{});
     defer it.deinit();
     while (try it.next()) |token| {
-        if (!liveToken(token, now)) continue;
+        if (token.id == excluded_token_id or !liveToken(token, now)) continue;
         const admin = try model.Admins.get(tx, .{token.admin_id}) orelse continue;
-        if (!admin.enabled) continue;
-        const end = if (switch (removed) {
-            .token => |id| token.id == id,
-            .admin => |id| admin.id == id,
-        }) &lost else &kept;
-        end.* = @max(end.*, token.expires_at orelse forever);
+        if (admin.enabled) total += 1;
     }
-    return kept >= lost and kept != 0;
+    return total;
 }
 
 fn liveCredential(credential: model.TrackerCredential, now: i64) bool {
@@ -5072,10 +4910,10 @@ fn sessionActive(state: model.SessionState) bool {
 
 fn countActiveSessions(tx: *Tx, user_id: i64) !i64 {
     var total: i64 = 0;
-    var it = try model.Sessions.scanIndex(tx, 1, .{user_id}, .{});
+    var it = try model.Clients.scan(tx, .{user_id}, .{});
     defer it.deinit();
     while (try it.next()) |session| {
-        if (sessionActive(session.state)) total += 1;
+        if (sessionActive(session.state())) total += 1;
     }
     return total;
 }
@@ -5086,19 +4924,6 @@ fn userRatioPolicy(tx: *Tx, user_id: i64) !?model.RatioPolicy {
     const policy_id = override.ratio_policy_id orelse return null;
     const assigned = try model.RatioPolicies.get(tx, .{policy_id}) orelse return null;
     return if (assigned.enabled) assigned else null;
-}
-
-fn maxLedgerId(tx: *Tx) !i64 {
-    var it = try model.Ledger.scan(tx, .{}, .{ .reverse = true });
-    defer it.deinit();
-    const last = try it.next() orelse return 0;
-    return last.id;
-}
-
-/// Removes every row of a table (used for derived state that is rebuilt).
-fn clearTable(comptime T: type, tx: *Tx) !void {
-    const rows = try T.collect(tx, .{});
-    for (rows) |row| try T.deleteRow(tx, row);
 }
 
 /// Records the response for replay, commits, and hands ownership of
@@ -5167,16 +4992,15 @@ fn collectRatioCandidates(
     while (result.count < maximum_users) {
         const user = try users.next() orelse break;
         if (user.state != .enabled) continue;
-        const totals = try model.UserTotalsTable.get(tx, .{user.id}) orelse continue;
+        const totals = try model.userTotals(tx, user);
         const effective = try userRatioPolicy(tx, user.id) orelse default_policy;
 
         var missed: i64 = 0;
         var minimum_allowed: i64 = std.math.maxInt(i64);
         {
-            var snatches = try model.Snatches.scanIndex(tx, 1, .{user.id}, .{});
+            var snatches = try model.Snatches.scanIndex(tx, 1, .{ model.ObligationState.missed, user.id }, .{});
             defer snatches.deinit();
             while (try snatches.next()) |snatch| {
-                if (snatch.obligation_state != .missed) continue;
                 missed += 1;
                 minimum_allowed = @min(minimum_allowed, snatch.allowed_active_violations);
             }
@@ -5252,32 +5076,43 @@ const ObligationCandidate = struct {
     next: ?model.ObligationState,
 };
 
-const ObligationScan = struct {
-    count: usize,
-    planned: usize,
-    last_id: i64,
+/// Where the next obligation scan goes on: first through the open ones, then
+/// through the missed ones.
+const ObligationCursor = struct {
+    state: model.ObligationState = .open,
+    after: struct { i64, i64, i64 } = .{ 0, 0, 0 },
 };
 
-/// Open and missed obligations after `cursor`, in id order, with the
-/// transition each one is due for.
+const ObligationScan = struct {
+    count: usize = 0,
+    planned: usize = 0,
+    next: ObligationCursor = .{},
+};
+
+/// Open and missed obligations after `cursor`, with the transition each one is
+/// due for.
 fn collectObligations(
     tx: *Tx,
-    cursor: i64,
+    cursor: ObligationCursor,
     maximum: usize,
     now: i64,
     candidates: *[256]ObligationCandidate,
 ) !ObligationScan {
-    var result: ObligationScan = .{ .count = 0, .planned = 0, .last_id = cursor };
-    var open = try model.Snatches.scanIndexFrom(tx, 2, .{model.ObligationState.open}, .{ model.ObligationState.open, cursor +| 1 }, .{});
-    defer open.deinit();
-    var missed = try model.Snatches.scanIndexFrom(tx, 2, .{model.ObligationState.missed}, .{ model.ObligationState.missed, cursor +| 1 }, .{});
-    defer missed.deinit();
-    var next_open = try open.next();
-    var next_missed = try missed.next();
+    var result: ObligationScan = .{ .next = cursor };
+    var rows = try obligationsAfter(tx, cursor);
+    defer rows.deinit();
     while (result.count < maximum) {
-        const take_open = if (next_open) |a| (if (next_missed) |b| a.id < b.id else true) else false;
-        const snatch = if (take_open) next_open.? else next_missed orelse break;
-        if (take_open) next_open = try open.next() else next_missed = try missed.next();
+        const snatch = try rows.next() orelse {
+            if (result.next.state == .missed) {
+                result.next = .{};
+                break;
+            }
+            result.next = .{ .state = .missed };
+            const missed = try obligationsAfter(tx, result.next);
+            rows.deinit();
+            rows = missed;
+            continue;
+        };
 
         const totals = try model.UserTorrentTotalsTable.get(tx, .{ snatch.user_id, snatch.torrent_id });
         const credited = if (totals) |value| value.credited_uploaded else 0;
@@ -5306,195 +5141,150 @@ fn collectObligations(
             if (value != snatch.obligation_state) result.planned += 1;
         }
         candidates[result.count] = .{ .snatch = snatch, .next = next };
-        result.last_id = snatch.id;
+        result.next.after = .{ snatch.user_id, snatch.torrent_id, snatch.number };
         result.count += 1;
     }
     return result;
 }
 
-/// Ledger rows after the policy watermark that carry seed time, have
-/// settled (`observed_at <= cutoff`), and have not been accrued yet.
-fn collectBonusSources(
-    tx: *Tx,
-    watermark: i64,
-    cutoff: i64,
-    out: []model.LedgerEntry,
-) !usize {
-    var count: usize = 0;
-    var it = try model.Ledger.scanFrom(tx, .{watermark +| 1}, .{});
-    defer it.deinit();
-    while (count < out.len) {
-        const entry = try it.next() orelse break;
-        if (entry.seed_seconds_delta <= 0 or entry.observed_at > cutoff) continue;
-        if (try model.BonusAccrualSources.exists(tx, .{entry.id})) continue;
-        out[count] = entry;
-        count += 1;
-    }
-    return count;
-}
-
-/// Distinct lower-id torrents the user was also seeding at the moment the
-/// candidate's seed interval ended.
-fn countCompetingTorrents(tx: *Tx, candidate: model.LedgerEntry) !i64 {
-    var seen: std.AutoHashMapUnmanaged(i64, void) = .empty;
-    var it = try model.Ledger.scanIndexFrom(
-        tx,
-        2,
-        .{candidate.user_id},
-        .{ candidate.user_id, candidate.observed_at },
-        .{},
-    );
-    defer it.deinit();
-    while (try it.next()) |entry| {
-        if (entry.torrent_id >= candidate.torrent_id) continue;
-        if (entry.observed_at - entry.seed_seconds_delta >= candidate.observed_at) continue;
-        try seen.put(tx.allocator(), entry.torrent_id, {});
-    }
-    return @intCast(seen.count());
+fn obligationsAfter(tx: *Tx, cursor: ObligationCursor) !model.Snatches.Iterator {
+    const user_id, const torrent_id, const number = cursor.after;
+    var from = try control_store.codec.key(&model.Snatches.indexPrefix(1), .{});
+    try from.addCompact(.{cursor.state});
+    const row = try model.Snatches.keyFor(.{ user_id, torrent_id, number + 1 });
+    try from.raw(row.bytes()[model.Snatches.primary_prefix.len..]);
+    var rows = try model.Snatches.scanIndex(tx, 1, .{cursor.state}, .{});
+    rows.start = from;
+    return rows;
 }
 
 fn countActiveTorrentSessions(tx: *Tx, torrent_id: i64, user_id: ?i64) !i64 {
     var total: i64 = 0;
-    for ([_]model.SessionState{ .leecher, .seeder }) |state| {
-        var it = try model.Sessions.scanIndex(tx, 3, .{ torrent_id, state }, .{});
-        defer it.deinit();
-        while (try it.next()) |session| {
-            if (user_id) |wanted| if (session.user_id != wanted) continue;
-            total += 1;
+    var users = try model.UserTorrentTotalsTable.scanIndex(tx, 0, .{torrent_id}, .{});
+    defer users.deinit();
+    while (try users.next()) |pair| {
+        if (user_id) |wanted| if (pair.user_id != wanted) continue;
+        var clients = try model.Clients.scan(tx, .{ pair.user_id, torrent_id }, .{});
+        defer clients.deinit();
+        while (try clients.next()) |client| {
+            if (sessionActive(client.state())) total += 1;
         }
     }
     return total;
 }
 
-const Aggregate = struct {
-    raw_uploaded: i64 = 0,
-    raw_downloaded: i64 = 0,
-    credited_uploaded: i64 = 0,
-    charged_downloaded: i64 = 0,
-    seed_seconds: i64 = 0,
-    snatches: i64 = 0,
-    bonus: i64 = 0,
-
-    fn matches(self: Aggregate, row: anytype) bool {
-        return self.raw_uploaded == row.raw_uploaded and
-            self.raw_downloaded == row.raw_downloaded and
-            self.credited_uploaded == row.credited_uploaded and
-            self.charged_downloaded == row.charged_downloaded and
-            self.seed_seconds == row.seed_seconds and
-            self.snatches == row.snatches;
-    }
-};
-
-const PairKey = struct { user_id: i64, torrent_id: i64 };
-
 const Reconciliation = struct {
-    user_mismatches: u64 = 0,
-    user_torrent_mismatches: u64 = 0,
-    ledger_rows: u64 = 0,
+    users: u64 = 0,
+    torrents: u64 = 0,
     adjustment_rows: u64 = 0,
     bonus_rows: u64 = 0,
-    bonus_mismatches: u64 = 0,
-    bonus_source_mismatches: u64 = 0,
     snatch_rows: u64 = 0,
-    completion_rows: u64 = 0,
+    /// Users whose totals are not the sum of their torrents, adjustments and
+    /// bonus credit.
+    user_mismatches: u64 = 0,
+    /// Torrents of a user whose number of completions is not the number of
+    /// completion records.
+    user_torrent_mismatches: u64 = 0,
+    bonus_mismatches: u64 = 0,
     stopped_cleanup_losses: i64 = 0,
 };
 
-/// Recomputes every aggregate from the immutable ledgers (accounting
-/// ledger, manual adjustments, bonus ledger) and compares it with the
-/// stored totals. Read-only.
+/// One user's rows of a table that is read in the order of users.
+fn UserRows(comptime T: type, comptime index: ?usize) type {
+    return struct {
+        rows: T.Iterator,
+        head: ?T.Row,
+
+        const Self = @This();
+
+        fn init(tx: *Tx) !Self {
+            var rows = if (index) |i| try T.scanIndex(tx, i, .{}, .{}) else try T.scan(tx, .{}, .{});
+            errdefer rows.deinit();
+            const head = try rows.next();
+            return .{ .rows = rows, .head = head };
+        }
+
+        fn deinit(self: *Self) void {
+            self.rows.deinit();
+        }
+
+        fn user(self: Self) i64 {
+            return if (self.head) |row| row.user_id else std.math.maxInt(i64);
+        }
+
+        fn take(self: *Self, user_id: i64) !?T.Row {
+            if (self.user() != user_id) return null;
+            const row = self.head.?;
+            self.head = try self.rows.next();
+            return row;
+        }
+    };
+}
+
+/// Compares every user's totals with the user's torrents, adjustments and bonus
+/// entries. All are sorted by user, so it reads the file once and keeps one user
+/// in memory. An error that is in both numbers cannot be found.
 fn reconcile(tx: *Tx) !Reconciliation {
-    const allocator = tx.allocator();
     var report: Reconciliation = .{};
-    var users: std.AutoHashMapUnmanaged(i64, Aggregate) = .empty;
-    var pairs: std.AutoHashMapUnmanaged(PairKey, Aggregate) = .empty;
-    {
-        var it = try model.Ledger.scan(tx, .{}, .{});
-        defer it.deinit();
-        while (try it.next()) |entry| {
-            report.ledger_rows += 1;
-            const completion: i64 = if (std.mem.eql(u8, entry.kind, "completion")) 1 else 0;
-            report.completion_rows += @intCast(completion);
-            const user = try users.getOrPutValue(allocator, entry.user_id, .{});
-            const pair = try pairs.getOrPutValue(allocator, .{ .user_id = entry.user_id, .torrent_id = entry.torrent_id }, .{});
-            inline for (.{ user.value_ptr, pair.value_ptr }) |aggregate| {
-                aggregate.raw_uploaded +|= entry.raw_upload_delta;
-                aggregate.raw_downloaded +|= entry.raw_download_delta;
-                aggregate.credited_uploaded +|= entry.credited_upload_delta;
-                aggregate.charged_downloaded +|= entry.charged_download_delta;
-                aggregate.seed_seconds +|= entry.seed_seconds_delta;
-                aggregate.snatches +|= completion;
+    var totals: UserRows(model.UserTotalsTable, null) = try .init(tx);
+    defer totals.deinit();
+    var torrents: UserRows(model.UserTorrentTotalsTable, null) = try .init(tx);
+    defer torrents.deinit();
+    var completions: UserRows(model.Snatches, null) = try .init(tx);
+    defer completions.deinit();
+    var adjustments: UserRows(model.ManualAdjustments, 0) = try .init(tx);
+    defer adjustments.deinit();
+    var bonus: UserRows(model.BonusLedger, 1) = try .init(tx);
+    defer bonus.deinit();
+    while (true) {
+        const user_id = @min(totals.user(), torrents.user(), completions.user(), adjustments.user(), bonus.user());
+        if (user_id == std.math.maxInt(i64)) break;
+        report.users += 1;
+        var expected: model.UserTotals = .{ .user_id = user_id, .updated_at = 0 };
+        while (try torrents.take(user_id)) |torrent| {
+            report.torrents += 1;
+            inline for (.{ "raw_uploaded", "raw_downloaded", "credited_uploaded", "charged_downloaded", "seed_seconds", "snatches" }) |name|
+                @field(expected, name) +|= @field(torrent, name);
+            var records: i64 = 0;
+            while (completions.head) |completion| {
+                if (completion.user_id != user_id or completion.torrent_id > torrent.torrent_id) break;
+                _ = try completions.take(user_id);
+                report.snatch_rows += 1;
+                if (completion.torrent_id == torrent.torrent_id)
+                    records += 1
+                else
+                    report.user_torrent_mismatches += 1;
             }
+            if (records != torrent.snatches) report.user_torrent_mismatches += 1;
         }
-    }
-    {
-        var it = try model.ManualAdjustments.scan(tx, .{}, .{});
-        defer it.deinit();
-        while (try it.next()) |adjustment| {
+        // Completions of torrents without totals.
+        while (try completions.take(user_id)) |_| {
+            report.snatch_rows += 1;
+            report.user_torrent_mismatches += 1;
+        }
+        while (try adjustments.take(user_id)) |adjustment| {
             report.adjustment_rows += 1;
-            const user = try users.getOrPutValue(allocator, adjustment.user_id, .{});
-            user.value_ptr.credited_uploaded +|= adjustment.upload_credit_delta;
-            user.value_ptr.charged_downloaded +|= adjustment.download_charge_delta;
-            if (adjustment.torrent_id) |torrent_id| {
-                const pair = try pairs.getOrPutValue(allocator, .{ .user_id = adjustment.user_id, .torrent_id = torrent_id }, .{});
-                pair.value_ptr.credited_uploaded +|= adjustment.upload_credit_delta;
-                pair.value_ptr.charged_downloaded +|= adjustment.download_charge_delta;
-            }
+            // The others are in the totals of their torrent.
+            if (adjustment.torrent_id != null) continue;
+            expected.credited_uploaded +|= adjustment.upload_credit_delta;
+            expected.charged_downloaded +|= adjustment.download_charge_delta;
         }
-    }
-    {
-        var it = try model.BonusLedger.scan(tx, .{}, .{});
-        defer it.deinit();
-        while (try it.next()) |entry| {
+        while (try bonus.take(user_id)) |entry| {
             report.bonus_rows += 1;
-            const user = try users.getOrPutValue(allocator, entry.user_id, .{});
-            user.value_ptr.credited_uploaded +|= entry.upload_credit_delta;
-            user.value_ptr.bonus +|= entry.micropoints_delta;
-            const sourced = std.mem.eql(u8, entry.kind, "accrual") or
-                std.mem.eql(u8, entry.kind, "automatic_redemption");
-            if (sourced) {
-                const source = entry.source_ledger_id orelse {
-                    report.bonus_source_mismatches += 1;
-                    continue;
-                };
-                if (!try model.BonusAccrualSources.exists(tx, .{source}))
-                    report.bonus_source_mismatches += 1;
+            expected.credited_uploaded +|= entry.upload_credit_delta;
+            expected.bonus_micropoints +|= entry.micropoints_delta;
+        }
+        const stored = try totals.take(user_id) orelse model.UserTotals{ .user_id = user_id, .updated_at = 0 };
+        inline for (.{ "raw_uploaded", "raw_downloaded", "credited_uploaded", "charged_downloaded", "seed_seconds", "snatches" }) |name| {
+            if (@field(expected, name) != @field(stored, name)) {
+                report.user_mismatches += 1;
+                break;
             }
         }
+        if (expected.bonus_micropoints != stored.bonus_micropoints) report.bonus_mismatches += 1;
+        // Only numbers of the rows ahead are used, and those are copies.
+        tx.releaseRows();
     }
-    {
-        var it = try model.BonusAccrualSources.scan(tx, .{}, .{});
-        defer it.deinit();
-        while (try it.next()) |source| {
-            const accrual = try model.BonusLedger.getUnique(tx, 0, .{ @as(?i64, source.source_ledger_id), "accrual" });
-            const awarded = if (accrual) |entry| entry.micropoints_delta else 0;
-            if (awarded != source.micropoints_awarded) report.bonus_source_mismatches += 1;
-        }
-    }
-    {
-        var it = try model.UserTotalsTable.scan(tx, .{}, .{});
-        defer it.deinit();
-        while (try it.next()) |totals| {
-            const expected = users.get(totals.user_id) orelse Aggregate{};
-            if (!expected.matches(totals)) report.user_mismatches += 1;
-            if (expected.bonus != totals.bonus_micropoints) report.bonus_mismatches += 1;
-        }
-    }
-    {
-        var it = try model.UserTorrentTotalsTable.scan(tx, .{}, .{});
-        defer it.deinit();
-        while (try it.next()) |totals| {
-            const key: PairKey = .{ .user_id = totals.user_id, .torrent_id = totals.torrent_id };
-            if (pairs.fetchRemove(key)) |entry| {
-                if (!entry.value.matches(totals)) report.user_torrent_mismatches += 1;
-            } else if (!(Aggregate{}).matches(totals)) {
-                report.user_torrent_mismatches += 1;
-            }
-        }
-        // Expected aggregates with no stored row at all.
-        report.user_torrent_mismatches += pairs.count();
-    }
-    report.snatch_rows = try model.Snatches.count(tx);
     if (try model.Incidents.get(tx, .{model.IncidentKind.stopped_cleanup_unpersisted})) |incident| {
         if (incident.state == .open) report.stopped_cleanup_losses = incident.count;
     }
@@ -5852,48 +5642,6 @@ test "administrator creation is secret-safe and prevents total disablement" {
         @as(?i64, 1),
         (try auditEvent(store, &tx, "admin.add")).admin_token_id,
     );
-}
-
-test "a token that expires is never the last way in" {
-    var fixture = try TestStore.init(std.testing.allocator);
-    defer fixture.deinit(std.testing.allocator);
-    const store = &fixture.store;
-    const root_raw: [64]u8 = @splat('a');
-    var root_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(&root_raw, &root_digest, .{});
-    _ = try store.createFirstAdmin(std.testing.allocator, "root", root_digest, 100);
-    var service = testService(store);
-    const root = (try service.authenticate(&root_raw, 101)).?;
-    try std.testing.expectEqual(null, try service.adminAccessEnds(101));
-
-    // Token 1 (root) never expires, 2 and 3 (operator) do.
-    var added = try service.addAdmin(root, "add", @splat(1), "operator", 1000, 200);
-    defer added.deinit();
-    var issued = try service.issueAdminToken(root, "issue", @splat(2), "operator", null, 5000, 200);
-    defer issued.deinit();
-    try std.testing.expectError(error.LastLiveAdminToken, service.revokeAdminToken(root, "revoke-1", @splat(3), 1, 201));
-    try std.testing.expectError(error.LastLiveAdminToken, service.setAdminState(root, "disable-root", @splat(4), "root", .disabled, 201));
-
-    // 0.3.1 allowed that, so a store can have only tokens that expire.
-    {
-        var tx = try store.write();
-        defer tx.deinit();
-        var token = (try model.AdminTokens.get(&tx, .{1})).?;
-        token.revoked_at = 202;
-        try updateRow(model.AdminTokens, &tx, token);
-        try tx.commit();
-    }
-    try std.testing.expectEqual(5200, try service.adminAccessEnds(203));
-    try std.testing.expectError(error.LastLiveAdminToken, service.revokeAdminToken(root, "revoke-3", @splat(5), 3, 203));
-    var revoked = try service.revokeAdminToken(root, "revoke-2", @splat(6), 2, 203);
-    defer revoked.deinit();
-    // Rotation is the way out: the new token does not expire.
-    var rotated = try service.rotateAdminToken(root, "rotate-3", @splat(7), 3, 204);
-    defer rotated.deinit();
-    try std.testing.expectEqual(null, try service.adminAccessEnds(205));
-    // The root administrator has no live token left and may go.
-    var disabled = try service.setAdminState(root, "disable-root-2", @splat(8), "root", .disabled, 205);
-    defer disabled.deinit();
 }
 
 test "idempotency lookup distinguishes replay from digest conflict" {
@@ -6978,7 +6726,7 @@ test "accounting reads expose exact ratios and bounded durable history" {
         fn f(tx: *Tx) !void {
             _ = try model.createUser(tx, .{ .id = 1, .name = "Alice Example", .created_at = 100 });
             _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 4096, .access = .private, .created_at = 100, .updated_at = 100 });
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            var totals: model.UserTotals = .{ .user_id = 1, .updated_at = 0 };
             totals.raw_uploaded = 30;
             totals.raw_downloaded = 40;
             totals.credited_uploaded = 75;
@@ -6987,12 +6735,26 @@ test "accounting reads expose exact ratios and bounded durable history" {
             totals.snatches = 1;
             totals.bonus_micropoints = 7;
             totals.updated_at = 200;
-            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTotalsTable.insert(tx, totals);
             _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .raw_uploaded = 30, .raw_downloaded = 40, .credited_uploaded = 75, .charged_downloaded = 0, .seed_seconds = 50, .snatches = 1, .last_activity_at = 200 });
-            _ = try model.Sessions.insert(tx, .{ .id = 1, .process_epoch = 1, .private_session_tag = @splat(0), .user_id = 1, .torrent_id = 1, .peer_fingerprint = @splat(0), .announce_key = 7, .counter_epoch = 1, .last_sequence = 2, .last_uploaded = 30, .last_downloaded = 40, .last_left = 0, .first_seen_at = 100, .last_seen_at = 200, .state = .seeder, .session_incarnation = 3 });
-            _ = try model.Ledger.insert(tx, .{ .id = 1, .observed_at = 200, .committed_at = 200, .user_id = 1, .torrent_id = 1, .session_id = 1, .kind = "completion", .raw_upload_delta = 30, .raw_download_delta = 40, .credited_upload_delta = 75, .charged_download_delta = 0, .seed_seconds_delta = 50, .source_observation_id = @splat(0), .policy_generation = 1 });
+            _ = try model.Clients.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .peer_fingerprint = @splat(0), .keys = &.{.{
+                .announce_key = 7,
+                .first_seen_at = 100,
+                .last_seen_at = 200,
+                .process_epoch = 1,
+                .session_incarnation = 3,
+                .last_sequence = 2,
+                .counter_epoch = 1,
+                .last_uploaded = 30,
+                .last_downloaded = 40,
+                .last_left = 0,
+                .last_monotonic_seconds = 1,
+                .epoch_downloaded = 0,
+                .completed_in_epoch = true,
+                .stopped = false,
+            }} });
             _ = try model.BonusLedger.insert(tx, .{ .id = 1, .user_id = 1, .micropoints_delta = 7, .upload_credit_delta = 0, .kind = "grant", .occurred_at = 200 });
-            _ = try model.Snatches.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .session_id = 1, .completed_at = 150, .downloaded_in_epoch = 40, .seed_seconds = 50, .obligation_state = .open });
+            _ = try model.Snatches.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .number = 1, .session_id = 1, .completed_at = 150, .downloaded_in_epoch = 40, .seed_seconds = 50, .obligation_state = .open });
         }
     }.f);
     var service = testService(store);
@@ -7042,11 +6804,12 @@ test "accounting reads expose exact ratios and bounded durable history" {
         reconciliation,
         "\"consistent\":true",
     ) != null);
+    // Announces that wait to be written are told, and nothing more.
     const pending = try service.reconcileAccounting(1, &output);
     try std.testing.expect(std.mem.find(
         u8,
         pending,
-        "\"consistent\":false",
+        "\"consistent\":true,\"pending_observations\":1",
     ) != null);
     try writeFixture(store, struct {
         fn f(tx: *Tx) !void {
@@ -7080,13 +6843,12 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
         fn f(tx: *Tx) !void {
             _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
             _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 4096, .access = .private, .created_at = 100, .updated_at = 100 });
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            var totals: model.UserTotals = .{ .user_id = 1, .updated_at = 0 };
             totals.credited_uploaded = 100;
             totals.charged_downloaded = 50;
             totals.updated_at = 100;
-            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTotalsTable.insert(tx, totals);
             _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .credited_uploaded = 100, .charged_downloaded = 50, .last_activity_at = 100 });
-            _ = try model.Ledger.insert(tx, .{ .observed_at = 100, .committed_at = 100, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .credited_upload_delta = 100, .charged_download_delta = 50, .source_observation_id = @splat(0), .policy_generation = 1 });
         }
     }.f);
     var service = testService(store);
@@ -7419,20 +7181,22 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
 
     try writeFixture(store, struct {
         fn f(tx: *Tx) !void {
-            _ = try model.Ledger.insert(tx, .{ .id = 1, .observed_at = 200, .committed_at = 200, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .seed_seconds_delta = 60, .source_observation_id = observation(1), .policy_generation = 1 });
-            _ = try model.Ledger.insert(tx, .{ .id = 2, .observed_at = 260, .committed_at = 260, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .seed_seconds_delta = 60, .source_observation_id = observation(2), .policy_generation = 1 });
-            _ = try model.Ledger.insert(tx, .{ .id = 3, .observed_at = 260, .committed_at = 260, .user_id = 1, .torrent_id = 2, .session_id = null, .kind = "update", .seed_seconds_delta = 60, .source_observation_id = observation(3), .policy_generation = 1 });
-            _ = try model.Ledger.insert(tx, .{ .id = 4, .observed_at = 1160, .committed_at = 1160, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .seed_seconds_delta = 900, .source_observation_id = observation(4), .policy_generation = 1 });
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            const generation = (try model.BonusPolicies.get(tx, .{one})).?.generation;
+            for ([_][3]i64{ .{ 1, 200, 60 }, .{ 1, 260, 60 }, .{ 2, 260, 60 }, .{ 1, 1160, 900 } }) |interval|
+                try accounting_bonus.append(tx, 1, generation, &.{.{ .torrent_id = interval[0], .ended_at = interval[1], .seconds = interval[2] }});
+            var totals: model.UserTotals = .{ .user_id = 1, .updated_at = 0 };
             totals.seed_seconds = 1080;
             totals.updated_at = 1160;
-            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTotalsTable.insert(tx, totals);
             _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .seed_seconds = 1020, .last_activity_at = 1160 });
             _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 2, .seed_seconds = 60, .last_activity_at = 260 });
         }
     }.f);
-    const evaluation = try service.evaluateBonusAccrual(256, 2000, 0);
-    try std.testing.expectEqual(@as(usize, 4), evaluation.examined);
+    // The half hour ends at 1800; until then more could follow.
+    const early = try service.evaluateBonusAccrual(256, 1799, .{ .complete_until = 1799, .longest_interval = 0 });
+    try std.testing.expectEqual(@as(usize, 0), early.intervals);
+    const evaluation = try service.evaluateBonusAccrual(256, 2000, .{ .complete_until = 2000, .longest_interval = 0 });
+    try std.testing.expectEqual(@as(usize, 4), evaluation.intervals);
     try std.testing.expectEqual(
         @as(u64, 1_020_000),
         evaluation.awarded_micropoints,
@@ -7461,20 +7225,64 @@ test "bonus policy accrues exact seed time with cap and automatic redemption" {
         @as(i64, 0),
         try readInt(store, struct {
             fn f(tx: *Tx) !i64 {
-                const row = (try model.BonusAccrualSources.get(tx, .{@as(i64, 3)})).?;
-                try std.testing.expect(!row.eligible);
-                return row.micropoints_awarded;
+                // The user was seeding torrent 1 at the same time.
+                return (try model.UserTorrentTotalsTable.get(tx, .{ one, @as(i64, 2) })).?.bonus.eligible_seed_seconds;
             }
         }.f),
     );
-    const repeated = try service.evaluateBonusAccrual(256, 2001, 0);
-    try std.testing.expectEqual(@as(usize, 0), repeated.examined);
+    const repeated = try service.evaluateBonusAccrual(256, 2001, .{ .complete_until = 2001, .longest_interval = 0 });
+    try std.testing.expectEqual(@as(usize, 0), repeated.intervals);
     const reconciled = try service.reconcileAccounting(0, &policy_output);
     try std.testing.expect(std.mem.find(
         u8,
         reconciled,
         "\"consistent\":true",
     ) != null);
+}
+
+test "a stopped announce that finishes a download counts as a completion" {
+    const accounting_writer = @import("../accounting/writer.zig");
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 1 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 1, .updated_at = 1 });
+        }
+    }.f);
+    const first = std.mem.zeroInit(@import("../accounting/observation.zig").Observation, .{
+        .observation_id = @as([16]u8, @bitCast(std.mem.nativeToBig(u128, 77 << 64 | 1))),
+        .session_sequence = 1,
+        .session_incarnation = 1,
+        .principal_id = 1,
+        .credential_id = 1,
+        .torrent_id = 1,
+        .left = 1000,
+        .observed_wall_seconds = 1000,
+        .policy_generation = 1,
+        .upload_multiplier_bp = 10_000,
+        .download_multiplier_bp = 10_000,
+        .event = .started,
+        .source_family = .v6,
+        .source_scope = .global,
+        .client_classification = .none,
+        .flags = .{ .inserted_session = true },
+    });
+    var last = first;
+    last.observation_id[15] = 2;
+    last.session_sequence = 2;
+    last.downloaded = 1000;
+    last.left = 0;
+    last.event = .stopped;
+    last.flags = .{ .removed_session = true };
+    _ = try accounting_writer.applyBatch(store, &.{ first, last }, .{ .announce_interval_seconds = 1800, .seed_grace_seconds = 120 }, 1000);
+    var tx = try store.read();
+    defer tx.deinit();
+    const report = try reconcile(&tx);
+    try std.testing.expectEqual(@as(u64, 1), report.snatch_rows);
+    try std.testing.expectEqual(@as(u64, 0), report.user_mismatches);
+    try std.testing.expectEqual(@as(u64, 0), report.user_torrent_mismatches);
 }
 
 test "principal limits are audited idempotent published and clearable" {
@@ -7994,12 +7802,11 @@ test "held upload credit restoration is exact audited and reconcilable" {
         fn f(tx: *Tx) !void {
             _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 50 });
             _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 1000, .access = .private, .created_at = 50, .updated_at = 50 });
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            var totals: model.UserTotals = .{ .user_id = 1, .updated_at = 0 };
             totals.raw_uploaded = 200;
             totals.updated_at = 60;
-            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTotalsTable.insert(tx, totals);
             _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .raw_uploaded = 200, .last_activity_at = 60 });
-            _ = try model.Ledger.insert(tx, .{ .observed_at = 60, .committed_at = 60, .user_id = 1, .torrent_id = 1, .session_id = null, .kind = "update", .raw_upload_delta = 200, .credited_upload_delta = 0, .source_observation_id = observation(1), .policy_generation = 1 });
             _ = try model.HeldCredits.insert(tx, .{ .id = 1, .source_observation_id = observation(1), .user_id = 1, .torrent_id = 1, .amount = 200, .policy_generation = 1, .held_at = 60, .state = .held });
         }
     }.f);
@@ -8209,11 +8016,11 @@ test "ratio policy evaluator honors grace exact boundary and idempotent recovery
     try writeFixture(store, struct {
         fn f(tx: *Tx) !void {
             _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            var totals: model.UserTotals = .{ .user_id = 1, .updated_at = 0 };
             totals.credited_uploaded = 7499;
             totals.charged_downloaded = 10000;
             totals.updated_at = 150;
-            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTotalsTable.insert(tx, totals);
         }
     }.f);
     var service = testService(store);
@@ -8314,10 +8121,10 @@ test "a timed ratio restriction applies once until the user has recovered" {
             try set(tx, 10000);
         }
         fn set(tx: *Tx, uploaded: i64) !void {
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            var totals = try model.userTotals(tx, (try model.Users.get(tx, .{one})).?);
             totals.credited_uploaded = uploaded;
             totals.charged_downloaded = 10000;
-            try model.UserTotalsTable.update(tx, totals);
+            try upsert(model.UserTotalsTable, tx, totals);
         }
     };
     try writeFixture(store, struct {
@@ -8367,9 +8174,7 @@ test "a user's ratio policy without a time limit is shown and enforced as such" 
     try writeFixture(store, struct {
         fn f(tx: *Tx) !void {
             _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
-            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
-            totals.charged_downloaded = 10000;
-            try model.UserTotalsTable.update(tx, totals);
+            _ = try model.UserTotalsTable.insert(tx, .{ .user_id = 1, .charged_downloaded = 10000, .updated_at = 100 });
         }
     }.f);
     var service = testService(store);
@@ -8411,8 +8216,23 @@ test "seeding obligation misses only at deadline and later recovery clears enfor
             _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 1 });
             _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 100, .access = .private, .created_at = 1, .updated_at = 1 });
             _ = try model.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .credited_uploaded = 0, .charged_downloaded = 100, .last_activity_at = 100 });
-            _ = try model.Sessions.insert(tx, .{ .id = 1, .process_epoch = 1, .private_session_tag = @splat(0), .user_id = 1, .torrent_id = 1, .peer_fingerprint = @splat(0), .announce_key = 1, .counter_epoch = 1, .last_sequence = 1, .last_uploaded = 0, .last_downloaded = 100, .last_left = 0, .first_seen_at = 100, .last_seen_at = 100, .state = .seeder, .session_incarnation = 1 });
-            _ = try model.Snatches.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .session_id = 1, .completed_at = 100, .downloaded_in_epoch = 100, .seed_seconds = 0, .obligation_state = .open, .deadline_at = 200, .required_seed_seconds = 100, .required_ratio_bp = 20000, .grace_until = 150, .policy_generation = 1, .allowed_active_violations = 0 });
+            _ = try model.Clients.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .peer_fingerprint = @splat(0), .keys = &.{.{
+                .announce_key = 1,
+                .first_seen_at = 100,
+                .last_seen_at = 100,
+                .process_epoch = 1,
+                .session_incarnation = 1,
+                .last_sequence = 1,
+                .counter_epoch = 1,
+                .last_uploaded = 0,
+                .last_downloaded = 100,
+                .last_left = 0,
+                .last_monotonic_seconds = 1,
+                .epoch_downloaded = 0,
+                .completed_in_epoch = true,
+                .stopped = false,
+            }} });
+            _ = try model.Snatches.insert(tx, .{ .id = 1, .user_id = 1, .torrent_id = 1, .number = 1, .session_id = 1, .completed_at = 100, .downloaded_in_epoch = 100, .seed_seconds = 0, .obligation_state = .open, .deadline_at = 200, .required_seed_seconds = 100, .required_ratio_bp = 20000, .grace_until = 150, .policy_generation = 1, .allowed_active_violations = 0 });
         }
     }.f);
     var service = testService(store);
@@ -8428,7 +8248,7 @@ test "seeding obligation misses only at deadline and later recovery clears enfor
     try std.testing.expectEqual(@as(usize, 1), missed.transitions);
     const missed_state = try readText(store, struct {
         fn f(tx: *Tx) ![]const u8 {
-            return @tagName((try model.Snatches.get(tx, .{one})).?.obligation_state);
+            return @tagName((try model.Snatches.getUnique(tx, 0, .{one})).?.obligation_state);
         }
     }.f);
     defer std.testing.allocator.free(missed_state);
@@ -8464,7 +8284,7 @@ test "seeding obligation misses only at deadline and later recovery clears enfor
     try std.testing.expectEqual(@as(usize, 1), restricted.transitions);
     try writeFixture(store, struct {
         fn f(tx: *Tx) !void {
-            var snatch = (try model.Snatches.get(tx, .{one})).?;
+            var snatch = (try model.Snatches.getUnique(tx, 0, .{one})).?;
             snatch.seed_seconds = 100;
             try model.Snatches.update(tx, snatch);
         }

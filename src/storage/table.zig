@@ -13,8 +13,14 @@
 //!   pub const primary_key = .{ "field", ... }
 //!   pub const auto_id = true;                   // optional, i64 `id` field
 //!   pub const indexes = .{ .{ .fields = .{..}, .unique = bool }, ... };
+//!   pub const compact_key = true;               // optional: integers >= 0
+//!   pub const cluster = .{ .fields = 2, .tag = 1 };      // optional
 //!   pub fn indexFilter(comptime i: usize, row: Self) bool // optional
 //!   pub fn validate(row: Self) !void            // optional CHECK constraints
+//!
+//! Tables with the same space and a `cluster` lie side by side: the tag follows
+//! the first `fields` fields of the primary key, so all rows about one user and
+//! torrent, for example, share a page. Clustered keys are always compact.
 const std = @import("std");
 const codec = @import("codec.zig");
 const mdbx = @import("mdbx.zig");
@@ -32,6 +38,11 @@ pub const Tx = struct {
     dbi: mdbx.Dbi,
     arena: std.heap.ArenaAllocator,
     active: bool = true,
+    numbering: Numbering = .{},
+
+    /// Partitions number their rows independently and still never use a number
+    /// twice: partition `offset` of `step` takes only every `step`-th one.
+    pub const Numbering = struct { step: i64 = 1, offset: i64 = 0 };
 
     pub fn allocator(self: *Tx) std.mem.Allocator {
         return self.arena.allocator();
@@ -54,6 +65,11 @@ pub const Tx = struct {
         self.abort();
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// Frees every row decoded so far, in a transaction that goes on.
+    pub fn releaseRows(self: *Tx) void {
+        _ = self.arena.reset(.retain_capacity);
     }
 
     pub fn getRaw(self: *Tx, key: []const u8) !?[]const u8 {
@@ -85,7 +101,8 @@ pub fn nextSequence(tx: *Tx, space: u16, at_least: i64) !i64 {
         if (raw.len != 8) return error.CorruptRecord;
         current = std.mem.readInt(i64, raw[0..8], .little);
     }
-    const next = @max(current + 1, at_least);
+    const from = @max(current + 1, at_least);
+    const next = from + @mod(tx.numbering.offset - from, tx.numbering.step);
     var out: [8]u8 = undefined;
     std.mem.writeInt(i64, &out, next, .little);
     try tx.putRaw(&key, &out);
@@ -124,23 +141,64 @@ pub fn Table(comptime RowType: type) type {
         pub const indexes = if (hasDecl(Row, "indexes")) Row.indexes else .{};
         pub const auto_id = hasDecl(Row, "auto_id") and Row.auto_id;
         pub const primary_prefix = spacePrefix(space, 0);
+        pub const sequence: u16 = space | @as(u16, cluster_tag) << 8;
+        pub const cluster_fields: usize = if (hasDecl(Row, "cluster")) Row.cluster.fields else 0;
+        pub const cluster_tag: u8 = if (hasDecl(Row, "cluster")) Row.cluster.tag else 0;
+        const compact_key = cluster_fields != 0 or (hasDecl(Row, "compact_key") and Row.compact_key);
 
         const Self = @This();
 
         pub fn indexPrefix(comptime i: usize) [3]u8 {
-            return spacePrefix(space, i + 1);
+            // Up to 15 indexes for each table of a cluster.
+            return spacePrefix(space, @as(u8, cluster_tag) * 16 + i + 1);
+        }
+
+        fn addKeyField(key: *codec.Key, value: anytype) !void {
+            if (compact_key) try key.addCompact(value) else try key.add(value);
+        }
+
+        /// `values` is a tuple of the first fields of the primary key.
+        fn addPrimary(key: *codec.Key, values: anytype) !void {
+            inline for (values, 1..) |value, position| {
+                try addKeyField(key, value);
+                if (cluster_fields == position) try key.raw(&.{cluster_tag});
+            }
+        }
+
+        /// Whether a key of this space belongs to this table of the cluster.
+        pub fn owns(key: []const u8) bool {
+            if (cluster_fields == 0) return true;
+            const rest = codec.skipCompact(key[primary_prefix.len..], cluster_fields) orelse return false;
+            return rest.len != 0 and rest[0] == cluster_tag;
         }
 
         pub fn pkKey(row: Row) !codec.Key {
             var key: codec.Key = .{};
             try key.raw(&primary_prefix);
-            inline for (primary_key) |name| try key.add(@field(row, name));
+            inline for (primary_key, 1..) |name, position| {
+                try addKeyField(&key, @field(row, name));
+                if (cluster_fields == position) try key.raw(&.{cluster_tag});
+            }
             return key;
         }
 
         /// `values` is a tuple matching `primary_key`.
         pub fn keyFor(values: anytype) !codec.Key {
-            return codec.key(&primary_prefix, values);
+            var key: codec.Key = .{};
+            try key.raw(&primary_prefix);
+            try addPrimary(&key, values);
+            return key;
+        }
+
+        fn indexKeyFor(comptime i: usize, values: anytype) !codec.Key {
+            var key: codec.Key = .{};
+            try key.raw(&indexPrefix(i));
+            inline for (values) |value| try addKeyField(&key, value);
+            return key;
+        }
+
+        fn isUnique(comptime i: usize) bool {
+            return @hasField(@TypeOf(indexes[i]), "unique") and indexes[i].unique;
         }
 
         fn indexKey(comptime i: usize, row: Row, pk: []const u8) !?codec.Key {
@@ -154,10 +212,9 @@ pub fn Table(comptime RowType: type) type {
             inline for (spec.fields) |name| {
                 const value = @field(row, name);
                 if (fieldIsNull(value)) any_null = true;
-                try key.add(value);
+                try addKeyField(&key, value);
             }
-            const unique = @hasField(@TypeOf(spec), "unique") and spec.unique;
-            if (!unique or any_null) try key.raw(pk[primary_prefix.len..]);
+            if (!isUnique(i) or any_null) try key.raw(pk[primary_prefix.len..]);
             return key;
         }
 
@@ -188,7 +245,7 @@ pub fn Table(comptime RowType: type) type {
 
         /// Exact lookup through unique index `i`.
         pub fn getUnique(tx: *Tx, comptime i: usize, values: anytype) !?Row {
-            const key = try codec.key(&indexPrefix(i), values);
+            const key = try indexKeyFor(i, values);
             const pk = try tx.getRaw(key.bytes()) orelse return null;
             var pk_key: codec.Key = .{};
             try pk_key.raw(&primary_prefix);
@@ -202,16 +259,18 @@ pub fn Table(comptime RowType: type) type {
             var row = input;
             if (auto_id) {
                 if (row.id == 0)
-                    row.id = try nextSequence(tx, space, 1)
+                    row.id = try nextSequence(tx, sequence, 1)
                 else
-                    try bumpSequence(tx, space, row.id);
+                    try bumpSequence(tx, sequence, row.id);
             }
             try validate(row);
             const pk = try pkKey(row);
             if ((try tx.getRaw(pk.bytes())) != null) return error.DuplicateKey;
             // Check every unique key before writing anything so a failed
             // insert leaves no partial index entries (statement atomicity).
+            // The other keys end in the new primary key and cannot exist yet.
             inline for (0..indexes.len) |i| {
+                if (comptime !isUnique(i)) continue;
                 if (try indexKey(i, row, pk.bytes())) |key| {
                     if ((try tx.getRaw(key.bytes())) != null) return error.UniqueViolation;
                 }
@@ -231,11 +290,17 @@ pub fn Table(comptime RowType: type) type {
 
         /// Replaces the row with the same primary key, maintaining indexes.
         pub fn update(tx: *Tx, row: Row) !void {
-            try validate(row);
             const pk = try pkKey(row);
             const old_raw = try tx.getRaw(pk.bytes()) orelse return error.RowNotFound;
-            const old = try decode(tx, old_raw);
+            try replace(tx, try decode(tx, old_raw), row);
+        }
+
+        /// `update` for a caller that has just read the stored row, `old`.
+        pub fn replace(tx: *Tx, old: Row, row: Row) !void {
+            try validate(row);
+            const pk = try pkKey(row);
             inline for (0..indexes.len) |i| {
+                if (comptime !isUnique(i)) continue;
                 const old_key = try indexKey(i, old, pk.bytes());
                 if (try indexKey(i, row, pk.bytes())) |key| {
                     const unchanged = old_key != null and std.mem.eql(u8, old_key.?.bytes(), key.bytes());
@@ -313,9 +378,11 @@ pub fn Table(comptime RowType: type) type {
 
             /// Next raw entry within the prefix.
             pub fn nextEntry(self: *Iterator) !?mdbx.Entry {
-                const entry = try self.step() orelse return null;
-                if (!self.inPrefix(entry.key)) return null;
-                return entry;
+                while (try self.step()) |entry| {
+                    if (!self.inPrefix(entry.key)) return null;
+                    if (self.index != null or owns(entry.key)) return entry;
+                }
+                return null;
             }
 
             pub fn next(self: *Iterator) !?Row {
@@ -335,7 +402,7 @@ pub fn Table(comptime RowType: type) type {
         /// Iterates rows whose primary key starts with the tuple `prefix`
         /// (which may be empty `.{}`), in key order.
         pub fn scan(tx: *Tx, prefix: anytype, options: ScanOptions) !Iterator {
-            const key = try codec.key(&primary_prefix, prefix);
+            const key = try keyFor(prefix);
             return .{
                 .tx = tx,
                 .cursor = try tx.txn.cursor(tx.dbi),
@@ -351,7 +418,7 @@ pub fn Table(comptime RowType: type) type {
         pub fn scanFrom(tx: *Tx, from: anytype, options: ScanOptions) !Iterator {
             var prefix: codec.Key = .{};
             try prefix.raw(&primary_prefix);
-            const start = try codec.key(&primary_prefix, from);
+            const start = try keyFor(from);
             return .{
                 .tx = tx,
                 .cursor = try tx.txn.cursor(tx.dbi),
@@ -365,7 +432,7 @@ pub fn Table(comptime RowType: type) type {
         /// Iterates rows through index `i` whose indexed values start with
         /// the tuple `prefix`.
         pub fn scanIndex(tx: *Tx, comptime i: usize, prefix: anytype, options: ScanOptions) !Iterator {
-            const key = try codec.key(&indexPrefix(i), prefix);
+            const key = try indexKeyFor(i, prefix);
             return .{
                 .tx = tx,
                 .cursor = try tx.txn.cursor(tx.dbi),
@@ -388,8 +455,8 @@ pub fn Table(comptime RowType: type) type {
             return .{
                 .tx = tx,
                 .cursor = try tx.txn.cursor(tx.dbi),
-                .prefix = try codec.key(&indexPrefix(i), prefix),
-                .start = try codec.key(&indexPrefix(i), from),
+                .prefix = try indexKeyFor(i, prefix),
+                .start = try indexKeyFor(i, from),
                 .reverse = options.reverse,
                 .index = i,
             };
@@ -423,6 +490,7 @@ pub fn Table(comptime RowType: type) type {
 
         /// Verifies that every index entry points at a row that maps back
         /// to the same index key, and that every row has its index entries.
+        /// Frees the rows the transaction decoded before.
         pub fn verify(tx: *Tx) !u64 {
             var rows: u64 = 0;
             var it = try scan(tx, .{}, .{});
@@ -440,6 +508,7 @@ pub fn Table(comptime RowType: type) type {
                     }
                 }
                 rows += 1;
+                if (rows % 1024 == 0) tx.releaseRows();
             }
             inline for (0..indexes.len) |i| {
                 var entries: u64 = 0;
@@ -453,10 +522,63 @@ pub fn Table(comptime RowType: type) type {
                     const expected = try indexKey(i, row, pk_key.bytes()) orelse return error.CorruptIndex;
                     if (!std.mem.eql(u8, expected.bytes(), entry.key)) return error.CorruptIndex;
                     entries += 1;
+                    if (entries % 1024 == 0) tx.releaseRows();
                 }
                 _ = &entries;
             }
             return rows;
         }
     };
+}
+
+test "rows of a cluster lie together and are scanned apart" {
+    const store_mod = @import("store.zig");
+    const Total = struct {
+        pub const space: u16 = 250;
+        pub const primary_key = .{ "user", "torrent" };
+        pub const cluster = .{ .fields = 2, .tag = 1 };
+        pub const indexes = .{.{ .fields = .{"torrent"} }};
+        user: i64,
+        torrent: i64,
+        amount: i64,
+    };
+    const Part = struct {
+        pub const space: u16 = 250;
+        pub const primary_key = .{ "user", "torrent", "number" };
+        pub const cluster = .{ .fields = 2, .tag = 2 };
+        pub const auto_id = true;
+        pub const indexes = .{.{ .fields = .{"id"}, .unique = true }};
+        id: i64 = 0,
+        user: i64,
+        torrent: i64,
+        number: i64,
+    };
+    const Totals = Table(Total);
+    const Parts = Table(Part);
+    var fixture = try store_mod.TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    var tx = try fixture.store.write();
+    defer tx.deinit();
+    tx.numbering = .{ .step = 64, .offset = 5 };
+    for ([_]i64{ 300, 2 }) |user| for ([_]i64{ 9, 70_000 }) |torrent| {
+        _ = try Totals.insert(&tx, .{ .user = user, .torrent = torrent, .amount = user + torrent });
+        for (1..4) |number| _ = try Parts.insert(&tx, .{ .user = user, .torrent = torrent, .number = @intCast(number) });
+    };
+    try std.testing.expectEqual(@as(u64, 4), try Totals.count(&tx));
+    try std.testing.expectEqual(@as(u64, 12), try Parts.count(&tx));
+    try std.testing.expectEqual(@as(u64, 4), try Totals.verify(&tx));
+    try std.testing.expectEqual(@as(u64, 12), try Parts.verify(&tx));
+    try std.testing.expectEqual(@as(usize, 2), (try Totals.collect(&tx, .{@as(i64, 2)})).len);
+    const parts = try Parts.collect(&tx, .{ @as(i64, 2), @as(i64, 70_000) });
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    for (parts) |part| try std.testing.expectEqual(@as(i64, 5), @mod(part.id, 64));
+    try std.testing.expectEqual(parts[1].number, (try Parts.getUnique(&tx, 0, .{parts[1].id})).?.number);
+    const users = try Totals.collectIndex(&tx, 0, .{@as(i64, 9)});
+    try std.testing.expectEqual(@as(usize, 2), users.len);
+    try std.testing.expectEqual(@as(i64, 2), users[0].user);
+    var newest = try Parts.scan(&tx, .{@as(i64, 300)}, .{ .reverse = true });
+    defer newest.deinit();
+    try std.testing.expectEqual(@as(i64, 3), (try newest.next()).?.number);
+    try Parts.deleteRow(&tx, parts[1]);
+    try std.testing.expectEqual(@as(u64, 11), try Parts.verify(&tx));
 }

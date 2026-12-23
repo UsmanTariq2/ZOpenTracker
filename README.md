@@ -154,7 +154,8 @@ six runs:
 | UDP, 8 workers, with 1 million peers already in memory | 1.57 million announces/s |
 | Peer store alone, no network, 4,096 swarms, 16 workers | 21.8 million announces/s |
 | Peer store alone, no network, every request on one 65,536-peer swarm | 1.2 million announces/s |
-| Durable accounting alone, no network, one writer | 173,000–175,500 updates/s |
+| Private accounting alone, saved to disk, 100,000 sessions of 5,000 users on 10,000 torrents | 14,000–17,300 updates/s |
+| The same with 500,000 sessions of 25,000 users on 50,000 torrents | 4,900–5,000 updates/s |
 
 Why it is fast:
 
@@ -182,6 +183,9 @@ production throughput:
 - The two store figures predate some later changes to the store.
 - TLS and private accounting add work. HTTPS and HTTP/3 announce rates have
   not been measured on this machine.
+- The accounting figures depend on the drive: a WD Blue SN5000 NVMe drive with
+  btrfs, shared with other work during the three runs. Every batch is flushed to
+  the drive. The more sessions there are, the fewer updates fit in a second.
 
 Sources: [UDP](docs/udp-architecture.md#measurements),
 [store](docs/core-implementation.md#small-swarms-and-memory),
@@ -215,7 +219,14 @@ Two limits matter, and the lower one wins:
 | **Peers in memory** | Default `max_peers`; 20 million × 327 bytes ≈ 6.5 GB | **20 million** |
 | Announce rate, default UDP connect ceiling | 100,000 connects/s × 1,800 s between announces | 180 million |
 
-So the peer limit applies long before the announce rate does. At the default
+**Private trackers have a third limit**, because every private announce is saved
+to disk. The largest private population tested is 500,000 sessions. At the
+default interval they send about 280 announces per second, and the test drive
+saved about 5,000. The database took about 2 KB per session. Millions of private
+peers have not been tested: the rate falls as the database grows, most of all
+once it no longer fits in memory.
+
+Otherwise the peer limit applies long before the announce rate does. At the default
 30-minute interval, 20 million peers send only about 11,000 announces per
 second, under 1% of the loopback rate. With 50 IPv4 peers in each reply, that
 is an estimated 35 Mbit/s of outgoing traffic.

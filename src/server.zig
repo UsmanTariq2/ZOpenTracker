@@ -1158,9 +1158,9 @@ pub const Server = struct {
                     parsed.info_hash,
                 ) orelse return self.refuseTracker(stream, .unregistered, is_user);
                 var reservation_optional = (if (parsed.event == .stopped)
-                    pipeline.reserveCleanup(worker_index)
+                    pipeline.reserveCleanup(private_identity.principal.id)
                 else
-                    pipeline.reserve(worker_index)) catch
+                    pipeline.reserve(private_identity.principal.id)) catch
                     return self.refuseTracker(stream, .accounting_unavailable, is_user);
                 if (reservation_optional == null and
                     parsed.event != .stopped)
@@ -1752,9 +1752,9 @@ pub const Server = struct {
                         ) orelse return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, .unregistered, is_user);
                         var reservation_optional =
                             (if (announce_request.event == .stopped)
-                                pipeline.reserveCleanup(worker_index)
+                                pipeline.reserveCleanup(private_identity.principal.id)
                             else
-                                pipeline.reserve(worker_index)) catch
+                                pipeline.reserve(private_identity.principal.id)) catch
                                 return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, .accounting_unavailable, is_user);
                         if (reservation_optional == null and
                             announce_request.event != .stopped)
@@ -2182,17 +2182,33 @@ pub const Server = struct {
                 // A failed evaluation must not skip the rest of the tick: an already
                 // committed generation and expirations still get published.
                 contention.begin();
-                _ = service.evaluateBonusAccrual(
-                    256,
-                    wall_now,
-                    @as(u64, self.config.tracker.announce_interval_seconds) +
-                        self.config.accounting.seed_grace_seconds,
-                ) catch |err| {
-                    _ = self.retryEvaluation(&contention, "Updating bonus points", err);
-                };
+                // Announces from after this time may still wait to be written,
+                // so nothing is decided about it yet.
+                const stored_until = if (self.accounting) |pipeline|
+                    std.math.clamp(pipeline.completeUntil(), 0, wall_now)
+                else
+                    wall_now;
+                // Short steps, so that accounting gets the writer in between.
+                for (0..8) |_| {
+                    const settled = service.evaluateBonusAccrual(
+                        4096,
+                        wall_now,
+                        .{
+                            .complete_until = stored_until,
+                            .longest_interval = @as(i64, self.config.tracker.announce_interval_seconds) +
+                                @as(i64, @intCast(self.config.accounting.seed_grace_seconds)),
+                        },
+                    ) catch |err| {
+                        _ = self.retryEvaluation(&contention, "Updating bonus points", err);
+                        break;
+                    };
+                    if (settled.damaged != 0)
+                        log.err("The tracker database is damaged: {d} lists of seeding times could not be read and earned no bonus points. Restore a backup.", .{settled.damaged});
+                    if (!settled.more) break;
+                }
                 _ = service.evaluateSeedObligations(
                     256,
-                    wall_now,
+                    stored_until,
                 ) catch |err| {
                     _ = self.retryEvaluation(&contention, "Checking seeding obligations", err);
                 };
@@ -3838,38 +3854,8 @@ pub const Server = struct {
             "/admin/v1/accounting/reconcile",
         )) {
             var body_buffer: [4096]u8 = undefined;
-            if (self.accounting) |pipeline| {
-                var barrier = pipeline.beginReconciliation() catch
-                    return self.sendManagementError(
-                        stream,
-                        "409 Conflict",
-                        "reconciliation_already_active",
-                    );
-                defer barrier.deinit();
-                barrier.waitUntilDrained(5) catch
-                    return self.sendManagementError(
-                        stream,
-                        "503 Service Unavailable",
-                        "reconciliation_barrier_failed",
-                    );
-                const body = service.reconcileAccounting(
-                    0,
-                    &body_buffer,
-                ) catch return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "query_failed",
-                );
-                barrier.deinit();
-                return self.sendHttp(
-                    stream,
-                    "200 OK",
-                    "application/json",
-                    body,
-                );
-            }
             const body = service.reconcileAccounting(
-                0,
+                if (self.accounting) |pipeline| pipeline.pendingApprox() else 0,
                 &body_buffer,
             ) catch return self.sendManagementError(
                 stream,
@@ -4001,7 +3987,6 @@ pub const Server = struct {
                     "\"accounting\":{{\"enabled\":{s},\"state\":\"{s}\"," ++
                     "\"pending\":{d},\"committed\":{d}," ++
                     "\"queue_full\":{d},\"rejected\":{d}," ++
-                    "\"reconciliation_rejected\":{d}," ++
                     "\"unpersisted_stops\":{d}," ++
                     "\"incident_persist_failures\":{d}," ++
                     "\"commit_failures\":{d},\"batches\":{d}," ++
@@ -4042,10 +4027,6 @@ pub const Server = struct {
                         0,
                     if (self.accounting) |pipeline|
                         pipeline.reservation_rejected_total.load(.monotonic)
-                    else
-                        0,
-                    if (self.accounting) |pipeline|
-                        pipeline.reconciliation_rejected_total.load(.monotonic)
                     else
                         0,
                     if (self.accounting) |pipeline|
@@ -4168,7 +4149,7 @@ pub const Server = struct {
                 else
                     0,
                 .accounting_queue_capacity = if (self.accounting) |pipeline|
-                    pipeline.queues.len * pipeline.options.queue_capacity
+                    pipeline.queueCapacity()
                 else
                     0,
                 .accounting_committed = if (self.accounting) |pipeline|
@@ -4181,10 +4162,6 @@ pub const Server = struct {
                     0,
                 .accounting_rejected = if (self.accounting) |pipeline|
                     pipeline.reservation_rejected_total.load(.monotonic)
-                else
-                    0,
-                .accounting_reconciliation_rejected = if (self.accounting) |pipeline|
-                    pipeline.reconciliation_rejected_total.load(.monotonic)
                 else
                     0,
                 .accounting_unpersisted_stops = if (self.accounting) |pipeline|
@@ -4253,6 +4230,10 @@ pub const Server = struct {
                     0,
                 .accounting_evidence_prune_failures = if (self.accounting) |pipeline|
                     pipeline.evidence_prune_failure_total.load(.monotonic)
+                else
+                    0,
+                .accounting_history_pruned = if (self.accounting) |pipeline|
+                    pipeline.history_pruned_total.load(.monotonic)
                 else
                     0,
                 .accounting_last_evidence_prune_age_seconds = if (self.accounting) |pipeline| blk: {

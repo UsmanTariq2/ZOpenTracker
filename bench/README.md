@@ -8,7 +8,9 @@ zig build bench-store -- --operations 5000000
 zig build bench-peer-set
 zig build bench-hot-swarm
 zig build bench-hot-swarm -- --peers 65536 --operations 5000000
-zig build bench-accounting -- --operations 100000 --sessions 1024
+zig build bench-accounting
+zig build bench-accounting -- --bonus
+zig build bench-accounting -- --best-case
 zig build bench-reachability
 zig build bench-sparse-family
 ```
@@ -37,8 +39,17 @@ hash.
 
 `bench-accounting` exercises the bounded announce-to-accounting queue,
 reducer, libmdbx ledger and aggregate writes, batched transactions, periodic
-durable syncs, and the final durable drain. It reports admission and durable
-throughput, batch-commit latency percentiles, queue saturation, and unsynced
+durable syncs, and the final durable drain. By default it models a private
+tracker: 100,000 sessions of 5,000 users on 10,000 torrents, 80 percent of them
+seeding, announcing in scattered order. All sessions exist before the clock
+starts. `--bonus` turns a bonus policy on, which keeps a history row for each
+seeding announce. `--sessions`, `--users`, `--torrents`, `--seeder-percent` and
+`--operations` change the size; more sessions mean fewer updates per second.
+`--best-case` is the workload used until 0.3.1, 1,024 sessions of one user on one
+torrent. It rewrites the same few pages, so it shows the cost of the code and
+not the speed of a tracker. The database is created in `.zig-cache` in the
+current directory, and the result depends mostly on that drive and file system:
+name both with every figure. The run reports admission and durable throughput, batch-commit latency percentiles, queue saturation, and unsynced
 bytes. It intentionally excludes network parsing, TLS, and in-memory swarm
 lookup, so it is an accounting subsystem ceiling rather than a live tracker
 request benchmark.

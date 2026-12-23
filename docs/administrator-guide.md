@@ -72,6 +72,7 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 | Field | Default | Meaning |
 |---|---:|---|
 | `database_file` | `zopentracker.db` | libmdbx control/accounting store |
+| `maximum_size_gib` | `1024` | Largest size of that file, 64 to 8192. It reserves address space only, not memory or disk. When the file is full, private announces are refused |
 
 ### `network`
 
