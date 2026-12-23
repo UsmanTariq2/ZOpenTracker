@@ -12,7 +12,8 @@
 //! Safe builds also keep one byte per 16 bytes about what is in use. Freeing
 //! or resizing a block with a wrong size class or address, or after it was
 //! freed, stops the program, unless the block was handed out again meanwhile.
-//! Blocks over 32 KiB are not checked.
+//! Lengths over 32 KiB are not checked: neither blocks of that size, nor a small
+//! block that is freed with such a length by mistake.
 const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
@@ -46,7 +47,38 @@ const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = r
 const state_free: u8 = 0xff;
 const poison: u8 = 0xaa;
 
+/// Slabs that were mapped alone, because there was no room for a chunk, and the
+/// state of their blocks. Shared by all heaps; only grows.
+const lone = struct {
+    const max = 64;
+    var count: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0);
+    var slabs: [max]usize = undefined;
+    var states: [max][slab_len >> min_class]u8 = @splat(@splat(0));
+
+    /// False if there is no room for another. Whoever gets a block of the slab
+    /// also sees it here.
+    fn add(slab: usize) bool {
+        const index = count.load(.monotonic);
+        if (index == max) return false;
+        slabs[index] = slab;
+        count.store(index + 1, .release);
+        return true;
+    }
+
+    fn stateOf(block: usize) ?*u8 {
+        const known = count.load(.acquire);
+        if (known == 0) {
+            @branchHint(.likely);
+            return null;
+        }
+        const slab = block & ~(slab_len - 1);
+        const index = std.mem.findScalar(usize, slabs[0..known], slab) orelse return null;
+        return &states[index][(block - slab) >> min_class];
+    }
+};
+
 fn stateOf(block: usize) *u8 {
+    if (lone.stateOf(block)) |state| return state;
     const chunk = block & ~@as(usize, chunk_len - 1);
     return @ptrFromInt(chunk + ((block - chunk) >> min_class));
 }
@@ -108,7 +140,8 @@ const Heap = struct {
     /// it is used up.
     next_slab: usize = 0,
     slabs: std.atomic.Value(usize) = .init(0),
-    /// How often tests let the system give memory.
+    /// How often tests let the system give memory, and how much at once.
+    largest_map: if (builtin.is_test) usize else void = if (builtin.is_test) math.maxInt(usize) else {},
     maps_left: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(math.maxInt(usize)) else {},
 
     fn slotCount(heap: *Heap) u32 {
@@ -213,7 +246,7 @@ const Heap = struct {
 
     fn nextSlab(heap: *Heap) ?usize {
         if (heap.next_slab % chunk_len == 0) {
-            const chunk = heap.map(chunk_len, .fromByteUnits(chunk_len)) orelse return null;
+            const chunk = heap.map(chunk_len, .fromByteUnits(chunk_len)) orelse return heap.loneSlab();
             heap.next_slab = @intFromPtr(chunk) + if (safety) slab_len else 0;
         }
         defer heap.next_slab += slab_len;
@@ -221,9 +254,21 @@ const Heap = struct {
         return heap.next_slab;
     }
 
+    /// A chunk needs almost 2 MiB of addresses to be aligned. The last bit of
+    /// memory may still have room for a slab.
+    fn loneSlab(heap: *Heap) ?usize {
+        const slab = heap.map(slab_len, .fromByteUnits(slab_len)) orelse return null;
+        if (safety and !lone.add(@intFromPtr(slab))) {
+            PageAllocator.unmap(@alignCast(slab[0..slab_len]));
+            return null;
+        }
+        _ = heap.slabs.fetchAdd(1, .monotonic);
+        return @intFromPtr(slab);
+    }
+
     fn map(heap: *Heap, len: usize, alignment: Alignment) ?[*]u8 {
         if (builtin.is_test) {
-            if (heap.maps_left.load(.monotonic) == 0) return null;
+            if (len > heap.largest_map or heap.maps_left.load(.monotonic) == 0) return null;
             _ = heap.maps_left.fetchSub(1, .monotonic);
         }
         return PageAllocator.map(len, alignment);
@@ -584,6 +629,29 @@ test "a failed mapping is an error and leaves the heap usable" {
     heap.maps_left.store(1, .monotonic);
     a.free(try a.alloc(u8, 1));
     for (blocks[0..count]) |block| a.free(block);
+}
+
+test "slabs are mapped alone when there is no room for a chunk" {
+    var heap: Heap = .{ .slot_count = .init(2), .largest_map = slab_len, .maps_left = .init(3) };
+    const a: Allocator = .{ .ptr = &heap, .vtable = &vtable };
+    var blocks: [3 * 16][]u8 = undefined;
+    for (&blocks, 0..) |*block, i| {
+        block.* = try a.alloc(u8, 4096);
+        @memset(block.*, @intCast(i));
+    }
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 4096));
+    for (blocks, 0..) |block, i| try std.testing.expect(std.mem.allEqual(u8, block, @intCast(i)));
+    const class = classOf(4096, .@"1");
+    const address = @intFromPtr(blocks[20].ptr);
+    for (blocks) |block| a.free(block);
+    if (safety) try std.testing.expectEqualStrings("memory was freed twice", retire(address, class).?);
+    for (&blocks) |*block| block.* = try a.alloc(u8, 4096);
+    // Chunks are used again once there is room.
+    heap.largest_map = math.maxInt(usize);
+    heap.maps_left.store(1, .monotonic);
+    const more = try a.alloc(u8, 4096);
+    a.free(more);
+    for (blocks) |block| a.free(block);
 }
 
 test "mistakes with a block are noticed" {
