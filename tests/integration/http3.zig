@@ -320,6 +320,24 @@ test "HTTP/3 and post-quantum TLS" {
             const next = try curl(h, &.{"--http3-only"}, health);
             try t.check(t.startsWith(next.headers, "HTTP/3 404"), "no answer after {s}: {s}", .{ refusal.answer, next.verbose });
         }
+
+        // Header fields over the limit cost a client that request only: the
+        // connection goes on.
+        // Many fields, so that the tracker has read most of them by then.
+        const fields = h.path("fields");
+        var lines: std.ArrayList(u8) = .empty;
+        for (0..40) |_| {
+            try lines.appendSlice(h.gpa, "X-Field: ");
+            try lines.appendNTimes(h.gpa, 'x', 500);
+            try lines.append(h.gpa, '\n');
+        }
+        try h.writeFile(fields, lines.items);
+        const large_header = h.fmt("@{s}", .{fields});
+        const report = [_][]const u8{ "--http3-only", "-w", "%{exitcode} %{http_code} %{num_connects}\n" };
+        const mixed = try curl(h, &(report ++ [_][]const u8{ health, "--next", "-sk" } ++ report ++
+            [_][]const u8{ "-H", large_header, health, "--next", "-sk" } ++ report), health);
+        for ([_][]const u8{ "0 404 1\n", "95 000 0\n", "0 404 0\n" }) |line|
+            try t.check(std.mem.find(u8, mixed.verbose, line) != null, "no \"{s}\" around oversized header fields: {s}", .{ line, mixed.verbose });
         _ = try stopTracker(api, p);
     }
 

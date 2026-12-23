@@ -66,10 +66,10 @@ fixture because the temporary deployment has no anomalies. All other views
 exercise the live server. The HTTP test compares the three assets over TLS
 and checks authenticated access separately.
 
-On 15 December 2026 `bun run build` under Bun 1.4.5 reproduced the
-27,210-byte asset byte for byte. Its SHA-256 is
-`b4ab034f66eb6d4d68322b5a78185e36d8e62a27f1cae2fd3a7ae995ba8f417e`.
-The eight client tests and the Brave browser run passed.
+On 23 December 2026 `bun run build` under Bun 1.5.0 produced the
+27,376-byte asset twice, byte for byte the same. Its SHA-256 is
+`255ae185f30fe599bcd8aabc3acc23e926dc13fe2218f616fa223802578aace7`.
+The nine client tests and the Brave browser run passed.
 Recheck after any source, lockfile or compiler change.
 
 The browser entry point is [main.tsx](../webui/main.tsx). Maintain executable

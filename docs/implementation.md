@@ -33,8 +33,8 @@ The sample uses the default CPU target. Keep distribution builds portable.
 Measure CPU-specific builds separately on the intended hardware.
 
 A normal build uses the checked-in web assets. To change the frontend,
-install [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5)
-and [Node.js 26.15.0 LTS](https://nodejs.org/en/blog/release/v26.15.0) for the client tests. Then run
+install [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0)
+and [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) for the client tests. Then run
 
 ```sh
 (cd webui && bun install --frozen-lockfile --ignore-scripts && bun run test && bun run build)
