@@ -119,10 +119,28 @@ const Line = struct {
     width: usize = 0,
 };
 
+/// Every message has code of its own, so this only says how to print it. The
+/// rest is in `writeWith`, once.
 fn write(kind: Kind, label: []const u8, comptime format: []const u8, args: anytype) void {
+    const Args = @TypeOf(args);
+    const print = struct {
+        fn print(context: *const anyopaque, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const values: *const Args = @ptrCast(@alignCast(context));
+            return writer.print(format, values.*);
+        }
+    }.print;
+    writeWith(kind, label, &args, print);
+}
+
+noinline fn writeWith(
+    kind: Kind,
+    label: []const u8,
+    context: *const anyopaque,
+    print: *const fn (*const anyopaque, *std.Io.Writer) std.Io.Writer.Error!void,
+) void {
     var buffer: [1024]u8 = undefined;
     var message: std.Io.Writer = .fixed(&buffer);
-    message.print(format, args) catch {
+    print(context, &message) catch {
         message.end = markCut(&buffer);
     };
     emit(kind, label, message.buffered());
