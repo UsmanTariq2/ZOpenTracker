@@ -1139,3 +1139,28 @@ test "refused and failed requests leave the count of buffered bytes correct" {
     try t.expectFreed(entry);
     try std.testing.expectEqual(3, t.engine.stats.request_errors);
 }
+
+test "running out of memory for an answer leaves the count of buffered bytes correct" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    t.response = "HTTP/1.1 200 OK\r\nno colon\r\n\r\n";
+    // Finds how many allocations a request needs, then fails each in turn.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    t.engine.allocator = failing.allocator();
+    try t.expectFreed(try t.request(""));
+    const allocations = failing.alloc_index;
+    try std.testing.expect(allocations > 2);
+    for (0..allocations) |index| {
+        failing = .init(std.testing.allocator, .{ .fail_index = index });
+        const entry = t.request("") catch |err| switch (err) {
+            // nghttp3 closes the connection if there is no room for a request.
+            error.RequestRefused => {
+                try t.expectFreed(&t.conn.streams.items[0]);
+                continue;
+            },
+            else => return err,
+        };
+        try t.expectFreed(entry);
+    }
+}
