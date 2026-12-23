@@ -144,6 +144,12 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   when its client has finished sending.
 - `http3.idle_timeout_seconds` was ignored. It now closes connections that have
   had no request for that long.
+- A seeding policy with an extreme `deadline_seconds` or `completion_grace_seconds`
+  stopped the accounting of everyone who completed the torrent, and a ratio policy with
+  an extreme `restriction_seconds` stopped the ratio rules for all users. Both are now at
+  most ten years (315,360,000), and larger values that are already stored do no harm.
+- Reconciliation reported a difference for good after an administrator corrected
+  absurd counters. Such users are now counted in `users_at_maximum`.
 - A download that ended with a `stopped` announce was missing from the history, so
   that reconciliation reported a difference. The totals and completions were right.
   After the upgrade it no longer reports one.

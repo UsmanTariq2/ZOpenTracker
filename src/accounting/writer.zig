@@ -217,7 +217,7 @@ pub fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Resu
     defer batch.allocator.free(pairs);
     // Bad records are rare, so savepoints are used only after one was found.
     const result = try writeAll(target, batch, pairs, number, time, false) orelse
-        (try writeAll(target, batch, pairs, number, time, true)).?;
+        try writeAll(target, batch, pairs, number, time, true) orelse unreachable;
     if (target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0)) {
         // The accounts are safe already. Evidence may be lost, never credit.
         var tx = try target.main.write();
@@ -297,6 +297,7 @@ fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u
         tx.releaseRows();
     }
     if (!target.split()) writeEvidence(target.records, &tx, null, batch, isolate) catch |err| {
+        if (isolate) return err;
         try requireRecordError(err);
         return null;
     };
@@ -326,6 +327,7 @@ const UserWriter = struct {
     fn run(self: UserWriter, pairs: []const *Pair) RecordError!void {
         var sum: Amounts = .{};
         var changed = false;
+        var reached_maximum = false;
         var last_activity: i64 = 0;
         var intervals: std.ArrayList(model.SeedingInterval) = .empty;
         for (pairs) |pair| {
@@ -333,14 +335,15 @@ const UserWriter = struct {
             if (self.isolate) {
                 var savepoint = try self.store.savepoint(self.tx);
                 defer savepoint.deinit();
-                if (self.writePair(&savepoint, pair)) {
+                if (self.writePair(&savepoint, pair)) |reached| {
                     try savepoint.commit();
+                    reached_maximum = reached_maximum or reached;
                 } else |err| {
                     try requireRecordError(err);
                     self.result.reject(pair, err);
                     continue;
                 }
-            } else try self.writePair(self.tx, pair);
+            } else reached_maximum = try self.writePair(self.tx, pair) or reached_maximum;
             changed = true;
             sum.add(pair.amounts);
             last_activity = @max(last_activity, pair.last_activity_at);
@@ -354,7 +357,7 @@ const UserWriter = struct {
         const user_id = pairs[0].key.user_id;
         const stored = try model.UserTotalsTable.get(self.tx, .{user_id});
         var totals: model.UserTotals = stored orelse .{ .user_id = user_id, .updated_at = last_activity };
-        sum.addTo(&totals);
+        if (sum.addTo(&totals) or reached_maximum) totals.reached_maximum = true;
         totals.updated_at = last_activity;
         if (stored) |old|
             try model.UserTotalsTable.replace(self.tx, old, totals)
@@ -363,13 +366,14 @@ const UserWriter = struct {
         if (self.generation) |generation| try bonus.append(self.tx, user_id, generation, intervals.items);
     }
 
-    fn writePair(self: UserWriter, tx: *Tx, pair: *const Pair) RecordError!void {
+    /// Whether a total of the torrent is as large as it can be.
+    fn writePair(self: UserWriter, tx: *Tx, pair: *const Pair) RecordError!bool {
         const user_id = pair.key.user_id;
         const torrent_id = pair.key.torrent_id;
         const stored = try model.UserTorrentTotalsTable.get(tx, .{ user_id, torrent_id });
         var totals: model.UserTorrentTotals = stored orelse
             .{ .user_id = user_id, .torrent_id = torrent_id, .last_activity_at = 0 };
-        pair.amounts.addTo(&totals);
+        const reached_maximum = pair.amounts.addTo(&totals);
         totals.last_activity_at = pair.last_activity_at;
         totals.last_completion = @max(totals.last_completion, pair.last_completion);
         totals.seeding_epoch = pair.seeding_epoch;
@@ -415,6 +419,7 @@ const UserWriter = struct {
             .held_at = held.held_at,
             .state = .held,
         });
+        return reached_maximum;
     }
 };
 
@@ -441,11 +446,9 @@ fn insertCompletion(
         row.required_seed_seconds = policy.required_seed_seconds;
         row.required_ratio_bp = policy.minimum_ratio_bp;
         row.allowed_active_violations = policy.allowed_active_violations;
-        row.grace_until = try addSeconds(completion.completed_at, policy.completion_grace_seconds);
-        row.deadline_at = try addSeconds(
-            completion.completed_at,
-            @max(policy.completion_grace_seconds, policy.deadline_seconds),
-        );
+        // Older versions took any number. One that is too large never ends.
+        row.grace_until = completion.completed_at +| policy.completion_grace_seconds;
+        row.deadline_at = completion.completed_at +| @max(policy.completion_grace_seconds, policy.deadline_seconds);
     }
     _ = try model.Snatches.insert(tx, row);
 }
@@ -461,10 +464,6 @@ fn seedPolicy(tx: *Tx, torrent_id: i64) !?model.SeedPolicy {
         policy.allowed_active_violations > std.math.maxInt(u32))
         return error.InvalidSeedPolicyRecord;
     return policy;
-}
-
-fn addSeconds(time: i64, seconds: i64) !i64 {
-    return std.math.add(i64, time, seconds) catch error.AccountingValueOutOfRange;
 }
 
 fn writeAddress(tx: *Tx, key: batch_mod.AddressKey, address: batch_mod.Address) !void {
@@ -488,8 +487,15 @@ fn writeAddress(tx: *Tx, key: batch_mod.AddressKey, address: batch_mod.Address) 
 /// `records` finds the session numbers when `tx` belongs to the main file only.
 fn writeEvidence(store: *storage.Store, tx: *Tx, records: ?*Tx, batch: *const Batch, isolate: bool) !void {
     for (batch.evidence.items) |event| {
-        if (try model.EvidenceEvents.exists(tx, .{event.observation_id})) continue;
-        _ = try model.EvidenceEvents.insert(tx, event);
+        if (isolate) {
+            var savepoint = try store.savepoint(tx);
+            defer savepoint.deinit();
+            insertEvidence(&savepoint, event) catch |err| {
+                try requireRecordError(err);
+                continue;
+            };
+            try savepoint.commit();
+        } else try insertEvidence(tx, event);
         tx.releaseRows();
     }
     for (batch.events.keys(), batch.events.values()) |key, event| {
@@ -505,6 +511,11 @@ fn writeEvidence(store: *storage.Store, tx: *Tx, records: ?*Tx, batch: *const Ba
         } else try writeEvent(tx, records orelse tx, key, event);
         tx.releaseRows();
     }
+}
+
+fn insertEvidence(tx: *Tx, event: model.EvidenceEvent) RecordError!void {
+    if (try model.EvidenceEvents.exists(tx, .{event.observation_id})) return;
+    _ = try model.EvidenceEvents.insert(tx, event);
 }
 
 /// Coalesces into the newest open anomaly of the same identity and kind, or
@@ -1693,6 +1704,95 @@ fn sweepAll(target: Target, time: Time) !usize {
         if (step.finished) return removed;
     }
     return error.SweepNotFinished;
+}
+
+test "one member with thousands of clients keeps every one, and they count" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "Alice");
+    const clients = 3000;
+    var batch: Batch = .{ .allocator = std.testing.allocator };
+    defer batch.deinit();
+    var rejections: Rejections = .{};
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        const policy = try batch_mod.Policy.load(&tx);
+        for (1..3) |round| for (0..clients) |i| {
+            var item = fixture(round * clients + i, round);
+            std.mem.writeInt(u64, item.peer_fingerprint[0..8], i, .little);
+            item.event = if (round == 1) .started else .completed;
+            item.uploaded = if (round == 1) 0 else i;
+            item.left = if (round == 1) 1 else 0;
+            _ = try reduce(&batch, .{ .records = &tx, .main = &tx }, policy, testing_options, item, &rejections);
+        };
+    }
+    try std.testing.expectEqual(0, rejections.count);
+    try std.testing.expectEqual(clients, batch.size());
+    try std.testing.expectEqual(clients, batch.listed);
+    var urgent = try batch.takeUrgent();
+    defer urgent.deinit();
+    try std.testing.expectEqual(clients, urgent.size());
+    try std.testing.expectEqual(0, batch.clients + batch.listed);
+    _ = try write(.{ .records = store, .main = store }, &urgent, 1, .{ .now = 1100, .running = 1 });
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(clients, try model.Clients.count(&tx));
+    try std.testing.expectEqual(clients, try model.Snatches.count(&tx));
+    try std.testing.expectEqual(clients * (clients - 1) / 2, (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.raw_uploaded);
+}
+
+test "evidence that cannot be written is left out" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "Alice");
+    var batch: Batch = .{ .allocator = std.testing.allocator };
+    defer batch.deinit();
+    for ([_]i64{ 1, -1, 2 }, 1..) |credential, i| try batch.evidence.append(std.testing.allocator, .{
+        .observation_id = @splat(@intCast(i)),
+        .user_id = 1,
+        .credential_id = credential,
+        .kind = .principal_session_limit,
+        .peer_fingerprint = @splat(1),
+        .source_fingerprint = @splat(1),
+        .observed_at = 1,
+        .policy_generation = 1,
+    });
+    _ = try write(.{ .records = store, .main = store }, &batch, 1, .{ .now = 1, .running = 1 });
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(2, try model.EvidenceEvents.count(&tx));
+    try std.testing.expectEqual(1, try lastBatch(&tx));
+}
+
+test "an extreme deadline of an older version does not stop the accounting" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "Alice");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        const never = std.math.maxInt(i64);
+        _ = try model.SeedPolicies.insert(&tx, .{ .name = "old", .required_seed_seconds = 1, .deadline_seconds = never, .minimum_ratio_bp = 0, .completion_grace_seconds = never, .allowed_active_violations = 0 });
+        _ = try model.TorrentSeedPolicies.insert(&tx, .{ .torrent_id = 1, .policy_id = 1 });
+        try tx.commit();
+    }
+    var started = fixture(1, 1);
+    started.event = .started;
+    var completed = fixture(2, 2);
+    completed.event = .completed;
+    completed.left = 0;
+    completed.uploaded += 50;
+    const result = try applyBatch(store, &.{ started, completed }, testing_options, 1030);
+    try std.testing.expectEqual(0, result.rejections.count);
+    var tx = try store.read();
+    defer tx.deinit();
+    const snatch = (try model.Snatches.getUnique(&tx, 0, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(std.math.maxInt(i64), snatch.deadline_at.?);
+    try std.testing.expectEqual(1, (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.snatches);
 }
 
 test "a user whose record cannot be written does not hold up the others" {
