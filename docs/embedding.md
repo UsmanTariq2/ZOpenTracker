@@ -72,7 +72,8 @@ Contract:
   signal handlers. Run it on a host-owned thread or `io.concurrent` task.
 - The allocator given to `run` holds the configuration only. The service
   itself uses `std.heap.smp_allocator`, also behind the C ABI. The allocator of
-  the standalone program ([src/heap.zig](../src/heap.zig)) is not used in a host.
+  the standalone program ([src/heap.zig](../src/heap.zig)) is not used in a host,
+  and Mbed TLS takes its memory from libc there.
 - `Host.manage` runs one request through the same authenticated dispatcher
   as the network listeners: bearer token, idempotency, validation, audit and
   publication are identical, only the socket is missing. Any thread may call
