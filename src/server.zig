@@ -914,14 +914,13 @@ pub const Server = struct {
     /// A whole request, in `buffer` or in `connection.input`. Management
     /// requests may also be too long or incomplete: their handler answers that.
     fn receiveRequest(connection: *Connection, buffer: []u8) ![]const u8 {
-        const allocator = connection.owner.allocator;
         const tracker = connection.owner.kind == .tracker;
         while (true) {
             const input = &connection.input;
             const amount = try connection.read(buffer);
             if (amount == 0) return if (tracker) error.EndOfStream else input.items;
             const all = if (input.items.len == 0) buffer[0..amount] else all: {
-                try input.appendSlice(allocator, buffer[0..amount]);
+                try keepInput(connection, buffer[0..amount]);
                 break :all input.items;
             };
             if (tracker) {
@@ -933,8 +932,18 @@ pub const Server = struct {
                 const state = management_protocol.requiredLength(all) catch return all;
                 if (state) |value| if (all.len >= value.total_length) return all;
             }
-            if (input.items.len == 0) try input.appendSlice(allocator, all);
+            if (input.items.len == 0) try keepInput(connection, all);
         }
+    }
+
+    /// Grows in the sizes the allocator has, so that nothing is unused that
+    /// does not have to be.
+    fn keepInput(connection: *Connection, bytes: []const u8) !void {
+        const input = &connection.input;
+        const needed = input.items.len + bytes.len;
+        if (needed > input.capacity)
+            try input.ensureTotalCapacityPrecise(connection.owner.allocator, @max(256, try std.math.ceilPowerOfTwo(usize, needed)));
+        input.appendSliceAssumeCapacity(bytes);
     }
 
     fn reserve(comptime T: type, counter: *std.atomic.Value(T), limit: T) bool {
