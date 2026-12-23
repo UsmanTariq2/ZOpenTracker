@@ -111,7 +111,9 @@ number of keys the tracker knows of the client, at most nine.
 torrents, plus adjustments and points, and the number of completions with their
 records. It reads all accounts, so do not poll it, but it refuses no announces. An
 error that is in both numbers cannot be found. What is not saved yet is in
-`pending_observations`.
+`pending_observations`. `users_at_maximum` counts users with a total that once
+reached the largest possible number, 2^63-1, which only absurd counters do. Their
+totals are not compared.
 
 ### Reading every list page
 

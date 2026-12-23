@@ -326,6 +326,7 @@ const UserWriter = struct {
     fn run(self: UserWriter, pairs: []const *Pair) RecordError!void {
         var sum: Amounts = .{};
         var changed = false;
+        var reached_maximum = false;
         var last_activity: i64 = 0;
         var intervals: std.ArrayList(model.SeedingInterval) = .empty;
         for (pairs) |pair| {
@@ -333,14 +334,15 @@ const UserWriter = struct {
             if (self.isolate) {
                 var savepoint = try self.store.savepoint(self.tx);
                 defer savepoint.deinit();
-                if (self.writePair(&savepoint, pair)) {
+                if (self.writePair(&savepoint, pair)) |reached| {
                     try savepoint.commit();
+                    reached_maximum = reached_maximum or reached;
                 } else |err| {
                     try requireRecordError(err);
                     self.result.reject(pair, err);
                     continue;
                 }
-            } else try self.writePair(self.tx, pair);
+            } else reached_maximum = try self.writePair(self.tx, pair) or reached_maximum;
             changed = true;
             sum.add(pair.amounts);
             last_activity = @max(last_activity, pair.last_activity_at);
@@ -354,7 +356,7 @@ const UserWriter = struct {
         const user_id = pairs[0].key.user_id;
         const stored = try model.UserTotalsTable.get(self.tx, .{user_id});
         var totals: model.UserTotals = stored orelse .{ .user_id = user_id, .updated_at = last_activity };
-        sum.addTo(&totals);
+        if (sum.addTo(&totals) or reached_maximum) totals.reached_maximum = true;
         totals.updated_at = last_activity;
         if (stored) |old|
             try model.UserTotalsTable.replace(self.tx, old, totals)
@@ -363,13 +365,14 @@ const UserWriter = struct {
         if (self.generation) |generation| try bonus.append(self.tx, user_id, generation, intervals.items);
     }
 
-    fn writePair(self: UserWriter, tx: *Tx, pair: *const Pair) RecordError!void {
+    /// Whether a total of the torrent is as large as it can be.
+    fn writePair(self: UserWriter, tx: *Tx, pair: *const Pair) RecordError!bool {
         const user_id = pair.key.user_id;
         const torrent_id = pair.key.torrent_id;
         const stored = try model.UserTorrentTotalsTable.get(tx, .{ user_id, torrent_id });
         var totals: model.UserTorrentTotals = stored orelse
             .{ .user_id = user_id, .torrent_id = torrent_id, .last_activity_at = 0 };
-        pair.amounts.addTo(&totals);
+        const reached_maximum = pair.amounts.addTo(&totals);
         totals.last_activity_at = pair.last_activity_at;
         totals.last_completion = @max(totals.last_completion, pair.last_completion);
         totals.seeding_epoch = pair.seeding_epoch;
@@ -415,6 +418,7 @@ const UserWriter = struct {
             .held_at = held.held_at,
             .state = .held,
         });
+        return reached_maximum;
     }
 };
 

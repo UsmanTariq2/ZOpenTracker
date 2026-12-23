@@ -3157,6 +3157,7 @@ pub const Service = struct {
                 "\"user_mismatches\":{d}," ++
                 "\"user_torrent_mismatches\":{d}," ++
                 "\"bonus_mismatches\":{d}," ++
+                "\"users_at_maximum\":{d}," ++
                 "\"stopped_cleanup_losses\":{d}}}",
             .{
                 if (consistent) "true" else "false",
@@ -3169,6 +3170,7 @@ pub const Service = struct {
                 report.user_mismatches,
                 report.user_torrent_mismatches,
                 report.bonus_mismatches,
+                report.users_at_maximum,
                 report.stopped_cleanup_losses,
             },
         );
@@ -5199,6 +5201,9 @@ const Reconciliation = struct {
     /// completion records.
     user_torrent_mismatches: u64 = 0,
     bonus_mismatches: u64 = 0,
+    /// Users who cannot be compared, because a total once was as large as it
+    /// can be.
+    users_at_maximum: u64 = 0,
     stopped_cleanup_losses: i64 = 0,
 };
 
@@ -5288,7 +5293,9 @@ fn reconcile(tx: *Tx) !Reconciliation {
             expected.bonus_micropoints +|= entry.micropoints_delta;
         }
         const stored = try totals.take(user_id) orelse model.UserTotals{ .user_id = user_id, .updated_at = 0 };
-        inline for (.{ "raw_uploaded", "raw_downloaded", "credited_uploaded", "charged_downloaded", "seed_seconds", "snatches" }) |name| {
+        if (stored.reached_maximum)
+            report.users_at_maximum += 1
+        else inline for (.{ "raw_uploaded", "raw_downloaded", "credited_uploaded", "charged_downloaded", "seed_seconds", "snatches" }) |name| {
             if (@field(expected, name) != @field(stored, name)) {
                 report.user_mismatches += 1;
                 break;
@@ -7020,6 +7027,66 @@ test "manual accounting adjustment is atomic idempotent audited and reconcilable
             }
         }.f),
     );
+}
+
+test "absurd counters and a correction leave no false difference" {
+    const writer = @import("../accounting/writer.zig");
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", @splat(0xc1), 50);
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 1 });
+            for ([_]i64{ 1, 2 }) |id|
+                _ = try model.Torrents.insert(tx, .{ .id = id, .info_hash = @splat(@intCast(id)), .size_bytes = 100, .access = .private, .created_at = 1, .updated_at = 1 });
+        }
+    }.f);
+    const most = std.math.maxInt(i64) - 1;
+    for ([_]u64{ 1, 2 }) |torrent| {
+        for ([_]u64{ 0, most }, 1..) |uploaded, sequence| {
+            var id: [16]u8 = @splat(0);
+            std.mem.writeInt(u64, id[0..8], 7, .big);
+            std.mem.writeInt(u64, id[8..16], torrent * 10 + sequence, .big);
+            const result = try writer.applyBatch(store, &.{.{
+                .observation_id = id,
+                .session_tag = @splat(1),
+                .info_hash = @splat(@intCast(torrent)),
+                .peer_fingerprint = @splat(3),
+                .source_fingerprint = @splat(4),
+                .session_sequence = sequence,
+                .session_incarnation = 1,
+                .principal_id = 1,
+                .credential_id = 1,
+                .torrent_id = torrent,
+                .uploaded = uploaded,
+                .downloaded = 0,
+                .left = 1,
+                .observed_monotonic_seconds = 100 * sequence,
+                .observed_wall_seconds = 1000,
+                .policy_generation = 1,
+                .announce_key = 1,
+                .upload_multiplier_bp = 10_000,
+                .download_multiplier_bp = 10_000,
+                .event = if (sequence == 1) .started else .none,
+                .source_family = .v6,
+                .source_scope = .global,
+                .client_classification = .none,
+                .flags = .{},
+            }}, .{ .announce_interval_seconds = 1800, .seed_grace_seconds = 120 }, 1000);
+            try std.testing.expectEqual(0, result.rejections.count);
+        }
+    }
+    var service = testService(store);
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
+    @memcpy(principal.name_buffer[0..8], "operator");
+    // Both numbers were cut off at the maximum, but only one is corrected.
+    var correction = try service.adjustUserAccounting(principal, "fix", @splat(1), "Alice", "1", -most, 0, "absurd counters", 1100);
+    defer correction.deinit();
+    var output: [4096]u8 = undefined;
+    const report = try service.reconcileAccounting(0, &output);
+    try std.testing.expect(std.mem.find(u8, report, "\"consistent\":true") != null);
+    try std.testing.expect(std.mem.find(u8, report, "\"users_at_maximum\":1") != null);
 }
 
 test "bonus adjustments and redemption are durable idempotent and reconcilable" {

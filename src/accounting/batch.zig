@@ -70,9 +70,14 @@ pub const Amounts = struct {
     }
 
     /// Adds to a row of totals. They stop at the largest value they can hold.
-    pub fn addTo(self: Amounts, row: anytype) void {
-        inline for (@typeInfo(Amounts).@"struct".field_names) |name|
+    /// True if one did.
+    pub fn addTo(self: Amounts, row: anytype) bool {
+        var reached = false;
+        inline for (@typeInfo(Amounts).@"struct".field_names) |name| {
             @field(row, name) +|= std.math.cast(i64, @field(self, name)) orelse std.math.maxInt(i64);
+            reached = reached or @field(row, name) == std.math.maxInt(i64);
+        }
+        return reached;
     }
 };
 

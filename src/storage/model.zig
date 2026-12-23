@@ -441,6 +441,9 @@ pub const UserTotals = struct {
     snatches: i64 = 0,
     bonus_micropoints: i64 = 0,
     updated_at: i64,
+    /// A total once was as large as it can be, and what came on top is lost.
+    /// Only absurd counters do that. The sum of the torrents then differs.
+    reached_maximum: bool = false,
     pub fn validate(row: UserTotals) !void {
         try nonNegative(.{
             row.raw_uploaded,       row.raw_downloaded, row.credited_uploaded,
