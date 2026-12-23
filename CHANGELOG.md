@@ -80,6 +80,8 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 - A user with a valid passkey learns why a request was refused: `unregistered
   torrent`, `not permitted`, or `try again later` while accounting is
   unavailable. Everyone else still gets `request unavailable` for everything.
+- HTTP/3 uses nghttp3 1.20.0. A request with more than 16 KiB of headers now
+  ends without an answer instead of a `413`; its connection stays open.
 
 ### Fixed
 
