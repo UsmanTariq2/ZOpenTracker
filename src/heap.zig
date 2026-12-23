@@ -300,6 +300,40 @@ fn blockSize(class: usize) usize {
     return @as(usize, 1) << @intCast(class + min_class);
 }
 
+/// `calloc` and `free` for C libraries that let us choose. A block starts with
+/// its length, which C does not give back.
+pub const c = struct {
+    const header = 16;
+
+    pub fn calloc(count: usize, size: usize) callconv(.c) ?*anyopaque {
+        const len = math.add(usize, header, math.mul(usize, count, size) catch return null) catch return null;
+        const block = allocator.alignedAlloc(u8, .fromByteUnits(header), len) catch return null;
+        @memset(block, 0);
+        std.mem.writeInt(usize, block[0..@sizeOf(usize)], len, builtin.cpu.arch.endian());
+        return block.ptr + header;
+    }
+
+    pub fn free(pointer: ?*anyopaque) callconv(.c) void {
+        const start = @as([*]align(header) u8, @ptrCast(@alignCast(pointer orelse return))) - header;
+        const block: [*]align(header) u8 = @alignCast(start);
+        allocator.free(block[0..std.mem.readInt(usize, block[0..@sizeOf(usize)], builtin.cpu.arch.endian())]);
+    }
+};
+
+test c {
+    try std.testing.expectEqual(null, c.calloc(math.maxInt(usize), 2));
+    try std.testing.expectEqual(null, c.calloc(1, math.maxInt(usize)));
+    c.free(null);
+    for ([_]usize{ 0, 1, 100, 4096 - c.header, 4096, 32 * 1024, 100_000 }) |len| for (0..2) |_| {
+        const bytes: [*]u8 = @ptrCast(c.calloc(len, 1).?);
+        try std.testing.expect(@intFromPtr(bytes) % c.header == 0);
+        // Also if the block was used before.
+        try std.testing.expect(std.mem.allEqual(u8, bytes[0..len], 0));
+        @memset(bytes[0..len], 7);
+        c.free(bytes);
+    };
+}
+
 test "a repeated cycle of steps needs no more memory over time" {
     // The steps of one HTTP/3 request with 4 KiB of headers. They made
     // std.heap.smp_allocator grow by 24 KiB each time.
