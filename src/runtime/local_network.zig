@@ -119,7 +119,7 @@ pub const Manager = struct {
         var table = self.configured;
         table.addDetected(on_link[0..count]);
         {
-            self.policy.gate.lockUncancelable(self.io);
+            self.policy.gate.lock(self.io);
             defer self.policy.gate.unlock(self.io);
             self.table = table;
         }

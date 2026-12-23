@@ -121,13 +121,13 @@ recv (backend) -> parse in place -> connect?  -> connect sketch -> issue ID -> r
   worker (`metrics.UdpWorkerCounters`). `/metrics` reports totals. At
   shutdown the server logs datagrams per worker, which shows how evenly
   `SO_REUSEPORT` spread the flows.
-- **Policy lock.** Announces take the policy `RwLock` shared. A
-  microbenchmark with a 30 ns critical section measured the shared lock at
-  +31 ns per request at 4 threads and +92 ns at 8, against +1 ns for a
-  per-worker padded lock (big-reader). An announce costs 2.56 µs of server CPU at
-  8 workers, so that is 3.5%, and the benchmark takes the lock far more
-  often than a tracker does. That is under the 5% trigger, so the big-reader lock was not adopted. Re-measure if the
-  per-request cost drops sharply.
+- **Policy lock.** Every announce reads the policy under a shared lock
+  (`core/reader_lock.zig`). Each thread counts itself in a cache line of its
+  own, and a change of the policy, which is rare, looks at all 512 of them
+  (0.4 µs). A plain `RwLock` allows about 30 million reads per second on 8 or
+  16 threads and does not get faster with more; this lock allowed 1,700 million
+  on 16. At 8 workers an announce costs the same with either. The difference
+  counts on machines with many more cores.
 
 ## Connection IDs
 
