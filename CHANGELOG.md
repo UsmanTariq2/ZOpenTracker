@@ -91,6 +91,9 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
   when its client has finished sending.
 - `http3.idle_timeout_seconds` was ignored. It now closes connections that have
   had no request for that long.
+- Memory no longer keeps growing with the number of requests. Refused HTTP/3
+  requests with large headers added the most, about 14 KiB each. Embedded hosts
+  are unchanged.
 - The screen after a start only points to `initial-admin.token` while the token in
   it works.
 - A failed first write while opening the database is reported as an error. Before,
