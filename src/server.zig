@@ -11,6 +11,7 @@ const connection_token = @import("protocol/connection_token.zig");
 const address_boundary = @import("runtime/address.zig");
 const listener = @import("runtime/listener.zig");
 const transport = @import("runtime/transport.zig");
+const startup_error = @import("startup_error.zig");
 const tls = @import("tls/mbedtls.zig");
 const shutdown = @import("runtime/shutdown.zig");
 const metrics_mod = @import("metrics.zig");
@@ -93,6 +94,12 @@ const ManagementOrigin = enum {
     local,
     remote,
 };
+
+fn listenError(what: []const u8, bind: []const u8, port: u16, err: anytype) @TypeOf(err) {
+    var buffer: [768]u8 = undefined;
+    log.err("{s}", .{startup_error.describeListen(&buffer, what, bind, port, err)});
+    return err;
+}
 
 pub const Server = struct {
     io: std.Io,
@@ -177,8 +184,8 @@ pub const Server = struct {
                 &error_buffer,
             ) catch |err| {
                 log.err(
-                    "TLS configuration failed: {s}: {s}",
-                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+                    "TLS configuration failed: {s}: {s} (certificate {s}, key {s})",
+                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0), certificate_path, private_key_path },
                 );
                 return err;
             };
@@ -219,8 +226,8 @@ pub const Server = struct {
                 &error_buffer,
             ) catch |err| {
                 log.err(
-                    "remote management TLS configuration failed: {s}: {s}",
-                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+                    "remote management TLS configuration failed: {s}: {s} (certificate {s}, key {s})",
+                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0), certificate_path, private_key_path },
                 );
                 return err;
             };
@@ -231,18 +238,19 @@ pub const Server = struct {
             self.config.trackerTcpPort(),
         );
         const ipv6_only = self.config.network.mode == .ipv6_only;
-        var tcp_server = try listener.listenTcp(
+        var tcp_server = listener.listenTcp(
             self.io,
             bind_address,
             ipv6_only,
             self.config.network.tcp_backlog,
-        );
+        ) catch |err| return listenError("TCP tracker", self.config.network.bind, self.config.trackerTcpPort(), err);
         defer tcp_server.deinit(self.io);
 
         var udp_address = bind_address;
         udp_address.setPort(self.config.trackerUdpPort());
         self.udp_plan = try self.planUdpPath();
-        const udp_sockets = try self.bindUdpSockets(udp_address, ipv6_only);
+        const udp_sockets = self.bindUdpSockets(udp_address, ipv6_only) catch |err|
+            return listenError("UDP tracker", self.config.network.bind, self.config.trackerUdpPort(), err);
         defer {
             for (udp_sockets) |socket| socket.close(self.io);
             self.allocator.free(udp_sockets);
@@ -253,7 +261,8 @@ pub const Server = struct {
                 self.config.admin.bind,
                 self.config.admin.port,
             );
-            break :blk try listener.listenTcp(self.io, address, true, 128);
+            break :blk listener.listenTcp(self.io, address, true, 128) catch |err|
+                return listenError("local management (admin)", self.config.admin.bind, self.config.admin.port, err);
         } else null;
         defer if (admin_server) |*admin| admin.deinit(self.io);
         var management_server: ?listener.TcpServer =
@@ -262,12 +271,13 @@ pub const Server = struct {
                     self.config.management.bind,
                     self.config.management.port,
                 );
-                break :blk try listener.listenTcp(
+                break :blk listener.listenTcp(
                     self.io,
                     address,
                     self.config.management.network_mode == .ipv6_only,
                     self.config.management.tcp_backlog,
-                );
+                ) catch |err|
+                    return listenError("remote management", self.config.management.bind, self.config.management.port, err);
             } else null;
         defer if (management_server) |*server| server.deinit(self.io);
 
@@ -832,6 +842,16 @@ pub const Server = struct {
             (self.accounting == null or self.accounting.?.isHealthy());
     }
 
+    /// The process answers, so what is left are the services behind it.
+    fn isHealthy(self: *const Server) bool {
+        if (!self.control_ready.load(.acquire)) return false;
+        const pipeline = self.accounting orelse return true;
+        return switch (pipeline.state()) {
+            .degraded, .failed => false,
+            else => true,
+        };
+    }
+
     fn accountingWriterTask(self: *Server) std.Io.Cancelable!void {
         const pipeline = self.accounting orelse return;
         try pipeline.run();
@@ -1018,8 +1038,7 @@ pub const Server = struct {
             request_len += read;
         }
         const end = std.mem.find(u8, request_buffer[0..request_len], "\r\n\r\n").? + 4;
-        if (request_len != end)
-            return self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
+        if (request_len != end) return self.refuseMalformed(stream);
         const source = address_boundary.fromSocket(stream.sourceAddress());
         if (self.rate_limiter) |limiter| {
             if (!limiter.allow(source, nowSeconds(self.io))) {
@@ -1027,9 +1046,7 @@ pub const Server = struct {
                 return self.sendTrackerHttp(stream, "429 Too Many Requests", "text/plain", "rate limited\n");
             }
         }
-        const request = http.parseHead(request_buffer[0..end]) catch {
-            return self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
-        };
+        const request = http.parseHead(request_buffer[0..end]) catch return self.refuseMalformed(stream);
 
         switch (request) {
             .announce => |announce_request| {
@@ -1047,6 +1064,12 @@ pub const Server = struct {
             },
             .health, .metrics => try self.sendTrackerHttp(stream, "404 Not Found", "text/plain", "not found\n"),
         }
+    }
+
+    fn refuseMalformed(self: *Server, stream: *transport.Stream) !void {
+        try self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
+        // A failed send is counted by the caller.
+        _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
     }
 
     fn handleHttpAnnounce(
@@ -1486,8 +1509,6 @@ pub const Server = struct {
         else
             0;
         const bound = listener.bindUdpRetry(self.io, address, ipv6_only, reuse_port, budget) catch |err| {
-            if (err == error.AddressInUse)
-                log.err("UDP port {d} is held by another process", .{address.getPort()});
             return err;
         };
         if (bound.waited_milliseconds >= 5)
@@ -3902,9 +3923,9 @@ pub const Server = struct {
             var health_buffer: [128]u8 = undefined;
             const health = try std.fmt.bufPrint(
                 &health_buffer,
-                "{{\"ok\":true,\"healthy\":true," ++
+                "{{\"ok\":true,\"healthy\":{}," ++
                     "\"accounting\":\"{s}\"}}",
-                .{accounting_state},
+                .{ self.isHealthy(), accounting_state },
             );
             return self.sendHttp(
                 stream,

@@ -542,6 +542,9 @@ pub fn resolveTcpWorkers(
     return @intCast(@min(@min(@max(cpu_count, 1), 8), max_connections));
 }
 
+const log = @import("logging.zig");
+const startup_error = @import("startup_error.zig");
+
 fn plaintextTestConfig() Config {
     return .{
         .version = 2,
@@ -550,13 +553,23 @@ fn plaintextTestConfig() Config {
 }
 
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| {
+        log.err("cannot read the configuration file {s}: {s}", .{ path, @errorName(err) });
+        return err;
+    };
     defer allocator.free(bytes);
-    var config = try std.json.parseFromSliceLeaky(Config, allocator, bytes, .{
+    var scanner = std.json.Scanner.initCompleteInput(allocator, bytes);
+    defer scanner.deinit();
+    var diagnostics: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&diagnostics);
+    var config = std.json.parseFromTokenSourceLeaky(Config, allocator, &scanner, .{
         .ignore_unknown_fields = false,
         .duplicate_field_behavior = .@"error",
         .allocate = .alloc_always,
-    });
+    }) catch |err| {
+        log.err("{s}", .{try startup_error.describeParse(allocator, path, bytes, diagnostics.getByteOffset(), err)});
+        return err;
+    };
     if (std.fs.path.dirname(path)) |directory| {
         if (config.tracker_tcp.tls) |*tls| {
             tls.certificate_chain_file = try relativeTo(
@@ -592,9 +605,30 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config 
             directory,
             config.accounting.history_key_file,
         );
+        if (config.udp.connection_secret_file) |secret|
+            config.udp.connection_secret_file = try secretPath(io, allocator, directory, secret);
     }
-    try config.validate();
+    config.validate() catch |err| {
+        log.err("{s}", .{try startup_error.describeInvalid(allocator, path, bytes, config, err)});
+        return err;
+    };
     return config;
+}
+
+/// Until 0.3.1 this one path was relative to the working directory. A file
+/// that is only there keeps working.
+fn secretPath(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, path: []const u8) ![]const u8 {
+    const resolved = try relativeTo(allocator, directory, path);
+    std.Io.Dir.cwd().access(io, resolved, .{}) catch {
+        if (std.Io.Dir.cwd().access(io, path, .{})) |_| {
+            if (!@import("builtin").is_test) log.warn(
+                "udp.connection_secret_file: using {s} from the working directory; paths are relative to the configuration file, so move it to {s}",
+                .{ path, resolved },
+            );
+            return path;
+        } else |_| {}
+    };
+    return resolved;
 }
 
 fn relativeTo(
@@ -889,4 +923,27 @@ test "HTTP/3 port defaults avoid the BEP 15 UDP port and collisions are rejected
     config.http3.port = 8443;
     config.http3.idle_timeout_seconds = 0;
     try std.testing.expectError(error.InvalidHttp3Config, config.validate());
+}
+
+test "the UDP secret is found next to the configuration file, or where 0.3.1 looked" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try std.fs.path.join(allocator, &.{ directory, "zopentracker.json" });
+    const beside = try std.fs.path.join(allocator, &.{ directory, "udp.secret" });
+    const format = "{{\"version\":2,\"tracker_tcp\":{{\"transport\":\"plaintext\"}},\"udp\":{{\"connection_secret_file\":\"{s}\"}}}}";
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "zopentracker.json", .data = try std.fmt.allocPrint(allocator, format, .{"udp.secret"}) });
+    // Missing everywhere: the documented place is the one to report.
+    try std.testing.expectEqualStrings(beside, (try load(io, allocator, path)).udp.connection_secret_file.?);
+    try tmp.dir.writeFile(io, .{ .sub_path = "udp.secret", .data = "x" });
+    try std.testing.expectEqualStrings(beside, (try load(io, allocator, path)).udp.connection_secret_file.?);
+
+    // Relative to the working directory, as 0.3.1 needed it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "zopentracker.json", .data = try std.fmt.allocPrint(allocator, format, .{beside}) });
+    try std.testing.expectEqualStrings(beside, (try load(io, allocator, path)).udp.connection_secret_file.?);
 }

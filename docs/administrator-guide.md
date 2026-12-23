@@ -56,8 +56,9 @@ open firewall ports. Configure firewall and service supervision separately.
 ## 3. Static configuration reference
 
 All paths in the JSON file are resolved relative to the configuration file
-unless they are absolute. Unknown and duplicate fields are errors.
-The [complete checked-in example](../../ZOpenTracker/zopentracker.json)
+unless they are absolute. Unknown and duplicate fields are errors. A start that
+fails on the configuration logs the field and its line.
+The [complete checked-in example](../zopentracker.json)
 spells out the normal production defaults; first start emits a smaller
 loopback-only file and relies on validated defaults for omitted fields.
 
@@ -358,7 +359,8 @@ The tracker logs to standard error:
 
 The first message is logged only after the configured tracker and management
 listeners and their worker groups have started. An error that stops startup is
-logged in the same form, and the process exits with status 1.
+logged in the same form, after a line that names the configuration field, file
+or address behind it, and the process exits with status 1.
 
 ## 6. Administrator and token lifecycle
 
@@ -376,8 +378,12 @@ Use separate named administrators for human accountability:
 
 Raw issued or rotated tokens are shown once. Store them securely.
 
-Keep at least one independently tested local administrator credential. Do not
-disable or revoke the last usable access path before verifying its replacement.
+Keep at least one token that never expires, such as the first one, and store it
+safely. The last such token cannot be revoked, and its administrator cannot be
+disabled: the answer is 409 `last_live_admin_token`. A token that expires does
+not count as a replacement, because access would end with it. If every token
+expires, the tracker warns at each start. Rotate one of them to get a token
+that does not.
 
 ## 7. Users, passkeys, and groups
 
@@ -393,8 +399,10 @@ HTTP and UDP passkeys are distinct credential namespaces. A raw passkey is
 | Revoke after confirmed disclosure | `POST /admin/v1/user-passkey-revoke {"credential_id":5}` |
 | Create a group and grant it | `POST /admin/v1/groups {"name":"staff"}`, `POST /admin/v1/user-groups {"user":"alice","group":"staff","action":"add"}`, `POST /admin/v1/torrent-groups {"info_hash":"<hash>","group":"staff","action":"add"}` |
 
-A private user must be enabled, have a valid channel passkey, and satisfy the
-torrent/group/access policy. Public torrents do not require a user.
+A private user must be enabled, have a valid channel passkey, and share a group
+with the torrent. A private torrent without a group admits nobody. If everyone
+may use everything, one group for all users and torrents is enough. There can be
+64 groups. Public torrents do not require a user.
 
 ## 8. Torrent lifecycle
 
@@ -409,8 +417,11 @@ POST /admin/v1/torrents {"info_hash":"<40 hex>","size_bytes":<bytes>,"access":"p
 Access classes:
 
 - `public`: available through public announce/scrape routes;
-- `private`: passkey and optional group authorization required;
+- `private`: passkey and membership in one of the torrent's groups required;
 - `denied`: all tracker access refused.
+
+A new private torrent has no group. Add one with `torrent-groups`
+([section 7](#7-users-passkeys-and-groups)), or nobody can use it.
 
 Changing access publishes policy atomically and evicts incompatible live
 state. `POST /admin/v1/torrent-remove {"identifier":"<hash>"}` is a soft administrative removal: it disables the
@@ -493,6 +504,10 @@ GET /admin/v1/status
 GET /admin/v1/metrics
 ```
 
+Health always answers 200 while the process runs. `"healthy":false` means that a
+policy change could not be published or that accounting cannot write to the
+store. Readiness answers 503 in those cases and during start and shutdown.
+
 Status includes only logical `peers`, `seeds`, and `leechers`; it does not
 expose retained, skipped, or multi-endpoint implementation details. Seed and
 leecher totals never count multiple addresses from the same correlated client
@@ -553,7 +568,7 @@ analysis, restore the backed-up `tracker-data/`, and start under supervision.
 
 ## 13. Graceful shutdown and service supervision
 
-Preferred shutdown is `POST /admin/v1/shutdown {}` (or the WebUI).
+Preferred shutdown is `POST /admin/v1/shutdown {}`.
 The process clears
 readiness, stops new admission, drains bounded work, flushes accounting, and
 closes listeners within the configured grace interval. SIGINT, SIGTERM, and

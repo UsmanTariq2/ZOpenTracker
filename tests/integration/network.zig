@@ -367,3 +367,76 @@ test "obsolete v1 configuration is rejected promptly" {
         return t.fail("obsolete v1 configuration did not terminate promptly", .{});
     try t.check(!term.success(), "obsolete v1 configuration was unexpectedly accepted", .{});
 }
+
+test "partial seeds stay in the swarm and malformed requests are counted" {
+    const h = try Harness.create("partial-seed");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const f = try Fixture.init(h, .dual_stack);
+    const p = try f.start("partial-seed");
+    const info_hash = t.filled20(0x61);
+    const paused = h.fmt(
+        "GET /announce?info_hash={s}&peer_id=-LT20B0-abcdefghijkl&port=6881&uploaded=700&downloaded=500&left=300&corrupt=0" ++
+            "&key=0A1B2C3D&event=paused&numwant=200&compact=1&no_peer_id=1&supportcrypto=1&redundant=0 HTTP/1.1\r\n" ++
+            "Host: localhost\r\nUser-Agent: libtorrent/2.0.11.0\r\nConnection: close\r\n\r\n",
+        .{t.percentAll(h, &info_hash)},
+    );
+    // Incomplete, as BEP 21 says, and still there after the next one.
+    for (0..2) |_| try t.expectContains(try okBody(h, .ip6, f.tracker_port, paused), "10:incompletei1e");
+    var udp = try t.Udp.open(h, .ip6);
+    defer udp.close();
+    const connection_id = try udp.connect(f.tracker_port, 0x61000000);
+    const reply = try udp.announce(f.tracker_port, connection_id, 0x61000001, .{
+        .info_hash = info_hash,
+        .peer_id = t.bytes20("-LT20B0-mnopqrstuvwx"),
+        .port = 6882,
+        .left = 300,
+        .event = 4,
+        .url_data = "/announce",
+    });
+    try t.check(std.mem.readInt(u32, reply[12..16], .big) == 2, "UDP partial seed was not counted as incomplete", .{});
+
+    const name = "zopentracker_http_failures_total";
+    const before = try t.expectMetric(try f.api().get("metrics"), name);
+    const malformed = try h.httpRaw(.ip6, f.tracker_port, "GET /announce?port=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 2000);
+    try t.check(t.startsWith(malformed, "HTTP/1.1 400 Bad Request"), "malformed announce was not refused", .{});
+    var counted: u64 = 0;
+    for (0..20) |_| {
+        counted = try t.expectMetric(try f.api().get("metrics"), name);
+        if (counted > before) break;
+        t.sleepMs(h.io, 50);
+    }
+    try t.check(counted == before + 1, "malformed announce changed the failure counter by {d}", .{counted - before});
+    try t.stopGraceful(f.api(), p);
+}
+
+test "startup errors name the field, the file or the address" {
+    const h = try Harness.create("startup-errors");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const f = try Fixture.init(h, .dual_stack);
+    const Case = struct { field: []const u8, value: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .field = "udp.connection_secret_file", .value = "missing.secret", .expected = "missing.secret: FileNotFound" },
+        .{ .field = "admin.bind", .value = "::2", .expected = "admin.bind" },
+        .{ .field = "admin.bnd", .value = "::1", .expected = "admin.bnd" },
+        .{ .field = "network.mode", .value = "ipv4_only", .expected = "network.mode" },
+    }) |case| {
+        var config = try h.loadJson(f.config);
+        h.setJson(&config, case.field, case.value);
+        const path = h.path("broken.json");
+        try h.writeJsonValue(path, config);
+        const p = try h.startTracker("broken", path);
+        const term = p.waitFor(5000) orelse return t.fail("tracker started with a bad {s}", .{case.field});
+        try t.check(!term.success(), "tracker accepted a bad {s}", .{case.field});
+        try t.expectContains(p.log(), case.expected);
+        if (t.contains(case.expected, ".b") or t.contains(case.expected, "mode")) try t.expectContains(p.log(), "broken.json line ");
+    }
+    const blocker_address: std.Io.net.IpAddress = .{ .ip6 = .loopback(f.admin_port) };
+    var blocker = try blocker_address.listen(h.io, .{ .reuse_address = true, .kernel_backlog = 1 });
+    defer blocker.deinit(h.io);
+    const p = try h.startTracker("port-in-use", f.config);
+    _ = p.waitFor(5000) orelse return t.fail("tracker started without its admin port", .{});
+    const expected = if (t.is_windows) "local management (admin) on [::1]" else h.fmt("local management (admin) on [::1]:{d}: another program", .{f.admin_port});
+    try t.expectContains(p.log(), expected);
+}

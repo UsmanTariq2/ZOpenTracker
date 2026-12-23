@@ -116,9 +116,9 @@ with a certificate for your public hostname issued by your CA. Any standard
 tool works, for example `openssl req -new -newkey ec -pkeyopt
 ec_paramgen_curve:P-256 -nodes -keyout tracker-key.pem -out tracker.csr`.
 Install the server certificate followed by its intermediates as
-`tracker-chain.pem`, then apply it without a restart from the WebUI TLS page
-or with `POST /admin/v1/tls-reload`. An invalid pair is rejected and the
-previous generation keeps serving.
+`tracker-chain.pem`, then apply it without a restart with
+`POST /admin/v1/tls-reload {}` ([how to send it](#6-open-the-management-webui)).
+An invalid pair is rejected and the previous generation keeps serving.
 
 Protect the private key with filesystem permissions. Never place it in a
 shared folder or source-control repository.
@@ -158,8 +158,9 @@ settings in `zopentracker.json`:
 
 The configuration is validated at every start. Unknown fields, duplicate
 fields, invalid limits, unsafe management binding, missing TLS settings, and
-contradictory security settings stop startup with a logged reason before any
-listener opens. Edit the file only while the tracker is stopped.
+contradictory security settings stop startup before any listener opens. The log
+names the field and its line, for example `tracker-data/zopentracker.json line
+12: "admin.port" is not accepted`. Edit the file only while the tracker is stopped.
 
 ## 5. Start the tracker
 
@@ -241,12 +242,15 @@ curl -g -H "Authorization: Bearer $ADMIN_TOKEN" \
 ```
 
 The rest of this guide writes such requests as `POST /admin/v1/users
-{"name":"alice"}`. Each one is also available in the WebUI.
+{"name":"alice"}`. The WebUI covers the common ones: creating users, groups and
+torrents, connecting them, and issuing, rotating and revoking passkeys. The
+[management API](web-api.md#coverage-and-outstanding-work) does the rest.
 
 ## 7. Confirm health and metrics
 
 - `GET /admin/v1/health` answers whether the process and required
-  background services are alive.
+  background services work. `"healthy":false` means that policy could not be
+  published or that accounting cannot write. The HTTP status stays 200.
 - `GET /admin/v1/ready` answers whether the tracker is ready to admit
   requests.
 - `GET /admin/v1/status` gives bounded operational state.
@@ -292,6 +296,10 @@ POST /admin/v1/torrents {"info_hash":"<40 hex>","size_bytes":1048576,"access":"p
 
 ## 9. Run a private tracker
 
+A private torrent admits the members of its groups and nobody else, so every
+private tracker needs at least one group. The steps below set up one group for
+all members.
+
 Stop the process, set this in `zopentracker.json`, and restart:
 
 ```json
@@ -302,17 +310,30 @@ Stop the process, set this in `zopentracker.json`, and restart:
 }
 ```
 
-Register the torrent:
+Create the group:
+
+```text
+POST /admin/v1/groups {"name":"members"}
+```
+
+Register the torrent and open it to the group. Repeat both for every torrent:
 
 ```text
 POST /admin/v1/torrents {"info_hash":"<40 hex>","size_bytes":1048576,"access":"private"}
+POST /admin/v1/torrent-groups {"info_hash":"<40 hex>","group":"members","action":"add"}
 ```
 
-Create a user and issue an HTTP tracker passkey:
+Create a user with an HTTP tracker passkey and add the user to the group.
+Repeat both for every user:
 
 ```text
 POST /admin/v1/users {"name":"alice","issue_http_passkey":true}
+POST /admin/v1/user-groups {"user":"alice","group":"members","action":"add"}
 ```
+
+If a client reports `request unavailable`, check these group steps first. The
+tracker gives the same answer for a wrong passkey, an unregistered torrent and
+a user without access, so that outsiders learn nothing.
 
 The raw passkey in the response is shown once. Give Alice this tracker URL
 through a confidential channel:

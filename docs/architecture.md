@@ -268,7 +268,8 @@ validation, foreign-key checks and cascades are explicit Zig with tests.
 The file carries a format record. Writable opens migrate older formats in
 one transaction, and newer formats fail closed. Commits are durable, a crash
 loses only uncommitted transactions, and no recovery runs at startup.
-`backup create` takes a compacted online copy and verifies it. Stores from
+The test driver's `backup create` takes a compacted online copy and verifies
+it; the tracker has no such command. Stores from
 the SQLite builds are refused (`LegacySqliteDatabase`) and must be
 re-initialised; there is no import before 1.0. [Storage](storage.md) has
 the layout, invariants, recovery, migration rules, measurements and supply

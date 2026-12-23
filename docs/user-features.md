@@ -88,12 +88,9 @@ public tracking retains protocol-compatible endpoint identity.
 
 ## 4. Torrent compatibility
 
-ZOpenTracker tracks the 20-byte hash used by the tracker protocol and supports
-administratively importing:
-
-- BitTorrent v1 metainfo;
-- BitTorrent v2 metainfo;
-- hybrid v1/v2 metainfo.
+ZOpenTracker tracks the 20-byte hash used by the tracker protocol. That covers
+BitTorrent v1, v2 and hybrid torrents. Administrators register torrents by this
+hash. The tracker does not read `.torrent` files.
 
 For v2 and hybrid torrents, the tracker hash is the BEP 52 20-byte tracker
 identifier derived from the v2 info dictionary. The BitTorrent client handles

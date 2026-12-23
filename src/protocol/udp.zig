@@ -421,3 +421,21 @@ fn fuzzOnePacket(_: void, smith: *std.testing.Smith) !void {
     smith.bytes(packet[0..len]);
     _ = parse(packet[0..len], &test_scratch) catch return;
 }
+
+test "UDP event 4, a BEP 21 partial seed, is a regular announce" {
+    // As libtorrent RC_2_0 sends it: the event number, then BEP 41 URLData
+    // without an end-of-options marker.
+    var packet: [98 + 2 + 9]u8 = @splat(0);
+    std.mem.writeInt(u32, packet[8..12], 1, .big);
+    std.mem.writeInt(u64, packet[64..72], 300, .big);
+    std.mem.writeInt(u16, packet[96..98], 6881, .big);
+    packet[98..].* = "\x02\x09/announce".*;
+    for ([_]types.Event{ .none, .completed, .started, .stopped, .none, .none }, 0..) |expected, event| {
+        std.mem.writeInt(u32, packet[80..84], @intCast(event), .big);
+        var scratch: Scratch = undefined;
+        const announce = (try parse(&packet, &scratch)).announce;
+        try std.testing.expectEqual(expected, announce.event);
+        try std.testing.expectEqual(@as(u64, 300), announce.left);
+        try std.testing.expectEqualStrings("/announce", announce.url_data);
+    }
+}

@@ -9,8 +9,8 @@ vendored source is pinned.
 
 **Upgrading from SQLite.** Before 1.0 there is no import path. Stores written
 by the SQLite builds (`zopentracker.db` with `-wal`/`-shm` files) are not
-readable by this build. Re-initialise the data directory with `init`, then
-recreate administrators, users and policy through the management API. The
+readable by this build. Move the old `tracker-data/` away, start the tracker to
+create a new one, then recreate administrators, users and policy through the management API. The
 tracker checks for the SQLite header before libmdbx opens the file and
 refuses it with `LegacySqliteDatabase`. The file is not modified and no lock
 file is created next to it.
@@ -239,7 +239,8 @@ default mode.
   commit is intact. No recovery runs at open. `zig build storage-fault` kills a
   helper inside a write and asserts the row is absent.
 - **Crash during initialisation.** The file exists with no keys. A normal open
-  refuses it (`SchemaNotInitialized`). `database migrate` completes it with
+  refuses it (`SchemaNotInitialized`). `database migrate` in the test driver
+  (`zig build install-test-driver`) completes it with
   the current format and default policy rows, but no administrator. A file
   that has any keys but no magic is never touched.
 - **Accounting.** Recovery semantics are unchanged from the SQLite design:
@@ -251,8 +252,11 @@ default mode.
     an incident.
   - The seed-time union over coverage intervals keeps overlapping sessions
     from double-crediting.
-- **Backup.** `backup create` uses `mdbx_env_copy` with compaction for a
-  consistent copy while the tracker runs, writes to a path that must not
+- **Backup.** Operators stop the tracker and copy `tracker-data/`
+  ([administrator guide](administrator-guide.md#12-backups-migration-and-recovery)).
+  The tracker itself has no backup command. In the test driver,
+  `backup create` uses `mdbx_env_copy` with compaction for a consistent copy
+  while the tracker runs, writes to a path that must not
   exist, and then opens the copy read-only and runs the integrity check.
   `backup verify` repeats that check. To restore, stop the tracker and
   replace `zopentracker.db` with the backup. Delete any stale `-lck` file.

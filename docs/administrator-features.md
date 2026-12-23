@@ -45,7 +45,7 @@ command line visible to other users.
 
 | Request | Purpose |
 |---|---|
-| `GET health` | Process and required-service liveness |
+| `GET health` | Whether required services work; HTTP 200 either way |
 | `GET ready` | Admission readiness |
 | `GET status` | Bounded service, TLS, control, and capacity status |
 | `GET metrics` | Prometheus-compatible metrics with readable comments |
@@ -72,7 +72,8 @@ management API. Local and remote management expose the same resources.
 Administrators are equal full administrators. Every authenticated action is
 attributed to both administrator and token. Remote requests also record a
 protected source fingerprint rather than a raw source address.
-The last enabled administrator cannot be disabled.
+The last enabled administrator cannot be disabled. The last token that never
+expires cannot be revoked, nor its administrator disabled.
 
 ## 6. User lifecycle
 
@@ -491,7 +492,7 @@ Implemented:
 - TLS-only remote management;
 - explicit insecure-plaintext acknowledgement for private HTTP;
 - separate HTTP and UDP passkey namespaces;
-- source-bound short-lived HMAC UDP connection IDs;
+- source-bound short-lived SipHash-2-4 UDP connection IDs;
 - SHA-256 credential digests;
 - authenticated and audited administration;
 - transactionally published policy;

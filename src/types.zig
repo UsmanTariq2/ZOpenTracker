@@ -156,22 +156,27 @@ pub const Event = enum(u8) {
     started,
     stopped,
 
-    pub fn fromUdp(value: u32) !Event {
+    /// Not returned any more; kept for embedding programs that handle it.
+    pub const Error = error{InvalidEvent};
+
+    // BEP 21 partial seeds send `paused` (UDP: 4) with every announce. They
+    // are present and incomplete, so this is a regular announce, and so is
+    // any event a later client adds: the rest of the request is still valid.
+
+    pub fn fromUdp(value: u32) Error!Event {
         return switch (value) {
-            0 => .none,
             1 => .completed,
             2 => .started,
             3 => .stopped,
-            else => error.InvalidEvent,
+            else => .none,
         };
     }
 
-    pub fn fromHttp(value: []const u8) !Event {
-        if (value.len == 0) return .none;
+    pub fn fromHttp(value: []const u8) Error!Event {
         if (std.mem.eql(u8, value, "completed")) return .completed;
         if (std.mem.eql(u8, value, "started")) return .started;
         if (std.mem.eql(u8, value, "stopped")) return .stopped;
-        return error.InvalidEvent;
+        return .none;
     }
 };
 

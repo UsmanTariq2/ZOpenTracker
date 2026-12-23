@@ -349,6 +349,7 @@ test "private tracking, accounting, fault recovery and client policy" {
         }
         try t.check(degraded, "store writer lock did not degrade accounting ({d} ms after the lock, helper exited: {}): {s}", .{ t.nowMs(h.io) - locked_at, holder.exited(), fault_status });
     }
+    try expectAll(try api.get("health"), &.{ "\"ok\":true", "\"healthy\":false", "\"accounting\":\"degraded\"" });
     try t.check(!holder.exited(), "store writer lock expired before the fail-closed admission check", .{});
     {
         const before = try api.get("status");
@@ -374,6 +375,7 @@ test "private tracking, accounting, fault recovery and client policy" {
             t.sleepMs(h.io, 100);
         }
         try t.check(recovered, "accounting did not durably recover its retained batch: {s}", .{recovered_status});
+        try t.expectContains(try api.get("health"), "\"healthy\":true");
     }
 
     // Exact accounting queries.
@@ -450,7 +452,7 @@ test "private tracking, accounting, fault recovery and client policy" {
     try t.check(h.exists(h.path("data/accounting-history.key")), "persistent accounting history key was not created", .{});
     server = try h.startTracker("policy-restart", m.config_path);
     try h.waitHealthy(server, api);
-    try expectAccepted(try f.privateAnnounce(crash_peer, accounting_passkey, 1200, 2300, 100, ""), "post-restart cumulative recovery");
+    try expectAccepted(try f.privateAnnounce(crash_peer, accounting_passkey, 1200, 2300, 100, "paused"), "post-restart cumulative recovery by a partial seed (BEP 21)");
     _ = try waitCommitted(api, 1, 40);
     try expectAll(try api.get("accounting/users/alice"), &.{ "\"raw_uploaded\":250", "\"raw_downloaded\":350", "\"credited_uploaded\":896", "\"charged_downloaded\":5" });
 

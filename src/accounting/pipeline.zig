@@ -206,11 +206,14 @@ pub const Pipeline = struct {
         errdefer allocator.free(batch_buffer);
         var fingerprint_secret: [16]u8 = undefined;
         if (options.history_key_file) |path|
-            fingerprint_secret = try history_key.loadOrCreate(
+            fingerprint_secret = history_key.loadOrCreate(
                 io,
                 allocator,
                 path,
-            )
+            ) catch |err| {
+                log.err("cannot use the accounting history key {s}: {s}", .{ path, @errorName(err) });
+                return err;
+            }
         else
             try io.randomSecure(&fingerprint_secret);
         return .{

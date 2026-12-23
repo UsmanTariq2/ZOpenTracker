@@ -272,6 +272,11 @@ counted). A fully static Mbed TLS build is 1.51 MB.
 "Build target" means the project builds for that platform. Test it yourself
 before relying on it.
 
+**IPv6 must be enabled**, also to serve only IPv4 clients: the tracker listens on
+IPv6 sockets that accept both. An internet connection with IPv6 is not needed.
+Some containers have no IPv6; the tracker then stops with a message
+that says so.
+
 Linux 7.3 is the kernel used for development. Version 6.x is expected to work
 but has not been tested. The default settings do not use io_uring.
 

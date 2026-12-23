@@ -69,11 +69,11 @@ pub fn serveWith(
 
     var tokens = try loadConnectionTokens(io, allocator, config);
     defer tokens.deinit();
-    var control_store = try zt.control_store.ControlStore.open(
+    var control_store = zt.control_store.ControlStore.open(
         allocator,
         config.data.database_file,
         check_only,
-    );
+    ) catch |err| return fileError("database", config.data.database_file, err);
     defer control_store.close();
     var snapshot = try zt.control_cache.Snapshot.build(
         allocator,
@@ -185,6 +185,16 @@ pub fn serveWith(
         .allocator = allocator,
         .store = &control_store,
     };
+    const wall_now = zt.server.realNowSeconds(io);
+    if (try management_service.adminAccessEnds(wall_now)) |end| {
+        if (end == 0)
+            log.warn("no administrator token is valid any more: nobody can manage this tracker", .{})
+        else
+            log.warn(
+                "every administrator token expires, the last one in {d} hours: rotate one of them (admin-token-rotate) to get a token that does not",
+                .{@divFloor(end - wall_now, 3600)},
+            );
+    }
     var accounting_pipeline: ?zt.accounting_pipeline.Pipeline =
         if (config.accounting.enabled)
             try zt.accounting_pipeline.Pipeline.init(
@@ -263,18 +273,24 @@ pub fn serveWith(
     try server.run();
 }
 
+fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(err) {
+    log.err("cannot use the " ++ what ++ " {s}: {s}", .{ path, @errorName(err) });
+    return err;
+}
+
 fn loadConnectionTokens(
     io: std.Io,
     allocator: std.mem.Allocator,
     config: zt.config.Config,
 ) !zt.connection_token.ConnectionTokens {
     if (config.udp.connection_secret_file) |path| {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(33));
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(33)) catch |err|
+            return fileError("UDP connection secret", path, if (err == error.StreamTooLong) error.InvalidUdpSecretLength else err);
         defer {
             std.crypto.secureZero(u8, bytes);
             allocator.free(bytes);
         }
-        if (bytes.len != 32) return error.InvalidUdpSecretLength;
+        if (bytes.len != 32) return fileError("UDP connection secret (exactly 32 bytes)", path, error.InvalidUdpSecretLength);
         return zt.connection_token.ConnectionTokens.init(
             bytes[0..32].*,
             config.udp.connection_slice_seconds,

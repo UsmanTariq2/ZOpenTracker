@@ -283,6 +283,27 @@ test "parse canonical public announce" {
     try std.testing.expectEqual(@as(u16, 200), request.announce.numwant);
 }
 
+test "a libtorrent partial seed announces with event=paused (BEP 21)" {
+    // The query as libtorrent RC_2_0 writes it (http_tracker_connection.cpp).
+    const format = "GET /announce?info_hash=%aa%bb%cc%dd%ee%ff%00%11%22%33%44%55%66%77%88%99%aa%bb%cc%dd" ++
+        "&peer_id=-LT20B0-abcdefghijkl&port=6881&uploaded=700&downloaded=500&left=300&corrupt=0&key=0A1B2C3D" ++
+        "{s}&numwant=200&compact=1&no_peer_id=1&supportcrypto=1&redundant=0 HTTP/1.1\r\nHost: x\r\n" ++
+        "User-Agent: libtorrent/2.0.11.0\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    inline for (.{
+        .{ "&event=paused", types.Event.none },
+        .{ "&event=some_later_event", types.Event.none },
+        .{ "", types.Event.none },
+        .{ "&event=stopped", types.Event.stopped },
+        .{ "&event=completed", types.Event.completed },
+        .{ "&event=started", types.Event.started },
+    }) |case| {
+        const announce = (try parseHead(std.fmt.comptimePrint(format, .{case[0]}))).announce;
+        try std.testing.expectEqual(case[1], announce.event);
+        try std.testing.expectEqual(@as(u64, 300), announce.left);
+        try std.testing.expectEqual(@as(u64, 700), announce.uploaded);
+    }
+}
+
 test "private route is exact and duplicate fields fail" {
     const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const target = "GET /" ++ token ++

@@ -165,6 +165,14 @@ pub fn zot_tls_server_create(
         zot_tls_server_destroy(server);
         return null;
     }
+    // The library accepts any two files, and then every handshake fails.
+    if (c.mbedtls_pk_check_pair(&server.certificate.pk, &server.private_key) != 0) {
+        const message = "the private key does not belong to the certificate";
+        if (error_buffer != null and error_buffer_length > message.len)
+            @memcpy(error_buffer[0 .. message.len + 1], message ++ "\x00");
+        zot_tls_server_destroy(server);
+        return null;
+    }
     setError(0, error_buffer, error_buffer_length);
     return server;
 }

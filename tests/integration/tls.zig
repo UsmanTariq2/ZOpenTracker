@@ -324,6 +324,49 @@ test "TLS listener with a TLS 1.3 floor" {
     try runFloor(.tls1_3);
 }
 
+fn mismatchedPair(h: *Harness, m: *t.Managed) !void {
+    try h.selfSigned("localhost", "2", h.path("chain.pem"), h.path("key.pem"));
+    try h.selfSigned("localhost", "2", h.path("other-chain.pem"), h.path("other-key.pem"));
+    m.set("network.mode", "ipv6_only");
+    m.set("network.bind", "::1");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    m.set("tracker_tcp.transport", "tls");
+    m.set("tracker_tcp.tls", .{ .certificate_chain_file = h.path("chain.pem"), .private_key_file = h.path("key.pem") });
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+}
+
+test "a key of another certificate is refused at start" {
+    const h = try Harness.create("tls-mismatch-start");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-mismatch-admin");
+    try mismatchedPair(h, &m);
+    m.set("tracker_tcp.tls.private_key_file", h.path("other-key.pem"));
+    try h.writeJsonValue(m.config_path, m.config);
+    const p = try h.startTracker("tls-mismatch-start", m.config_path);
+    try t.check(p.waitFor(10_000) != null, "the tracker started with a mismatched pair", .{});
+    try t.expectContains(p.log(), "TLS configuration failed");
+}
+
+test "a key of another certificate is refused on reload" {
+    const h = try Harness.create("tls-mismatch-reload");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-mismatch-admin");
+    try mismatchedPair(h, &m);
+    const p = try m.start("tls-mismatch-reload");
+    const api = m.api();
+    const served = h.path("served-chain.pem");
+    try h.copyFile(h.path("chain.pem"), served);
+    try h.copyFile(h.path("other-chain.pem"), h.path("chain.pem"));
+    const reply = try api.postStatus("tls-reload", "{}", "mismatched-reload");
+    try t.check(reply.status == 422, "a mismatched pair was loaded: {s}", .{reply.body});
+    try t.expectContains(reply.body, "tls_reload_validation_failed");
+    try t.check(try verified(h, m.tracker_port, served), "the pair in use was damaged", .{});
+    try t.stopGraceful(api, p);
+}
+
 /// Verified request with `ca` as the only trust anchor; true on success.
 fn verified(h: *Harness, port: u16, ca: []const u8) !bool {
     const response = h.tlsGet(port, ca, "/healthz", null) catch |err| {

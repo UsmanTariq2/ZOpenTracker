@@ -6,6 +6,7 @@ pub const types = @import("types.zig");
 pub const version = @import("version.zig");
 pub const logging = @import("logging.zig");
 pub const config = @import("config.zig");
+pub const startup_error = @import("startup_error.zig");
 pub const server = @import("server.zig");
 pub const metrics = @import("metrics.zig");
 pub const rate_limit = @import("rate_limit.zig");
@@ -53,6 +54,7 @@ test {
     _ = version;
     _ = logging;
     _ = config;
+    _ = startup_error;
     _ = server;
     _ = metrics;
     _ = rate_limit;

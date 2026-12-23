@@ -2,7 +2,7 @@
 
 Open **http://[::1]:9090/admin/** on the host with the sample configuration.
 Substitute the configured admin port if it differs. Use the administrator token
-printed once at initialization. Remote operators use the same path on the
+that the first start wrote to `tracker-data/initial-admin.token`. Remote operators use the same path on the
 separate TLS management listener when enabled. Use a trusted certificate and
 the hostname covered by that certificate. Never put a token in a URL.
 
@@ -91,7 +91,8 @@ policy. Cross-origin browser clients are unsupported.
 
 Use GET for reads. The operational resources are `whoami`, `health`, `ready`,
 `status`, `tls-status` and `metrics`. Metrics use Prometheus text. Readiness
-can return HTTP 503 with `ready: false`. Policy resources include
+can return HTTP 503 with `ready: false`. Health returns 200 with
+`healthy: false` when policy publication or accounting has failed. Policy resources include
 `ratio-policy`, `bonus-policy`, `user-limits`, `anomaly-policy` and
 `heuristic-policy`. The console shows current values. Additional detail reads
 include `torrents/{identifier}`, `anomalies/{id}`, `accounting/users/{user}`,
