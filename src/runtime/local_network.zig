@@ -146,6 +146,16 @@ pub const Manager = struct {
     /// addresses (they outlive a change of provider), global ones, IPv4.
     /// `writeUrl` is called with each.
     pub fn urls(self: *Manager, context: anytype, comptime writeUrl: fn (@TypeOf(context), []const u8) anyerror!void) !void {
+        const erased = struct {
+            fn write(pointer: *anyopaque, url: []const u8) anyerror!void {
+                return writeUrl(@ptrCast(@alignCast(pointer)), url);
+            }
+        };
+        return self.eachUrl(context, erased.write);
+    }
+
+    /// Not generic, so that the program has it once and not once per caller.
+    noinline fn eachUrl(self: *Manager, context: *anyopaque, writeUrl: *const fn (*anyopaque, []const u8) anyerror!void) !void {
         const tcp = self.tcpScheme();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
