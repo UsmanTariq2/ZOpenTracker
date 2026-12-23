@@ -121,8 +121,13 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener:
         } else {
             try remove(io, names.new);
             try remove(io, names.new_lock);
+            const work = work: {
+                var tx = try source.read();
+                defer tx.deinit();
+                break :work try Work.of(&tx);
+            };
             const space: Space = .{
-                .needed = try estimate(&source),
+                .needed = work.needed,
                 .free = freeSpace(arena.allocator(), std.fs.path.dirname(names.database) orelse "."),
             };
             if (space.free) |free| if (free < space.needed) {
@@ -139,7 +144,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener:
                 remove(io, names.new) catch {};
                 remove(io, names.new_lock) catch {};
             }
-            const damage = try build(io, allocator, &source, names, state, listener, null);
+            const damage = try build(io, allocator, &source, names, state, work, listener, null);
             finish.left_out = damage.left_out;
             finish.restored = damage.restored;
         }
@@ -162,8 +167,10 @@ pub fn requirement(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !
     // Beside a running tracker, too.
     var store = try Store.openAnyFormat(allocator, names.database);
     defer store.close();
+    var tx = try store.read();
+    defer tx.deinit();
     return .{
-        .needed = try estimate(&store),
+        .needed = (try Work.of(&tx)).needed,
         .free = freeSpace(arena.allocator(), std.fs.path.dirname(names.database) orelse "."),
     };
 }
@@ -364,48 +371,81 @@ fn isEssential(comptime T: type) bool {
     };
 }
 
-fn estimateRows(tx: *Tx, comptime T: type) !u64 {
-    return estimatePart(tx, &T.primary_prefix);
-}
+/// What there is to do, counted before anything is written. The rows are needed
+/// for the conversion anyway.
+const Work = struct {
+    /// Bytes of the new file, plus a quarter.
+    needed: u64,
+    /// In units of the time that reading a row of the history takes.
+    convert: u64,
+    check: u64,
 
-fn estimatePart(tx: *Tx, prefix: []const u8) !u64 {
-    const end = try codec.prefixEnd(prefix);
-    return tx.txn.estimateRange(tx.dbi, prefix, end.bytes());
-}
-
-/// Bytes of the new file, plus a quarter.
-fn estimate(source: *Store) !u64 {
-    var tx = try source.read();
-    defer tx.deinit();
-    var bytes: u64 = 0;
-    inline for (copied ++ &[_]type{ model.UserTotalsTable, model.Anomalies }) |T| {
-        for (0..T.indexes.len + 1) |part| {
-            const prefix = [3]u8{ T.primary_prefix[0], T.primary_prefix[1], @intCast(part) };
-            // The first entries stand for all.
-            var cursor = try tx.txn.cursor(tx.dbi);
-            defer cursor.close();
-            var entry = try cursor.seek(&prefix);
-            var sample: u64 = 0;
-            var size: u64 = 0;
-            while (entry) |found| : (entry = try cursor.next()) {
-                if (sample == 1000 or !std.mem.startsWith(u8, found.key, &prefix)) break;
-                sample += 1;
-                size += found.key.len + found.value.len + overhead;
+    fn of(src: *Tx) !Work {
+        var bytes: u64 = 0;
+        var rows: u64 = 0;
+        inline for (copied ++ &[_]type{ model.UserTotalsTable, model.Anomalies }) |T| {
+            for (0..T.indexes.len + 1) |part| {
+                const all = try count(src, &.{ T.primary_prefix[0], T.primary_prefix[1], @intCast(part) });
+                bytes += all.bytes;
+                if (part == 0) rows += all.rows;
             }
-            if (sample != 0) bytes += @max(sample, try estimatePart(&tx, &prefix)) * size / sample;
         }
+        // Row and index entries, from the sizes in docs/storage.md.
+        inline for (.{
+            .{ format1.UserTorrentTotalsTable, 120 },
+            .{ format1.Sessions, 170 },
+            .{ format1.Snatches, 170 },
+            .{ format1.BonusLedger, 130 },
+            .{ format1.IpHistoryTable, 60 },
+        }) |table_and_size| {
+            const all = try count(src, &table_and_size[0].primary_prefix);
+            bytes += all.rows * table_and_size[1];
+            rows += all.rows;
+        }
+        const seeding = try waitingRows(src);
+        bytes += seeding * 12;
+        return .{
+            // Pages are not quite full.
+            .needed = (bytes * 4 / 3) * 5 / 4 + (32 << 20),
+            .convert = rows * row_units + seeding,
+            .check = rows * 2,
+        };
     }
-    // Row and index entries, from the sizes in docs/storage.md.
-    bytes += try estimateRows(&tx, format1.UserTorrentTotalsTable) * 120;
-    bytes += try estimateRows(&tx, format1.Sessions) * 170;
-    bytes += try estimateRows(&tx, format1.Snatches) * 170;
-    bytes += try estimateRows(&tx, format1.BonusLedger) * 130;
-    bytes += try estimateRows(&tx, format1.IpHistoryTable) * 60;
-    // Pages are not quite full.
-    return (bytes * 4 / 3) * 5 / 4 + (32 << 20);
-}
 
-const overhead = 12;
+    fn count(tx: *Tx, prefix: []const u8) !struct { rows: u64, bytes: u64 } {
+        var cursor = try tx.txn.cursor(tx.dbi);
+        defer cursor.close();
+        var rows: u64 = 0;
+        var bytes: u64 = 0;
+        var entry = try cursor.seek(prefix);
+        while (entry) |found| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, found.key, prefix)) break;
+            rows += 1;
+            bytes += found.key.len + found.value.len + entry_overhead;
+        }
+        return .{ .rows = rows, .bytes = bytes };
+    }
+
+    /// At most as many rows of the history can wait for their points. They are
+    /// too many to count, but they are numbered.
+    fn waitingRows(tx: *Tx) !u64 {
+        const policy = try readKey(format1.BonusPolicies, tx, .{@as(i64, 1)}) orelse return 0;
+        if (!policy.enabled) return 0;
+        const T = format1.Ledger;
+        var cursor = try tx.txn.cursor(tx.dbi);
+        defer cursor.close();
+        const from = try T.keyFor(.{policy.accrue_after_ledger_id +| 1});
+        const first = try cursor.seek(from.bytes()) orelse return 0;
+        if (!std.mem.startsWith(u8, first.key, &T.primary_prefix)) return 0;
+        const first_id = try format1.keyNumber(first.key, 0);
+        const end = try codec.prefixEnd(&T.primary_prefix);
+        const last = (if (try cursor.seek(end.bytes()) != null) try cursor.prev() else try cursor.last()) orelse return 0;
+        return @intCast(@max(try format1.keyNumber(last.key, 0) -| first_id +| 1, 0));
+    }
+
+    const entry_overhead = 12;
+    const row_units = 4;
+};
 
 // ------------------------------------------------------------------- build
 
@@ -420,6 +460,7 @@ fn build(
     source: *Store,
     names: Names,
     state: State,
+    work: Work,
     listener: Listener,
     interruption: ?Interruption,
 ) !Damage {
@@ -435,7 +476,7 @@ fn build(
         try tx.commit();
     }
     if (interruption == .early) return error.Interrupted;
-    var meter: Meter = .init(io, listener, try countWork(&src));
+    var meter: Meter = .init(io, listener, work);
     var damage: Damage = undefined;
     {
         var converter: Converter = .{
@@ -472,63 +513,41 @@ const Meter = struct {
     began: std.Io.Timestamp,
     last: std.Io.Timestamp,
     phase: Phase = .convert,
-    /// Rows. Reading back takes about as long as converting.
-    expected: u64,
+    /// As in `Work`.
+    work: Work,
     done: u64 = 0,
     since_look: u64 = 0,
 
-    fn init(io: std.Io, listener: Listener, expected: u64) Meter {
+    fn init(io: std.Io, listener: Listener, work: Work) Meter {
         const now = std.Io.Clock.awake.now(io);
-        return .{ .io = io, .listener = listener, .began = now, .last = now, .expected = @max(expected, 1) };
+        return .{ .io = io, .listener = listener, .began = now, .last = now, .work = work };
     }
 
     /// Part of `Table.verifyWith`, too.
-    pub fn tick(self: *Meter, rows: u64) !void {
-        self.done += rows;
-        self.since_look += rows;
-        if (self.since_look < 256) return;
+    pub fn tick(self: *Meter, units: u64) !void {
+        self.done += units;
+        self.since_look += @max(units, 1);
+        if (self.since_look < 1024) return;
         self.since_look = 0;
         const now = std.Io.Clock.awake.now(self.io);
         if (self.last.durationTo(now).toSeconds() < 5) return;
         self.last = now;
         const elapsed: u64 = @intCast(@max(1, self.began.durationTo(now).toSeconds()));
-        // An estimate can be too low. Never say that it is done before it is.
-        const part = @min(self.done, self.expected * 99 / 100) * 1000 / self.expected;
-        const share = conversion_share * 10;
-        const total = switch (self.phase) {
-            .convert => part * conversion_share / 100,
-            .verify => share + part * (1000 - share) / 1000,
-        };
+        const total = self.work.convert + self.work.check + 1;
+        // The amount can be too low. Never say that it is done before it is.
+        const done = @min(self.done, total / 100 * 99 + 1);
         self.listener.progress(self.listener.context, .{
             .phase = self.phase,
-            .percent = @intCast(total / 10),
-            .seconds_left = if (total < 20) null else elapsed * (1000 - total) / total,
+            .percent = @intCast(done * 100 / total),
+            .seconds_left = if (done < total / 50) null else std.math.cast(u64, @as(u128, elapsed) * (total - done) / done),
         });
     }
 
-    fn next(self: *Meter, phase: Phase, expected: u64) void {
-        self.phase = phase;
-        self.expected = @max(expected, 1);
-        self.done = 0;
+    fn check(self: *Meter) void {
+        self.phase = .verify;
+        self.done = self.work.convert;
     }
 };
-
-/// Percent of the time that converting takes. The rest is the check.
-const conversion_share = 70;
-
-fn countWork(src: *Tx) !u64 {
-    var rows: u64 = 0;
-    inline for (copied ++ &[_]type{
-        model.UserTotalsTable, model.Anomalies,     format1.UserTorrentTotalsTable, format1.Sessions,
-        format1.Snatches,      format1.BonusLedger, format1.IpHistoryTable,
-    }) |T| rows += try estimateRows(src, T);
-    if (try readKey(format1.BonusPolicies, src, .{@as(i64, 1)})) |policy| if (policy.enabled) {
-        const from = try format1.Ledger.keyFor(.{policy.accrue_after_ledger_id +| 1});
-        const end = try codec.prefixEnd(&format1.Ledger.primary_prefix);
-        rows += try src.txn.estimateRange(src.dbi, from.bytes(), end.bytes());
-    };
-    return rows;
-}
 
 const Converter = struct {
     allocator: std.mem.Allocator,
@@ -576,7 +595,7 @@ const Converter = struct {
             self.tx = try self.target.write();
             self.uncommitted = 0;
         }
-        try self.meter.tick(rows);
+        try self.meter.tick(rows * Work.row_units);
     }
 
     fn leaveOut(self: *Converter, rows: u64) void {
@@ -890,7 +909,7 @@ const Converter = struct {
                     } else slot.value_ptr.* = .{ .family = @intCast(old.family), .first = first, .last = last };
                 } else {} else self.leaveOut(1);
                 self.src.releaseRows();
-                try self.meter.tick(1);
+                try self.meter.tick(Work.row_units);
             }
             if (more and part.count() < rows_per_commit) continue;
             const Order = struct {
@@ -903,7 +922,7 @@ const Converter = struct {
                     return std.mem.lessThan(u8, &x.fingerprint, &y.fingerprint);
                 }
             };
-            part.sort(Order{ .keys = part.keys() });
+            part.sortUnstable(Order{ .keys = part.keys() });
             for (part.keys(), part.values()) |key, seen| {
                 var row: model.SourceAddress = .{
                     .user_id = key.user_id,
@@ -1143,9 +1162,7 @@ fn readIndexed(comptime T: type, tx: *Tx, reference: []const u8) !?T.Row {
 fn verify(src: *Tx, target: *Store, meter: *Meter) !void {
     var tx = try target.read();
     defer tx.deinit();
-    var expected: u64 = 0;
-    inline for (model.all_tables) |T| expected += try estimateRows(&tx, T) * (1 + T.indexes.len);
-    meter.next(.verify, expected + try estimateRows(src, format1.UserTorrentTotalsTable));
+    meter.check();
     inline for (model.all_tables) |T| _ = T.verifyWith(&tx, meter) catch |err|
         return if (isDamage(err)) error.UpgradeCheckFailed else err;
 
@@ -1233,7 +1250,12 @@ const Old = struct {
     fn interrupt(self: *Old, interruption: ?Interruption) !void {
         var source = try Store.openSource(gpa, self.names.database);
         defer source.close();
-        const result = build(io, gpa, &source, self.names, try State.of(&source), .{}, interruption);
+        const work = work: {
+            var tx = try source.read();
+            defer tx.deinit();
+            break :work try Work.of(&tx);
+        };
+        const result = build(io, gpa, &source, self.names, try State.of(&source), work, .{}, interruption);
         if (interruption == null) {
             _ = try result;
         } else try std.testing.expectError(error.Interrupted, result);
