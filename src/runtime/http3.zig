@@ -1164,3 +1164,15 @@ test "running out of memory for an answer leaves the count of buffered bytes cor
         try t.expectFreed(entry);
     }
 }
+
+test "closing a connection frees the responses its client has not taken" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    var buffered: usize = 0;
+    for ([_][]const u8{ "", "12345", "" }) |body| buffered += (try t.request(body)).request.?.response.len;
+    try std.testing.expectEqual(buffered, t.engine.buffered_bytes);
+    for (t.conn.streams.items) |*entry| t.conn.freeStream(entry);
+    t.conn.streams.clearRetainingCapacity();
+    try std.testing.expectEqual(0, t.engine.buffered_bytes);
+}
