@@ -1167,6 +1167,37 @@ test "a held writer slot keeps accounting degraded until a commit succeeds" {
     try tasks.await(io);
 }
 
+test "a short wait for the writer slot refuses no announces" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{
+        .queue_capacity = 64,
+        .maximum_batch = 64,
+        .commit_interval_milliseconds = 10,
+        .database_busy_timeout_milliseconds = 100,
+    });
+    defer pipeline.deinit();
+    try seedTestIdentity(&database.store, "short-wait", true);
+    var holder = try database.store.write();
+    var held = true;
+    defer if (held) holder.deinit();
+    var reserved = (try pipeline.reserve(1)).?;
+    reserved.publish(fixture(reserved.observation_id));
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    defer tasks.cancel(io);
+    // Two attempts or more end meanwhile, of ten.
+    try io.sleep(.fromMilliseconds(250), .awake);
+    try std.testing.expectEqual(State.healthy, pipeline.state());
+    holder.deinit();
+    held = false;
+    pipeline.requestStop();
+    try tasks.await(io);
+    try std.testing.expectEqual(@as(u64, 1), pipeline.committed_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pipeline.commit_failure_total.load(.monotonic));
+}
+
 test "completions are written within a second or so, however long the interval is" {
     var database = try storage.TestStore.init(std.testing.allocator);
     defer database.deinit(std.testing.allocator);
