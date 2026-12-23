@@ -488,27 +488,3 @@ the MIPS-only `asm/cachectl.h`. libmdbx includes `sys/cachectl.h` when it
 detects glibc, so the build fails without the shim. The empty header lets
 the upstream source compile unmodified. It is the only C file in the tree
 besides vendored code, and it holds no code.
-
-## Design note: sharded ledger writers (not implemented)
-
-libmdbx allows one writer per environment. If the accounting ledger ever
-needs more than one core of write throughput, the planned design is:
-
-- **N ledger environments** (`ledger-0.db` … `ledger-{N-1}.db`), sharded by
-  `user_id % N`, each with its own writer thread and queue. The control
-  store keeps users, credentials, torrents, policies and audit.
-- Announce workers route observations by user to the shard's queue. Per-user
-  ordering is preserved because one user maps to one shard.
-- Each shard holds that user's sessions, ledger, snatches, per-torrent
-  totals and seed coverage, so a batch commits in one shard transaction.
-- Cross-user aggregates (torrent completion counts) become per-shard partial
-  counts, summed when read.
-- Reconciliation runs per shard. A global reconcile reads every shard under
-  separate snapshots and reports per-shard drift.
-- Backup copies each environment. A manifest records the shard count and
-  each copy's last transaction id. Restoring needs a matching shard count.
-  Resharding is an offline rewrite.
-
-One writer saves about 5,000 announces per second with 500,000 sessions, far more
-than they send. A more compact record layout comes first, because page writes and
-not the processor are the limit.
