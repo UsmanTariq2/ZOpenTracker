@@ -23,6 +23,8 @@ ExecStartPre=-/usr/bin/find ${STATE_DIRECTORY} -maxdepth 1 -type f -name "tracke
 # A backup that fails deletes no older one: the second command runs only after it.
 ExecStart=/bin/sh -c 'exec /usr/local/bin/zopentracker backup "$STATE_DIRECTORY/tracker-$(date +%%Y-%%m-%%d-%%H%%M%%S).db"'
 ExecStart=/usr/bin/find ${STATE_DIRECTORY} -maxdepth 1 -name "tracker-*.db" -mtime +14 -delete
+# The other files of a split database. Later, so no backup ever lacks some of them.
+ExecStart=/usr/bin/find ${STATE_DIRECTORY} -maxdepth 1 -name "tracker-*.db.p[0-9][0-9]" -mtime +15 -delete
 User=zopentracker
 Group=zopentracker
 StateDirectory=zopentracker-backup
