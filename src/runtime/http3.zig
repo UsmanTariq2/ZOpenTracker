@@ -219,12 +219,16 @@ const Connection = struct {
         return &self.streams.items[self.streams.items.len - 1];
     }
 
+    fn freeRequest(self: *Connection, entry: *Stream) void {
+        const request = entry.request orelse return;
+        self.engine.setResponse(request, &.{});
+        request.deinit(self.engine.allocator);
+        self.engine.allocator.destroy(request);
+        entry.request = null;
+    }
+
     fn freeStream(self: *Connection, entry: *Stream) void {
-        if (entry.request) |request| {
-            self.engine.setResponse(request, &.{});
-            request.deinit(self.engine.allocator);
-            self.engine.allocator.destroy(request);
-        }
+        self.freeRequest(entry);
         c.SSL_free(entry.ssl);
     }
 
@@ -239,7 +243,7 @@ const Connection = struct {
     fn idleTooLong(self: *Connection) bool {
         const now = monotonicNanoseconds();
         for (self.streams.items) |entry| {
-            // A request, or an answer still on its way.
+            // A request, or an answer that its client does not have yet.
             if (!entry.flags.local and isBidi(entry.id)) {
                 self.busy_ns = now;
                 return false;
@@ -702,6 +706,16 @@ fn writeStreams(conn: *Connection) bool {
     }
 }
 
+/// Whether the client has yet to acknowledge part of the answer.
+fn undelivered(ssl: *c.SSL) bool {
+    switch (c.SSL_get_stream_write_state(ssl)) {
+        c.SSL_STREAM_STATE_OK, c.SSL_STREAM_STATE_FINISHED => {},
+        else => return false,
+    }
+    var waiting: u64 = 0;
+    return c.SSL_get_value_uint(ssl, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_STREAM_WRITE_BUF_USED, &waiting) == 1 and waiting != 0;
+}
+
 fn collectStreams(conn: *Connection) void {
     var index: usize = 0;
     while (index < conn.streams.items.len) {
@@ -716,7 +730,13 @@ fn collectStreams(conn: *Connection) void {
             _ = ng.nghttp3_conn_close_stream(conn.h3, entry.id, ng.NGHTTP3_H3_NO_ERROR);
             entry.flags.h3_closed = true;
         }
-        // A concluded stream keeps flushing inside OpenSSL after free.
+        conn.freeRequest(entry);
+        // OpenSSL would deliver the rest without us, but as long as the stream
+        // is here the connection is not idle.
+        if (undelivered(entry.ssl)) {
+            index += 1;
+            continue;
+        }
         conn.freeStream(entry);
         _ = conn.streams.swapRemove(index);
     }
@@ -1497,4 +1517,34 @@ test "small requests keep a connection from being idle" {
         while (monotonicNanoseconds() - pause < 50 * std.time.ns_per_ms) try t.turn();
     }
     try std.testing.expectEqual(1, t.server.stats().active_connections);
+}
+
+test "an answer on its way keeps a connection from being idle" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(300);
+    defer t.destroy();
+    // OpenSSL accepts all of it at once, but the client answers only once in
+    // 200 ms.
+    t.answer = 100_000;
+    var stream: *c.SSL = undefined;
+    try t.send(0, get_request, c.SSL_WRITE_FLAG_CONCLUDE, &stream);
+    defer c.SSL_free(stream);
+    const started = monotonicNanoseconds();
+    var last = started;
+    var total: usize = 0;
+    while (c.SSL_get_stream_read_state(stream) == c.SSL_STREAM_STATE_OK) {
+        if (monotonicNanoseconds() - started > 20 * std.time.ns_per_s) return error.TooSlow;
+        try t.server.poll(2);
+        for (t.server.engine.connections.items) |conn| try std.testing.expect(!conn.closing);
+        if (monotonicNanoseconds() - last < 200 * std.time.ns_per_ms) continue;
+        last = monotonicNanoseconds();
+        _ = c.SSL_handle_events(t.client);
+        var buffer: [4096]u8 = undefined;
+        var amount: usize = 0;
+        while (c.SSL_read_ex(stream, &buffer, buffer.len, &amount) == 1) total += amount;
+        c.ERR_clear_error();
+    }
+    try std.testing.expectEqual(c.SSL_STREAM_STATE_FINISHED, c.SSL_get_stream_read_state(stream));
+    try std.testing.expect(total > t.answer);
+    try std.testing.expect(last - started > 600 * std.time.ns_per_ms);
 }
