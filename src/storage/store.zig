@@ -211,11 +211,15 @@ pub const Store = struct {
     }
 
     /// One of the files with the records of users, see partitions.zig.
-    pub fn openPartition(allocator: std.mem.Allocator, path: []const u8, read_only: bool, site_maximum_gib: ?u32) !Store {
+    pub fn openPartition(allocator: std.mem.Allocator, path: []const u8, access: enum { write, read, exclusive_read }, site_maximum_gib: ?u32) !Store {
         var store = try acquire(
             allocator,
             path,
-            if (read_only) .read_only else .existing,
+            switch (access) {
+                .write => .existing,
+                .read => .read_only,
+                .exclusive_read => .exclusive_read_only,
+            },
             if (site_maximum_gib) |gib| .partition(gib) else .{},
         );
         errdefer store.close();

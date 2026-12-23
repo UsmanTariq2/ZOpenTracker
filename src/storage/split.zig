@@ -639,7 +639,7 @@ test "a set refuses a file that is missing, foreign or too new" {
     {
         const name = try std.mem.concat(Site.gpa, u8, &.{ site.path(), ".p03" });
         defer Site.gpa.free(name);
-        var part = try Store.openPartition(Site.gpa, name, false, null);
+        var part = try Store.openPartition(Site.gpa, name, .write, null);
         defer part.close();
         var tx = try part.write();
         defer tx.deinit();

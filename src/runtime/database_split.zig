@@ -129,6 +129,7 @@ pub fn explainFiles(path: []const u8, err: anyerror) void {
         error.PartitionForeign => log.err("The file {s}{s} does not belong to the database {s}, or it has the name of another one. Put the right one back, or restore all files of the database from one backup.", .{ path, &suffix, path }),
         error.PartitionNewer => log.err("The file {s}{s} is newer than {s}: one of them was restored alone. Restore all files of the database from one backup.", .{ path, &suffix, path }),
         error.IntegrityCheckFailed, error.CorruptRecord, error.CorruptIndex, error.Corrupted, error.SchemaNotInitialized => log.err("The file {s}{s} is damaged. Restore all files of the database from one backup.", .{ path, &suffix }),
+        error.LockFileIsLink => log.err("The lock file {s}{s}-lck is a link, which root does not follow. Find out who made it, then delete the link while the tracker is stopped.", .{ path, &suffix }),
         else => log.err("Cannot use {s}{s}, a file of the database: {s}.", .{ path, &suffix, reasonFor(err) }),
     }
 }

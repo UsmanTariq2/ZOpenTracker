@@ -70,6 +70,9 @@ pub threadlocal var problem: ?u8 = null;
 
 pub const Access = struct {
     read_only: bool = false,
+    /// With `read_only`: nobody else has them open, and nobody can meanwhile.
+    /// libmdbx reads a file on a network drive only so.
+    exclusive: bool = false,
     /// Null keeps the bounds that the files have.
     maximum_size_gib: ?u32 = null,
 };
@@ -114,7 +117,7 @@ pub const Set = struct {
             errdefer problem = number;
             const name = try std.mem.concat(allocator, u8, &.{ base, &suffix(number) });
             defer allocator.free(name);
-            file.* = Store.openPartition(allocator, name, access.read_only, access.maximum_size_gib) catch |err|
+            file.* = Store.openPartition(allocator, name, if (!access.read_only) .write else if (access.exclusive) .exclusive_read else .read, access.maximum_size_gib) catch |err|
                 return if (err == error.DatabaseNotFound) error.PartitionMissing else err;
             opened += 1;
             // No two files ever give the same number to a row.

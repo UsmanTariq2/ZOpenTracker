@@ -116,7 +116,7 @@ pub fn check(
     );
     defer store.close();
     try store.integrityCheck(allocator);
-    try checkPartitions(io, allocator, database_path);
+    try checkPartitions(io, allocator, &store, database_path, .{ .read_only = true });
     return store.schemaVersion(allocator);
 }
 
@@ -140,7 +140,7 @@ pub fn migrate(
     );
     defer store.close();
     try store.integrityCheck(allocator);
-    try checkPartitions(io, allocator, database_path);
+    try checkPartitions(io, allocator, &store, database_path, .{ .read_only = true });
     return store.schemaVersion(allocator);
 }
 
@@ -292,15 +292,21 @@ pub fn syncDirectory(io: std.Io, path: []const u8) void {
 
 pub fn verifyBackup(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
     try control_store.ControlStore.verifyBackup(allocator, path);
-    try checkPartitions(io, allocator, path);
+    var store = try control_store.Store.openSource(allocator, path);
+    defer store.close();
+    try checkPartitions(io, allocator, &store, path, .{ .read_only = true, .exclusive = true });
 }
 
-fn checkPartitions(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
-    var store = try control_store.Store.open(allocator, path, true);
-    defer store.close();
-    var set = try partitions.Set.open(io, allocator, &store, path, .{ .read_only = true });
+fn checkPartitions(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    store: *control_store.Store,
+    path: []const u8,
+    access: partitions.Access,
+) !void {
+    var set = try partitions.Set.open(io, allocator, store, path, access);
     defer set.close();
-    try set.check(&store);
+    try set.check(store);
 }
 
 const tls_config =
