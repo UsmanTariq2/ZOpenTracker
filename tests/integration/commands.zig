@@ -36,6 +36,8 @@ const Site = struct {
     const config_file = "tracker-data/zopentracker.json";
     const database = "tracker-data/zopentracker.db";
     const token_file = "tracker-data/reset-admin.token";
+    /// The same as the program prints it, which joins the parts itself.
+    const shown_token_file = "tracker-data" ++ std.fs.path.sep_str ++ "reset-admin.token";
 
     fn init(h: *Harness) !Site {
         const token = try h.bootstrap(h.path("tracker-data"), "admin");
@@ -237,7 +239,7 @@ test "commands: reset-admin needs a stopped tracker and changes one administrato
     try h.deleteFile(token_path);
 
     const reset = try command(h, &.{ "reset-admin", "bob" });
-    try expect(reset, 0, &.{ "The administrator bob has a new token", Site.token_file, "enabled again", "no longer work (1 revoked)" });
+    try expect(reset, 0, &.{ "The administrator bob has a new token", Site.shown_token_file, "enabled again", "no longer work (1 revoked)" });
     const token = try h.readFile(token_path);
     try t.check(token.len == 64, "the token file has {d} bytes", .{token.len});
     try t.expectNotContains(reset.output, token);
