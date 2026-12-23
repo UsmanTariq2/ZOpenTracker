@@ -166,7 +166,8 @@ big-endian space id:
 | Key | Value |
 | --- | --- |
 | `00 00 'm'` | Magic bytes identifying a ZOpenTracker store |
-| `00 00 'v'` | Format version, u32 little-endian (currently 1) |
+| `00 00 'v'` | Format version, u32 little-endian (currently 2) |
+| `00 00 'u'` | What the upgrade made this file from, and whether it is complete |
 | `00 00 'c'` | Creation time, i64 little-endian |
 | `space ++ 00 ++ pk` | A row |
 | `space ++ (i+1) ++ index fields [++ pk]` | Secondary index `i`; the value is the encoded primary key |
@@ -334,19 +335,43 @@ default mode.
 
 ## Format versions and migration
 
-The format record is a u32 (currently `1`). On open:
+The format record is a u32 (currently `2`). On open:
 
 | Stored format | Read-only open | Writable open |
 | --- | --- | --- |
 | No magic | `SchemaNotInitialized` | `SchemaNotInitialized` (`database migrate` completes an empty file only) |
-| Older than current | `SchemaUpgradeRequired` | Upgraded in one write transaction, then opened |
+| Older than current | `SchemaUpgradeRequired` | `SchemaUpgradeRequired`, before anything is written to the file |
 | Current | Opened | Opened |
 | Newer than current | `SchemaTooNew` | `SchemaTooNew` (fail closed) |
 
-The upgrade hook is `upgrade(tx, from)` in
-[`store.zig`](../src/storage/store.zig). It runs each `from → from + 1` step in
-order inside one transaction, then writes the new format number. A crash
-during an upgrade leaves the old format intact.
+[`upgrade.zig`](../src/storage/upgrade.zig) converts format 1, that of 0.3,
+before the tracker opens the database. It reads the old rows with
+[`format1.zig`](../src/storage/format1.zig) and never writes to the old file:
+
+1. Open the old file with `MDBX_EXCLUSIVE | MDBX_RDONLY`. Nobody else can open it
+   meanwhile, and libmdbx writes nothing to it.
+2. Count every row that will be converted, and ask for the space of the new
+   records plus a quarter and 32 MiB. In tests that was 1.4 to 2.3 times of what
+   the new file took.
+3. Build `zopentracker.db.upgrade` without syncing, in transactions of about 50,000
+   rows. The sessions of a user, torrent and peer fingerprint become one client
+   with its nine newest announce keys. Totals are copied. Seeding time without
+   points goes to the bonus lists.
+4. Sync it, read every record and index entry back, and compare all totals of users
+   and of torrents with the old file.
+5. Mark it complete, with the transaction number, creation time and size of the
+   old file, and sync again.
+6. Rename the old file to `zopentracker.db.format1`, check that it is still the same,
+   then rename the new one to `zopentracker.db`.
+
+| Interrupted | At the next start |
+| --- | --- |
+| Before 5 is on the drive | The new file has no complete mark. It is deleted and built again |
+| Between 5 and 6 | If the old file is still the one in the mark, only 6 is left. Otherwise the new one is built again |
+| Between the two renames | The old name is missing, the other two files are there: the last rename follows |
+
+A file with one of these names that no upgrade made is never touched. Every start
+that must not convert, such as that of a command, refuses the old format.
 
 Rules for changing the format:
 

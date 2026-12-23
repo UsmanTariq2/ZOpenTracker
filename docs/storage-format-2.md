@@ -176,37 +176,9 @@ not a setting. Deletion runs in short steps, like history pruning today.
 
 ## Upgrade
 
-At the first start, or with `database migrate`:
-
-1. Check free space. libmdbx estimates the number of entries per table without
-   reading them; the check asks for that size plus a quarter. If it doesn't fit,
-   the tracker stops, says how much is missing and changes nothing.
-2. Hold the writer lock of the old file, so that nothing else changes it.
-3. Build `zopentracker.db.upgrade`. Accounts and policies are copied. The sessions
-   of one user, torrent and peer fingerprint become one client record: the nine
-   most recent announce keys with their run numbers. Totals are copied, not
-   recomputed. Uncredited seeding rows go into the bonus lists. History stays in
-   the old file.
-4. Compare totals per user, and the number of accounts, torrents, completions,
-   adjustments and held credits, with the old file.
-5. Mark the new file complete, together with the state number of the old file.
-6. Rename the old file to `zopentracker.db.format1`, then the new one to
-   `zopentracker.db`.
-
-The log shows the step, percent and remaining time every 5 seconds.
-
-| Interrupted | At the next start |
-| --- | --- |
-| Before 5 | Deletes the unfinished file, which carries our mark, and starts again |
-| Between 5 and 6 | Checks that the old file is unchanged, then renames; otherwise builds again |
-| Between the two renames | Finds the new file complete and the old one renamed, and finishes |
-
-**The old file is never deleted.** The log and the guide say when it can go.
-
-**Going back** means stopping the tracker and renaming the old file back. Lost is
-everything since the upgrade: credit, completions and bonus, but also new users,
-passkeys, bans and settings. Clients that are still running recover part of their
-bytes, because they report running totals.
+Built. See [format versions and migration](storage.md#format-versions-and-migration), and
+for administrators [upgrade](administrator-guide.md#upgrade) and
+[going back](administrator-guide.md#going-back-to-031-or-032).
 
 ## Read-ahead
 
@@ -257,5 +229,5 @@ session announces many times per commit, which real clients don't.
   forgets the completion after nine keys, the new record doesn't.
 - **`kill -9`** during writes, 8 times: user totals matched the per-torrent totals each
   time.
-- **Not measured:** the upgrade, a power cut, other drives and file systems, and the
+- **Not measured:** a power cut, other drives and file systems, and the
   effect of the small session index.
