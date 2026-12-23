@@ -124,7 +124,9 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   had no request for that long.
 - Memory no longer keeps growing with the number of requests. HTTPS requests to
   the static Linux builds added the most, up to 18 KiB each, and refused HTTP/3
-  requests with large headers about 14 KiB. Embedded hosts are unchanged.
+  requests with large headers about 14 KiB. This also applies to embedded hosts,
+  except that Mbed TLS keeps using libc there unless the host calls
+  `zt_use_own_tls_memory()`.
 - A seeding policy with an extreme `deadline_seconds` or `completion_grace_seconds`
   stopped the accounting of everyone who completed the torrent, and a ratio policy with
   an extreme `restriction_seconds` stopped the ratio rules for all users. Both are now at

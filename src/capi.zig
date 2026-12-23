@@ -63,6 +63,12 @@ export fn zt_version() [*:0]const u8 {
     return zt.version.c_string.ptr;
 }
 
+/// Lets Mbed TLS use the library's allocator instead of libc, for the whole
+/// process. Only before anything in the process has used Mbed TLS.
+export fn zt_use_own_tls_memory() void {
+    zt.tls.useOwnMemory();
+}
+
 /// Creates `data_dir` with an embedded configuration and writes the
 /// one-time administrator token (64 hex characters plus NUL) to `token_out`.
 export fn zt_initialize(

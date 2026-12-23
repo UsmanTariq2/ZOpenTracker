@@ -14,7 +14,7 @@ pub const is_openssl = @import("transport_options").tls_openssl;
 pub const tls12_available = c.tls12_available;
 
 /// Lets Mbed TLS take its memory from the program's own allocator. Call it
-/// before anything else here. OpenSSL keeps using libc, where it is no
+/// before anything else in the process uses Mbed TLS. OpenSSL keeps using libc, where it is no
 /// problem: only the libc of static musl builds never finds all free memory.
 pub fn useOwnMemory() void {
     if (comptime !is_openssl) c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free);

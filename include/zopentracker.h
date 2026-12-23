@@ -45,6 +45,12 @@ enum zt_status {
     ZT_ERROR_SERVICE = -6
 };
 
+/* Optional. Lets Mbed TLS take its memory from the library's allocator, not
+ * from libc, in the whole process. Call it first of all, and only if nothing
+ * in the process has used Mbed TLS yet. Useful in static musl programs, whose
+ * libc lets memory grow with each TLS connection. No effect with OpenSSL. */
+void zt_use_own_tls_memory(void);
+
 /* Creates a new, empty data_dir: durable store, first administrator and a
  * zopentracker.json serving a loopback plaintext tracker on tracker_port
  * (TCP and UDP, nonzero) with no management listener. Writes the one-time administrator token

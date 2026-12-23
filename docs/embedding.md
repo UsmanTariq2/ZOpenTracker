@@ -71,9 +71,15 @@ Contract:
   serves until `stop` or an authenticated `POST shutdown`. It installs no
   signal handlers. Run it on a host-owned thread or `io.concurrent` task.
 - The allocator given to `run` holds the configuration only. The service
-  itself uses `std.heap.smp_allocator`, also behind the C ABI. The allocator of
-  the standalone program ([src/heap.zig](../src/heap.zig)) is not used in a host,
-  and Mbed TLS takes its memory from libc there.
+  itself uses the one in [src/heap.zig](../src/heap.zig), as the standalone
+  program does and as everything behind the C ABI does. What you allocate stays
+  with your allocator.
+- Mbed TLS keeps using libc. Its allocator functions are global to the process,
+  and the host may have used it already. In a static musl program the memory of
+  libc grows with each TLS connection; to avoid that, call
+  `zt.tls.useOwnMemory()` (`zt_use_own_tls_memory()` in C) before anything in the
+  process uses Mbed TLS. Later it is not safe: memory from one allocator would
+  go back to the other. With OpenSSL the call has no effect.
 - `Host.manage` runs one request through the same authenticated dispatcher
   as the network listeners: bearer token, idempotency, validation, audit and
   publication are identical, only the socket is missing. Any thread may call
@@ -86,8 +92,8 @@ Contract:
 
 `include/zopentracker.h` exposes the same contract: `zt_initialize`,
 `zt_host_create`, `zt_host_run` (blocking), `zt_host_wait_ready`,
-`zt_host_manage`, `zt_host_stop` and `zt_host_destroy`, plus
-`zt_version()` and the `ZT_VERSION_*` macros (compatibility rules in
+`zt_host_manage`, `zt_host_stop`, `zt_host_destroy` and
+`zt_use_own_tls_memory`, plus `zt_version()` and the `ZT_VERSION_*` macros (compatibility rules in
 [Releasing](releasing.md#embedded-library-api-and-abi-policy)). Link
 `libzopentracker.a` with libc and pthread (on Windows also `ws2_32`,
 `bcrypt` and `advapi32`). The C ABI is implemented in Zig
