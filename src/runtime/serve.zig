@@ -70,10 +70,12 @@ pub fn serveWith(
 
     var tokens = try loadConnectionTokens(io, allocator, config);
     defer tokens.deinit();
-    var control_store = zt.control_store.ControlStore.open(
+    try @import("database_upgrade.zig").run(io, allocator, config.data.database_file);
+    var control_store = zt.control_store.ControlStore.openWithLimit(
         allocator,
         config.data.database_file,
         false,
+        config.data.maximum_size_gib,
     ) catch |err| return fileError("database", config.data.database_file, err);
     defer control_store.close();
     var snapshot = try zt.control_cache.Snapshot.build(
@@ -155,7 +157,6 @@ pub fn serveWith(
                 io,
                 allocator,
                 config.data.database_file,
-                config.announceWorkerCount(),
                 .{
                     .history_key_file = config.accounting.history_key_file,
                     .queue_capacity = config.accounting.queue_capacity,
@@ -171,6 +172,8 @@ pub fn serveWith(
         else
             null;
     defer if (accounting_pipeline) |*pipeline| pipeline.deinit();
+    if (accounting_pipeline != null and config.accounting.commit_interval_milliseconds < 1000)
+        log.info("Private accounting is saved every {d} ms. With accounting.commit_interval_milliseconds at 5000 the drive writes far less, and the tracker can account for many more announces. A crash or power cut then loses up to 5 seconds.", .{config.accounting.commit_interval_milliseconds});
     const announce_worker_count = config.announceWorkerCount();
     if (config.reachability.enabled)
         config.reachability.workers = @intCast(@min(

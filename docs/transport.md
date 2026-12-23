@@ -192,6 +192,12 @@ connection or reach announce handling.
 * Each connection may open 100 concurrent request streams. The QPACK dynamic
   table is 4 KiB in each direction, with at most 16 blocked streams.
 
+### Known limits
+
+* In rare cases, OpenSSL's QUIC stack can leave a single HTTP/3 connection
+  without further answers; other connections are not affected, and the client
+  can open a new one.
+
 ### Alt-Svc and fallback
 
 * HTTPS responses on the tracker port carry

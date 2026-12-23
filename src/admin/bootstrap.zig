@@ -90,6 +90,8 @@ pub fn initialize(
         .data = if (options.embedded) embedded_text else if (options.lan) lan_config else if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
         .flags = .{ .exclusive = true },
     });
+    // The files themselves are on the drive, but not yet their names.
+    syncDirectory(io, database_path);
     return .{
         .admin_id = admin_id,
         .credential = generated,
@@ -116,6 +118,7 @@ pub fn check(
 }
 
 pub fn migrate(
+    io: std.Io,
     allocator: std.mem.Allocator,
     data_dir: []const u8,
 ) !i64 {
@@ -124,8 +127,9 @@ pub fn migrate(
         &.{ data_dir, "zopentracker.db" },
     );
     defer allocator.free(database_path);
-    // Writable opens migrate on open; `migrate` additionally completes an
-    // initialization that crashed before its first commit (docs/storage.md).
+    _ = try control_store.upgrade.run(io, allocator, database_path, .{});
+    // Also completes an initialization that crashed before its first commit
+    // (docs/storage.md).
     var store = try control_store.ControlStore.migrate(
         allocator,
         database_path,
@@ -227,9 +231,9 @@ const tls_config =
     \\  "accounting": {
     \\    "enabled": true,
     \\    "history_key_file": "accounting-history.key",
-    \\    "queue_capacity": 4096,
+    \\    "queue_capacity": 16384,
     \\    "maximum_batch": 4096,
-    \\    "commit_interval_milliseconds": 100,
+    \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
     \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,
@@ -277,9 +281,9 @@ const plaintext_config =
     \\  "accounting": {
     \\    "enabled": true,
     \\    "history_key_file": "accounting-history.key",
-    \\    "queue_capacity": 4096,
+    \\    "queue_capacity": 16384,
     \\    "maximum_batch": 4096,
-    \\    "commit_interval_milliseconds": 100,
+    \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
     \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,

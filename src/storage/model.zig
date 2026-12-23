@@ -324,7 +324,6 @@ pub const BonusPolicy = struct {
     automatic_redemption_threshold_micropoints: ?i64 = null,
     automatic_redemption_micropoints: ?i64 = null,
     automatic_upload_credit_bytes: ?i64 = null,
-    accrue_after_ledger_id: i64 = 0,
     generation: i64 = 0,
     updated_at: i64,
     updated_by: ?i64 = null,
@@ -341,7 +340,7 @@ pub const BonusPolicy = struct {
         const all_set = a != null and b != null and c != null;
         if (!all_null and !all_set) return error.ConstraintViolation;
         if (all_set and (a.? <= 0 or b.? <= 0 or c.? <= 0)) return error.ConstraintViolation;
-        try nonNegative(.{ row.accrue_after_ledger_id, row.generation });
+        try nonNegative(.{row.generation});
     }
 };
 
@@ -442,6 +441,9 @@ pub const UserTotals = struct {
     snatches: i64 = 0,
     bonus_micropoints: i64 = 0,
     updated_at: i64,
+    /// A total once was as large as it can be, and what came on top is lost.
+    /// Only absurd counters do that. The sum of the torrents then differs.
+    reached_maximum: bool = false,
     pub fn validate(row: UserTotals) !void {
         try nonNegative(.{
             row.raw_uploaded,       row.raw_downloaded, row.credited_uploaded,
@@ -450,9 +452,26 @@ pub const UserTotals = struct {
     }
 };
 
+/// Everything about one user on one torrent lies side by side in the file: the
+/// totals, then the clients, then the completions.
+const pair_space: u16 = 50;
+
+pub const SeedingSpan = struct { start: u64, seconds: u64 };
+
+/// Progress of the seeding bonus. It counts only under the bonus policy with
+/// this generation.
+pub const BonusProgress = struct {
+    generation: i64 = 0,
+    eligible_seed_seconds: i64 = 0,
+    pending_numerator: i64 = 0,
+    remainder_numerator: i64 = 0,
+    qualified: bool = false,
+};
+
 pub const UserTorrentTotals = struct {
-    pub const space: u16 = 15;
+    pub const space: u16 = pair_space;
     pub const primary_key = .{ "user_id", "torrent_id" };
+    pub const cluster = .{ .fields = 2, .tag = 1 };
     pub const indexes = .{.{ .fields = .{"torrent_id"} }};
     user_id: i64,
     torrent_id: i64,
@@ -463,68 +482,128 @@ pub const UserTorrentTotals = struct {
     seed_seconds: i64 = 0,
     snatches: i64 = 0,
     last_activity_at: i64,
+    /// The highest number a completion of this user and torrent has had.
+    last_completion: i64 = 0,
+    /// When the user was already seeding, in the monotonic time of one run of
+    /// the tracker, so that several clients are not credited for the same time.
+    seeding_epoch: u64 = 0,
+    seeding: []const SeedingSpan = &.{},
+    bonus: BonusProgress = .{},
     pub fn validate(row: UserTorrentTotals) !void {
         try nonNegative(.{
-            row.raw_uploaded,       row.raw_downloaded, row.credited_uploaded,
-            row.charged_downloaded, row.seed_seconds,   row.snatches,
+            row.raw_uploaded,       row.raw_downloaded,  row.credited_uploaded,
+            row.charged_downloaded, row.seed_seconds,    row.snatches,
+            row.last_activity_at,   row.last_completion,
         });
+        try nonNegative(.{ row.bonus.eligible_seed_seconds, row.bonus.pending_numerator });
+        try between(row.bonus.remainder_numerator, 0, 3599);
+        for (row.seeding) |span| if (span.seconds == 0 or
+            span.seconds > std.math.maxInt(i64) or span.start > std.math.maxInt(i64))
+            return error.ConstraintViolation;
     }
 };
 
-pub const AccountingSession = struct {
-    pub const space: u16 = 16;
-    pub const primary_key = .{"id"};
+/// What one announce key of a client last reported. The accounting rules read
+/// it; see `accounting/reducer.zig`.
+pub const ClientKey = struct {
+    announce_key: u32,
+    first_seen_at: i64,
+    last_seen_at: i64,
+    process_epoch: u64,
+    session_incarnation: u64,
+    last_sequence: u64,
+    /// The client run this key belongs to.
+    counter_epoch: u64,
+    last_uploaded: u64,
+    last_downloaded: u64,
+    last_left: u64,
+    last_monotonic_seconds: u64,
+    epoch_downloaded: u64,
+    completed_in_epoch: bool,
+    stopped: bool,
+};
+
+/// An announce key the record no longer describes, for the key-change check.
+pub const FormerKey = struct { announce_key: u32, last_seen_at: i64 };
+
+/// One client: a user's peer fingerprint on a torrent. `id` is the session
+/// number in the API.
+pub const Client = struct {
+    /// The rules look at a key and the eight most recent others.
+    pub const maximum_keys = 9;
+    pub const space: u16 = pair_space;
+    pub const primary_key = .{ "user_id", "torrent_id", "peer_fingerprint" };
+    pub const cluster = .{ .fields = 2, .tag = 2 };
     pub const auto_id = true;
-    pub const indexes = .{
-        .{ .fields = .{"private_session_tag"}, .unique = true },
-        .{ .fields = .{ "user_id", "torrent_id", "state" } },
-        .{ .fields = .{ "user_id", "torrent_id", "peer_fingerprint", "last_seen_at", "announce_key" } },
-        .{ .fields = .{ "torrent_id", "state" } },
-    };
+    pub const indexes = .{.{ .fields = .{"id"}, .unique = true }};
     id: i64 = 0,
-    process_epoch: i64,
-    private_session_tag: [16]u8,
     user_id: i64,
     torrent_id: i64,
     peer_fingerprint: [16]u8,
-    announce_key: i64,
-    counter_epoch: i64 = 0,
-    last_sequence: i64 = 0,
-    last_uploaded: i64 = 0,
-    last_downloaded: i64 = 0,
-    last_left: i64 = 0,
-    first_seen_at: i64,
-    last_seen_at: i64,
-    stopped_at: ?i64 = null,
-    state: SessionState,
-    anomaly_score: i64 = 0,
-    session_incarnation: i64 = 1,
-    last_monotonic_seconds: i64 = 0,
-    completed_in_epoch: bool = false,
-    epoch_downloaded: i64 = 0,
-    pub fn validate(row: AccountingSession) !void {
-        try nonNegative(.{
-            row.process_epoch,    row.counter_epoch,          row.last_sequence,
-            row.last_uploaded,    row.last_downloaded,        row.last_left,
-            row.epoch_downloaded, row.last_monotonic_seconds,
-        });
-        try between(row.announce_key, 0, 4_294_967_295);
-        if (row.session_incarnation <= 0) return error.ConstraintViolation;
+    /// Number of the newest completion, which this client's seeding counts for.
+    completion: i64 = 0,
+    keys: []const ClientKey,
+    former_keys: []const FormerKey = &.{},
+    /// When it last announced, in seconds that the tracker has run (see
+    /// `accounting/writer.zig`). A wrong clock does not change its age.
+    seen_running: i64 = 0,
+    pub fn validate(row: Client) !void {
+        if (row.keys.len == 0 or row.keys.len > maximum_keys or row.completion < 0 or row.seen_running < 0)
+            return error.ConstraintViolation;
+        for (row.keys) |key| {
+            try nonNegative(.{ key.first_seen_at, key.last_seen_at });
+            if (key.session_incarnation == 0) return error.ConstraintViolation;
+            for ([_]u64{
+                key.process_epoch, key.session_incarnation, key.last_sequence,
+                key.counter_epoch, key.last_uploaded,       key.last_downloaded,
+                key.last_left,     key.epoch_downloaded,    key.last_monotonic_seconds,
+            }) |value| if (value > std.math.maxInt(i64)) return error.ConstraintViolation;
+        }
+    }
+
+    /// The key that announced last.
+    pub fn latest(row: Client) ClientKey {
+        var result = row.keys[0];
+        for (row.keys[1..]) |key| if (key.last_seen_at > result.last_seen_at or
+            (key.last_seen_at == result.last_seen_at and key.last_sequence > result.last_sequence))
+        {
+            result = key;
+        };
+        return result;
+    }
+
+    pub fn state(row: Client) SessionState {
+        const key = row.latest();
+        if (key.stopped) return .stopped;
+        return if (key.last_left == 0) .seeder else .leecher;
+    }
+
+    pub fn firstSeen(row: Client) i64 {
+        var first = row.keys[0].first_seen_at;
+        for (row.keys[1..]) |key| first = @min(first, key.first_seen_at);
+        return first;
     }
 };
 
+/// A finished download and its seeding obligation.
 pub const Snatch = struct {
-    pub const space: u16 = 17;
-    pub const primary_key = .{"id"};
+    pub const space: u16 = pair_space;
+    pub const primary_key = .{ "user_id", "torrent_id", "number" };
+    pub const cluster = .{ .fields = 2, .tag = 3 };
     pub const auto_id = true;
     pub const indexes = .{
-        .{ .fields = .{ "session_id", "completed_at" }, .unique = true },
-        .{ .fields = .{ "user_id", "torrent_id" } },
-        .{ .fields = .{ "obligation_state", "id" } },
+        .{ .fields = .{"id"}, .unique = true },
+        .{ .fields = .{"obligation_state"} },
     };
+    /// Only the undecided ones are ever looked for.
+    pub fn indexFilter(comptime i: usize, row: Snatch) bool {
+        return i == 0 or row.obligation_state == .open or row.obligation_state == .missed;
+    }
     id: i64 = 0,
     user_id: i64,
     torrent_id: i64,
+    /// Counts up for each user and torrent.
+    number: i64,
     session_id: i64,
     completed_at: i64,
     downloaded_in_epoch: i64,
@@ -537,6 +616,7 @@ pub const Snatch = struct {
     policy_generation: i64 = 0,
     allowed_active_violations: i64 = 0,
     pub fn validate(row: Snatch) !void {
+        if (row.number <= 0) return error.ConstraintViolation;
         try nonNegative(.{
             row.downloaded_in_epoch, row.seed_seconds,      row.required_seed_seconds,
             row.required_ratio_bp,   row.policy_generation, row.allowed_active_violations,
@@ -544,52 +624,62 @@ pub const Snatch = struct {
     }
 };
 
-pub const LedgerEntry = struct {
-    pub const space: u16 = 18;
-    pub const primary_key = .{"id"};
-    pub const auto_id = true;
-    pub const indexes = .{
-        .{ .fields = .{"source_observation_id"}, .unique = true },
-        .{ .fields = .{ "user_id", "committed_at" } },
-        .{ .fields = .{ "user_id", "observed_at", "torrent_id" } },
-        .{ .fields = .{ "user_id", "torrent_id" } },
-    };
-    pub fn indexFilter(comptime i: usize, row: LedgerEntry) bool {
-        return if (i == 2) row.seed_seconds_delta > 0 else true;
-    }
-    id: i64 = 0,
-    observed_at: i64,
-    committed_at: i64,
+/// A network address a passkey was used from, as a fingerprint.
+pub const SourceAddress = struct {
+    pub const space: u16 = 51;
+    pub const primary_key = .{ "user_id", "credential_id", "address_fingerprint" };
+    pub const compact_key = true;
     user_id: i64,
+    credential_id: i64,
+    address_fingerprint: [16]u8,
+    family: u8,
+    first_seen_at: i64,
+    last_seen_at: i64,
+    pub fn validate(row: SourceAddress) !void {
+        if (row.family != 4 and row.family != 6) return error.ConstraintViolation;
+        try nonNegative(.{ row.first_seen_at, row.last_seen_at });
+    }
+};
+
+pub const SeedingInterval = struct {
     torrent_id: i64,
-    session_id: ?i64,
-    kind: []const u8,
-    raw_upload_delta: i64 = 0,
-    raw_download_delta: i64 = 0,
-    credited_upload_delta: i64 = 0,
-    charged_download_delta: i64 = 0,
-    seed_seconds_delta: i64 = 0,
-    source_observation_id: [16]u8,
+    /// Its end, in wall time.
+    ended_at: i64,
+    seconds: i64,
+};
+
+/// Credited seeding that waits for its bonus, in the order it arrived: one list
+/// per user and half hour, in parts so that adding to a long one stays cheap.
+/// Only used while a bonus policy is on, and deleted when settled.
+pub const SeedingList = struct {
+    pub const period_seconds: i64 = 1800;
+    pub const space: u16 = 52;
+    pub const primary_key = .{ "period", "user_id", "part" };
+    pub const compact_key = true;
+    period: i64,
+    user_id: i64,
+    part: i64,
+    /// Generation of the bonus policy when the intervals were stored. Those of
+    /// an earlier policy earn nothing, but still compete.
     policy_generation: i64,
-    detail_code: ?[]const u8 = null,
-    pub fn validate(row: LedgerEntry) !void {
-        try nonNegative(.{
-            row.raw_upload_delta,       row.raw_download_delta, row.credited_upload_delta,
-            row.charged_download_delta, row.seed_seconds_delta, row.policy_generation,
-        });
+    intervals: []const SeedingInterval,
+    pub fn validate(row: SeedingList) !void {
+        if (row.intervals.len == 0) return error.ConstraintViolation;
+        for (row.intervals) |interval| if (interval.seconds <= 0 or interval.ended_at < 0 or
+            interval.torrent_id <= 0) return error.ConstraintViolation;
     }
 };
 
 pub const BonusLedgerEntry = struct {
-    pub const space: u16 = 19;
+    pub const space: u16 = 53;
     pub const primary_key = .{"id"};
     pub const auto_id = true;
     pub const indexes = .{
-        .{ .fields = .{ "source_ledger_id", "kind" }, .unique = true },
+        .{ .fields = .{ "user_id", "accrual_day" }, .unique = true },
         .{ .fields = .{ "user_id", "occurred_at" } },
     };
     pub fn indexFilter(comptime i: usize, row: BonusLedgerEntry) bool {
-        return if (i == 0) row.source_ledger_id != null else true;
+        return i != 0 or row.accrual_day != null;
     }
     id: i64 = 0,
     user_id: i64,
@@ -599,7 +689,8 @@ pub const BonusLedgerEntry = struct {
     upload_credit_delta: i64 = 0,
     admin_id: ?i64 = null,
     reason: ?[]const u8 = null,
-    source_ledger_id: ?i64 = null,
+    /// Automatic points of one user and day share an entry. Days since 1970.
+    accrual_day: ?i64 = null,
 };
 
 pub const ManualAdjustment = struct {
@@ -620,21 +711,6 @@ pub const ManualAdjustment = struct {
     }
 };
 
-pub const SeedCoverageInterval = struct {
-    pub const space: u16 = 28;
-    pub const primary_key = .{ "process_epoch", "user_id", "torrent_id", "start_monotonic_seconds", "end_monotonic_seconds" };
-    process_epoch: i64,
-    user_id: i64,
-    torrent_id: i64,
-    start_monotonic_seconds: i64,
-    end_monotonic_seconds: i64,
-    pub fn validate(row: SeedCoverageInterval) !void {
-        if (row.process_epoch <= 0 or row.start_monotonic_seconds < 0 or
-            row.end_monotonic_seconds <= row.start_monotonic_seconds)
-            return error.ConstraintViolation;
-    }
-};
-
 pub const AccountingIncident = struct {
     pub const space: u16 = 29;
     pub const primary_key = .{"kind"};
@@ -649,40 +725,6 @@ pub const AccountingIncident = struct {
     resolved_by: ?i64 = null,
     pub fn validate(row: AccountingIncident) !void {
         if (row.count <= 0) return error.ConstraintViolation;
-    }
-};
-
-pub const BonusAccrualState = struct {
-    pub const space: u16 = 31;
-    pub const primary_key = .{ "user_id", "torrent_id" };
-    user_id: i64,
-    torrent_id: i64,
-    eligible_seed_seconds: i64 = 0,
-    pending_numerator: i64 = 0,
-    remainder_numerator: i64 = 0,
-    qualified: bool = false,
-    updated_at: i64,
-    pub fn validate(row: BonusAccrualState) !void {
-        try nonNegative(.{ row.eligible_seed_seconds, row.pending_numerator });
-        try between(row.remainder_numerator, 0, 3599);
-    }
-};
-
-pub const BonusAccrualSource = struct {
-    pub const space: u16 = 32;
-    pub const primary_key = .{"source_ledger_id"};
-    pub const indexes = .{.{ .fields = .{ "user_id", "torrent_id", "source_ledger_id" } }};
-    source_ledger_id: i64,
-    user_id: i64,
-    torrent_id: i64,
-    source_seed_seconds: i64,
-    eligible: bool,
-    micropoints_awarded: i64 = 0,
-    policy_generation: i64,
-    processed_at: i64,
-    pub fn validate(row: BonusAccrualSource) !void {
-        if (row.source_seed_seconds <= 0) return error.ConstraintViolation;
-        try nonNegative(.{ row.micropoints_awarded, row.policy_generation });
     }
 };
 
@@ -796,30 +838,6 @@ pub const EnforcementActionRow = struct {
     cleared_at: ?i64 = null,
     pub fn validate(row: EnforcementActionRow) !void {
         try nonNegative(.{row.policy_generation});
-    }
-};
-
-pub const IpHistory = struct {
-    pub const space: u16 = 25;
-    pub const primary_key = .{"id"};
-    pub const auto_id = true;
-    pub const indexes = .{
-        .{ .fields = .{ "user_id", "session_id", "family", "address_fingerprint" }, .unique = true },
-        .{ .fields = .{ "credential_id", "last_seen_at", "address_fingerprint" } },
-        .{ .fields = .{ "last_seen_at", "id" } },
-    };
-    id: i64 = 0,
-    user_id: i64,
-    session_id: ?i64 = null,
-    family: i64,
-    prefix: ?[]const u8 = null,
-    address_fingerprint: [16]u8,
-    first_seen_at: i64,
-    last_seen_at: i64,
-    credential_id: ?i64 = null,
-    pub fn validate(row: IpHistory) !void {
-        if (row.family != 4 and row.family != 6) return error.ConstraintViolation;
-        try optionalNonNegative(row.credential_id);
     }
 };
 
@@ -942,23 +960,20 @@ pub const TorrentSeedPolicies = Table(TorrentSeedPolicy);
 pub const UserLimitOverrides = Table(UserLimitOverride);
 pub const UserTotalsTable = Table(UserTotals);
 pub const UserTorrentTotalsTable = Table(UserTorrentTotals);
-pub const Sessions = Table(AccountingSession);
+pub const Clients = Table(Client);
 pub const Snatches = Table(Snatch);
-pub const Ledger = Table(LedgerEntry);
 pub const BonusLedger = Table(BonusLedgerEntry);
 pub const ManualAdjustments = Table(ManualAdjustment);
 pub const Bans = Table(Ban);
 pub const ClientRules = Table(ClientRule);
 pub const Anomalies = Table(Anomaly);
 pub const EnforcementActions = Table(EnforcementActionRow);
-pub const IpHistoryTable = Table(IpHistory);
+pub const SourceAddresses = Table(SourceAddress);
+pub const SeedingLists = Table(SeedingList);
 pub const Audit = Table(AuditEntry);
 pub const Idempotency = Table(IdempotencyResult);
-pub const SeedCoverage = Table(SeedCoverageInterval);
 pub const Incidents = Table(AccountingIncident);
 pub const BonusPolicies = Table(BonusPolicy);
-pub const BonusAccrualStates = Table(BonusAccrualState);
-pub const BonusAccrualSources = Table(BonusAccrualSource);
 pub const LimitPolicies = Table(LimitPolicy);
 pub const AnomalyPolicies = Table(AnomalyPolicy);
 pub const EvidenceEvents = Table(EvidenceEvent);
@@ -970,38 +985,41 @@ pub const HeuristicResponses = Table(HeuristicResponse);
 pub const HeldCredits = Table(HeldCredit);
 
 pub const all_tables = .{
-    Settings,           Admins,             AdminTokens,            Users,
-    Credentials,        Groups,             UserGroups,             Torrents,
-    TorrentGroups,      RatioPolicies,      SeedPolicies,           TorrentSeedPolicies,
-    UserLimitOverrides, UserTotalsTable,    UserTorrentTotalsTable, Sessions,
-    Snatches,           Ledger,             BonusLedger,            ManualAdjustments,
-    Bans,               ClientRules,        Anomalies,              EnforcementActions,
-    IpHistoryTable,     Audit,              Idempotency,            SeedCoverage,
-    Incidents,          BonusPolicies,      BonusAccrualStates,     BonusAccrualSources,
-    LimitPolicies,      AnomalyPolicies,    EvidenceEvents,         ResponsePolicies,
-    KindPolicies,       ScoreContributions, UserScores,             HeuristicResponses,
-    HeldCredits,
+    Settings,           Admins,          AdminTokens,            Users,
+    Credentials,        Groups,          UserGroups,             Torrents,
+    TorrentGroups,      RatioPolicies,   SeedPolicies,           TorrentSeedPolicies,
+    UserLimitOverrides, UserTotalsTable, UserTorrentTotalsTable, Clients,
+    Snatches,           BonusLedger,     ManualAdjustments,      Bans,
+    ClientRules,        Anomalies,       EnforcementActions,     SourceAddresses,
+    SeedingLists,       Audit,           Idempotency,            Incidents,
+    BonusPolicies,      LimitPolicies,   AnomalyPolicies,        EvidenceEvents,
+    ResponsePolicies,   KindPolicies,    ScoreContributions,     UserScores,
+    HeuristicResponses, HeldCredits,
 };
 
 comptime {
-    // Space ids must be unique and non-zero (0 is the meta space).
-    var seen: [256]bool = @splat(false);
-    for (all_tables) |T| {
-        if (T.space == 0 or T.space > 255 or seen[T.space])
-            @compileError("duplicate or invalid table space");
-        seen[T.space] = true;
+    // Space ids must be unique and non-zero (0 is the meta space). Tables of a
+    // cluster share one and differ in their tag.
+    @setEvalBranchQuota(10_000);
+    for (all_tables, 0..) |T, i| {
+        if (T.space == 0 or T.space > 255) @compileError("invalid table space");
+        for (all_tables, 0..) |Other, j| {
+            if (i == j or T.space != Other.space) continue;
+            if (T.cluster_fields == 0 or T.cluster_fields != Other.cluster_fields or
+                T.cluster_tag == Other.cluster_tag) @compileError("duplicate table space");
+        }
     }
 }
 
 // ---------------------------------------------------------------- invariants
 
-/// Creates a user together with its `UserTotals` row (the invariant the
-/// SQL schema enforced with an AFTER INSERT trigger).
+/// Creates a user. Its totals appear with the first announce or adjustment.
 pub fn createUser(tx: *table.Tx, user: User) !User {
-    const stored = try Users.insert(tx, user);
-    _ = try UserTotalsTable.insert(tx, .{
-        .user_id = stored.id,
-        .updated_at = stored.created_at,
-    });
-    return stored;
+    return Users.insert(tx, user);
+}
+
+/// The totals of an existing user; all zero before the first announce.
+pub fn userTotals(tx: *table.Tx, user: User) !UserTotals {
+    return try UserTotalsTable.get(tx, .{user.id}) orelse
+        .{ .user_id = user.id, .updated_at = user.created_at };
 }

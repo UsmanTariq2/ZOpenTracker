@@ -10,16 +10,21 @@
 //!   * []const u8:        bytes with 0x00 escaped as 0x00 0xFF, then 0x00 0x00
 //!   * ?T:                0x00 for null (sorts first), else 0x01 then T
 //!
-//! Records use a compact little-endian field-by-field encoding preceded by a
-//! one byte format version. Fields may only be appended; decoding a record
-//! that ends early fills the remaining fields from their declared defaults,
-//! which is how row layouts evolve without rewriting stored data.
+//! `addCompact` writes a length byte and then only the bytes a number needs.
+//! That keeps the order as well, for numbers that are not negative.
+//!
+//! Records are encoded field by field after a one byte format version. Integers
+//! take 7 bits per byte, signed ones in zigzag form. Format 1, whose integers
+//! have full width, is still read. Fields may only be appended; decoding a
+//! record that ends early fills the remaining fields from their declared
+//! defaults, which is how row layouts evolve without rewriting stored data.
 const std = @import("std");
 
-pub const record_format: u8 = 1;
+pub const record_format: u8 = 2;
+const fixed_width_format: u8 = 1;
 pub const max_key_bytes = 1024;
 
-pub const Error = error{ KeyTooLong, CorruptRecord, RecordTooLarge };
+pub const Error = error{ KeyTooLong, InvalidKey, CorruptRecord, RecordTooLarge };
 
 pub const Key = struct {
     buffer: [max_key_bytes]u8 = undefined,
@@ -83,6 +88,26 @@ pub const Key = struct {
         }
     }
 
+    /// Like `add`, with integers in as few bytes as they need.
+    pub fn addCompact(self: *Key, value: anytype) Error!void {
+        switch (@typeInfo(@TypeOf(value))) {
+            .comptime_int => try self.addCompact(@as(i64, value)),
+            .int => {
+                const number = std.math.cast(u64, value) orelse return error.InvalidKey;
+                const width = compactWidth(number);
+                var out: [9]u8 = undefined;
+                std.mem.writeInt(u64, out[1..9], number, .big);
+                out[8 - width] = @intCast(width);
+                try self.put(out[8 - width ..]);
+            },
+            .@"struct" => |info| {
+                if (!info.is_tuple) @compileError("key structs must be tuples");
+                inline for (value) |item| try self.addCompact(item);
+            },
+            else => try self.add(value),
+        }
+    }
+
     fn addBytes(self: *Key, value: []const u8) Error!void {
         for (value) |byte| {
             if (byte == 0) try self.put(&.{ 0, 0xff }) else try self.put(&.{byte});
@@ -90,6 +115,20 @@ pub const Key = struct {
         try self.put(&.{ 0, 0 });
     }
 };
+
+fn compactWidth(value: u64) usize {
+    return @max(1, (64 - @as(usize, @clz(value)) + 7) / 8);
+}
+
+/// The bytes left after the first `count` compact integers of `bytes`.
+pub fn skipCompact(bytes: []const u8, count: usize) ?[]const u8 {
+    var rest = bytes;
+    for (0..count) |_| {
+        if (rest.len == 0 or rest[0] == 0 or rest[0] > 8 or rest.len < 1 + @as(usize, rest[0])) return null;
+        rest = rest[1 + @as(usize, rest[0]) ..];
+    }
+    return rest;
+}
 
 pub fn key(prefix: []const u8, values: anytype) Error!Key {
     var result: Key = .{};
@@ -134,10 +173,19 @@ fn encodeValue(
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {
         .int => |info| {
-            const bytes = @divExact(info.bits, 8);
-            var out: [bytes]u8 = undefined;
-            std.mem.writeInt(T, &out, value, .little);
-            try list.appendSlice(allocator, &out);
+            const wide: u64 = if (info.signedness == .signed) signed: {
+                const number: i64 = value;
+                break :signed @as(u64, @bitCast(number << 1)) ^ @as(u64, @bitCast(number >> 63));
+            } else value;
+            var out: [10]u8 = undefined;
+            var len: usize = 0;
+            var rest = wide;
+            while (rest >= 0x80) : (rest >>= 7) {
+                out[len] = @as(u8, @truncate(rest)) | 0x80;
+                len += 1;
+            }
+            out[len] = @intCast(rest);
+            try list.appendSlice(allocator, out[0 .. len + 1]);
         },
         .bool => try list.append(allocator, @intFromBool(value)),
         .@"enum" => try encodeValue(allocator, list, @backingInt(value)),
@@ -152,13 +200,13 @@ fn encodeValue(
             try list.appendSlice(allocator, &value);
         },
         .pointer => |info| {
-            if (info.size != .slice or info.child != u8)
+            if (info.size != .slice)
                 @compileError("unsupported record pointer " ++ @typeName(T));
-            if (value.len > std.math.maxInt(u32)) return error.RecordTooLarge;
-            var len: [4]u8 = undefined;
-            std.mem.writeInt(u32, &len, @intCast(value.len), .little);
-            try list.appendSlice(allocator, &len);
-            try list.appendSlice(allocator, value);
+            const len = std.math.cast(u32, value.len) orelse return error.RecordTooLarge;
+            try encodeValue(allocator, list, len);
+            if (info.child == u8)
+                try list.appendSlice(allocator, value)
+            else for (value) |item| try encodeValue(allocator, list, item);
         },
         .@"struct" => |info| {
             inline for (info.field_names) |name|
@@ -171,6 +219,29 @@ fn encodeValue(
 const Reader = struct {
     bytes: []const u8,
     index: usize = 0,
+    fixed_width: bool,
+
+    fn int(self: *Reader, comptime T: type) Error!T {
+        const info = @typeInfo(T).int;
+        if (self.fixed_width) {
+            const size = @divExact(info.bits, 8);
+            const raw = try self.take(size);
+            return std.mem.readInt(T, raw[0..size], .little);
+        }
+        var wide: u64 = 0;
+        var shift: u7 = 0;
+        while (true) : (shift += 7) {
+            const byte = (try self.take(1))[0];
+            // The tenth byte has room for one bit.
+            if (shift == 63 and byte > 1) return error.CorruptRecord;
+            wide |= @as(u64, byte & 0x7f) << @intCast(shift);
+            if (byte < 0x80) break;
+        }
+        if (info.signedness == .unsigned)
+            return std.math.cast(T, wide) orelse error.CorruptRecord;
+        const number = @as(i64, @bitCast(wide >> 1)) ^ -@as(i64, @intCast(wide & 1));
+        return std.math.cast(T, number) orelse error.CorruptRecord;
+    }
 
     fn take(self: *Reader, n: usize) Error![]const u8 {
         if (self.bytes.len - self.index < n) return error.CorruptRecord;
@@ -186,8 +257,9 @@ const Reader = struct {
 /// Decodes a record. Byte slices are copied with `allocator` so the result
 /// outlives the memory map page it came from.
 pub fn decode(comptime T: type, allocator: std.mem.Allocator, bytes: []const u8) !T {
-    if (bytes.len == 0 or bytes[0] != record_format) return error.CorruptRecord;
-    var reader: Reader = .{ .bytes = bytes, .index = 1 };
+    if (bytes.len == 0 or (bytes[0] != record_format and bytes[0] != fixed_width_format))
+        return error.CorruptRecord;
+    var reader: Reader = .{ .bytes = bytes, .index = 1, .fixed_width = bytes[0] == fixed_width_format };
     const info = @typeInfo(T).@"struct";
     var result: T = undefined;
     inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
@@ -206,10 +278,7 @@ pub fn decode(comptime T: type, allocator: std.mem.Allocator, bytes: []const u8)
 
 fn decodeValue(comptime T: type, allocator: std.mem.Allocator, reader: *Reader) !T {
     switch (@typeInfo(T)) {
-        .int => |info| {
-            const raw = try reader.take(@divExact(info.bits, 8));
-            return std.mem.readInt(T, raw[0..@divExact(info.bits, 8)], .little);
-        },
+        .int => return reader.int(T),
         .bool => {
             const raw = try reader.take(1);
             return switch (raw[0]) {
@@ -234,11 +303,15 @@ fn decodeValue(comptime T: type, allocator: std.mem.Allocator, reader: *Reader) 
             const raw = try reader.take(info.len);
             return raw[0..info.len].*;
         },
-        .pointer => {
-            const len_raw = try reader.take(4);
-            const len = std.mem.readInt(u32, len_raw[0..4], .little);
-            const raw = try reader.take(len);
-            return try allocator.dupe(u8, raw);
+        .pointer => |info| {
+            const len = try reader.int(u32);
+            // Every item takes at least one byte.
+            if (len > reader.bytes.len - reader.index) return error.CorruptRecord;
+            if (info.child == u8) return try allocator.dupe(u8, try reader.take(len));
+            const items = try allocator.alloc(info.child, len);
+            errdefer allocator.free(items);
+            for (items) |*item| item.* = try decodeValue(info.child, allocator, reader);
+            return items;
         },
         .@"struct" => |info| {
             var result: T = undefined;
@@ -277,4 +350,55 @@ test "records round-trip and grow by appending defaulted fields" {
     try std.testing.expectEqual(@as(?u32, 9), decoded.flag);
     try std.testing.expectEqual(@as(u8, 7), decoded.extra);
     try std.testing.expectError(error.CorruptRecord, decode(V1, arena.allocator(), encoded[0 .. encoded.len - 1]));
+}
+
+test "compact keys keep the order of numbers and can be skipped" {
+    var previous: Key = .{};
+    for ([_]i64{ 0, 1, 255, 256, 65_535, 65_536, 1 << 40, std.math.maxInt(i64) }) |number| {
+        var next: Key = .{};
+        try next.addCompact(.{number});
+        try std.testing.expect(std.mem.order(u8, previous.bytes(), next.bytes()) == .lt);
+        previous = next;
+    }
+    var pair: Key = .{};
+    try pair.addCompact(.{ 7, @as(i64, 70_000) });
+    try pair.raw("rest");
+    try std.testing.expectEqualStrings("rest", skipCompact(pair.bytes(), 2).?);
+    try std.testing.expect(skipCompact(pair.bytes()[0..3], 2) == null);
+    try std.testing.expectError(error.InvalidKey, pair.addCompact(.{@as(i64, -1)}));
+}
+
+test "integers take only the bytes they need, and lists hold records" {
+    const Item = struct { at: i64, seconds: u32 };
+    const Row = struct { number: u64, delta: i64, items: []const Item };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectEqual(@as(usize, 4), (try encode(allocator, Row{ .number = 5, .delta = -3, .items = &.{} })).len);
+    const row: Row = .{
+        .number = std.math.maxInt(u64),
+        .delta = std.math.minInt(i64),
+        .items = &.{ .{ .at = -1, .seconds = 0 }, .{ .at = std.math.maxInt(i64), .seconds = std.math.maxInt(u32) } },
+    };
+    const bytes = try encode(allocator, row);
+    const decoded = try decode(Row, allocator, bytes);
+    try std.testing.expectEqual(row.number, decoded.number);
+    try std.testing.expectEqual(row.delta, decoded.delta);
+    try std.testing.expectEqualSlices(Item, row.items, decoded.items);
+    for (0..bytes.len) |len|
+        try std.testing.expectError(error.CorruptRecord, decode(struct { number: u64, delta: i64, items: []const Item }, allocator, bytes[0..len]));
+    // A length or a number that cannot be true.
+    try std.testing.expectError(error.CorruptRecord, decode(Row, allocator, &.{ 2, 1, 1, 0xff, 0xff, 0xff, 0xff, 0x0f }));
+    try std.testing.expectError(error.CorruptRecord, decode(Row, allocator, &.{ 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2 }));
+}
+
+test "records with full-width integers are still read" {
+    const Row = struct { id: i64, name: []const u8, small: ?u32 };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const old = [_]u8{ 1, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 'h', 'i', 1, 9, 0, 0, 0 };
+    const row = try decode(Row, arena.allocator(), &old);
+    try std.testing.expectEqual(@as(i64, -2), row.id);
+    try std.testing.expectEqualStrings("hi", row.name);
+    try std.testing.expectEqual(@as(?u32, 9), row.small);
 }

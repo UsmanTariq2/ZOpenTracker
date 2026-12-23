@@ -163,7 +163,7 @@ longer grant access.
 | `POST torrent-access {"info_hash","access"}` | Atomically change access class |
 | `POST torrent-groups {"info_hash","group","action"}` | Change private group policy |
 | `POST torrent-multipliers {"info_hash","upload_bp","download_bp"}` | Set exact accounting multipliers |
-| `POST torrent-seed-policy {"info_hash","required_seed_seconds","minimum_ratio_bp","completion_grace_seconds","deadline_seconds","allowed_active_violations"}` | Set per-torrent seed obligation policy |
+| `POST torrent-seed-policy {"info_hash","required_seed_seconds","minimum_ratio_bp","completion_grace_seconds","deadline_seconds","allowed_active_violations"}` | Set per-torrent seed obligation policy. `completion_grace_seconds` and `deadline_seconds` are at most ten years |
 
 The tracker hash is the v1 SHA-1 info hash or the first 20 bytes of the v2
 SHA-256 info hash, as 40 hexadecimal characters.
@@ -185,7 +185,7 @@ generation becomes visible. Historical accounting is preserved.
 
 Accounting features:
 
-- bounded per-worker observation reservation;
+- bounded observation reservation in shared queues;
 - off-hot-path batched store writes;
 - monotonic counter-delta reduction;
 - client counter reset handling;
@@ -207,7 +207,7 @@ correction.
 |---|---|
 | `GET ratio-policy` | Show global policy |
 | `GET ratio-policy/users/<user>` | Show one user’s effective policy |
-| `POST ratio-policy {"user"?,"minimum_ratio_bp","download_grace_bytes","account_age_grace_seconds","maximum_hit_and_runs","restriction_seconds","seed_only_recovery"}` | Set global or per-user policy; `restriction_seconds` is explained below |
+| `POST ratio-policy {"user"?,"minimum_ratio_bp","download_grace_bytes","account_age_grace_seconds","maximum_hit_and_runs","restriction_seconds","seed_only_recovery"}` | Set global or per-user policy; `restriction_seconds`, at most ten years, is explained below |
 
 Enforcement is evaluated incrementally. It can restrict leeching while
 allowing recovery behavior and stopped/cleanup state transitions.
@@ -475,7 +475,7 @@ per-passkey, or per-torrent labels.
 libmdbx store capabilities (see [Storage](storage.md)):
 
 - typed tables with explicit uniqueness, check and cascade rules;
-- a format record with migrate-on-open and fail-closed newer formats;
+- a format record, an upgrade into a new file and fail-closed newer formats;
 - integrity checking of every row and index;
 - copy-on-write MVCC: durable commits, no recovery step after a crash;
 - a bounded writer wait for the accounting pipeline;
