@@ -90,6 +90,8 @@ pub fn initialize(
         .data = if (options.embedded) embedded_text else if (options.lan) lan_config else if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
         .flags = .{ .exclusive = true },
     });
+    // The files themselves are on the drive, but not yet their names.
+    syncDirectory(io, database_path);
     return .{
         .admin_id = admin_id,
         .credential = generated,
