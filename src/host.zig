@@ -103,6 +103,7 @@ pub const Host = struct {
         defer arena.deinit();
         return serve_mod.serveWith(
             self.io,
+            std.heap.smp_allocator,
             arena.allocator(),
             config_path,
             .{ .context = self, .attach = attach },
