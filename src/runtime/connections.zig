@@ -1,0 +1,624 @@
+//! TCP connections that hold a worker only while they have something to do.
+//!
+//! A `Listener` keeps account of its connections. When it is full, a new
+//! connection takes the place of one that waits:
+//!
+//! 1. one that has not sent anything for a tenth of a second, or else
+//! 2. the oldest of the network with the most connections. If that network has
+//!    no more than the new one, its connection must have had its time first.
+//!
+//! One network can thus use everything while nobody else needs it, and a flood
+//! from very many networks lets some clients in and serves those, instead of
+//! pushing out each before it is served. A connection a worker is using is
+//! never closed.
+const std = @import("std");
+const types = @import("../types.zig");
+const listener = @import("listener.zig");
+const tls = @import("../tls/mbedtls.zig");
+const certificates = @import("certificates.zig");
+const poller = @import("poller.zig");
+const Poller = poller.Poller;
+
+/// The network a connection counts against: an IPv4 /24 or an IPv6 /48. A /48
+/// can hold many customers of one provider, so it only decides who has to
+/// leave when there is no room. It is not a request rate limit.
+///
+/// Addresses that are not reachable from the internet count by themselves:
+/// behind a proxy, a container network or a router, one of them can stand for
+/// every client. 100.64.0.0/10 is shared address space (RFC 6598).
+pub fn networkOf(address: types.IpAddress) u64 {
+    const source = address.forLimits();
+    const local = source.scope() != .global;
+    return switch (source) {
+        .v4 => |bytes| if (local or (bytes[0] == 100 and bytes[1] & 0xc0 == 64))
+            5 << 56 | @as(u64, std.mem.readInt(u32, &bytes, .big))
+        else
+            4 << 56 | @as(u64, std.mem.readInt(u24, bytes[0..3], .big)),
+        .v6 => |bytes| if (local)
+            7 << 56 | std.hash.Wyhash.hash(0, &bytes) >> 8
+        else
+            6 << 56 | @as(u64, std.mem.readInt(u48, bytes[0..6], .big)),
+    };
+}
+
+pub fn isLocal(network: u64) bool {
+    return network >> 56 & 1 == 1;
+}
+
+pub const Phase = enum { handshake, request, response };
+
+pub const Connection = struct {
+    watch: poller.Watch,
+    owner: *Listener,
+    stream: listener.TcpStream,
+    network: u64,
+    opened_at: i64,
+    /// The current phase ends at this time, in milliseconds of the awake
+    /// clock, however steadily single bytes arrive.
+    deadline: i64,
+    phase: Phase,
+    session: ?tls.Session = null,
+    tls_error: [tls.error_buffer_length]u8 = @splat(0),
+    /// The first part of a request. Whole ones are never copied here.
+    input: std.ArrayList(u8) = .empty,
+    output: std.ArrayList(u8) = .empty,
+    sent: usize = 0,
+
+    // The rest belongs to the owner and its mutex.
+    by_network: std.DoublyLinkedList.Node = .{},
+    by_silence: std.DoublyLinkedList.Node = .{},
+    waiting: bool = false,
+    /// Nothing has arrived yet.
+    silent: bool = true,
+    handshaking: bool = false,
+    ended: ?enum { displaced, late } = null,
+
+    pub fn startTls(self: *Connection, server: *tls.SharedServer) !void {
+        self.session = try tls.Session.initShared(server, self, receive, send, &self.tls_error);
+    }
+
+    pub fn read(self: *Connection, buffer: []u8) !usize {
+        if (self.session) |*session| return session.read(buffer, &self.tls_error);
+        return self.stream.read(buffer) catch |err| if (err == error.WouldBlock) error.WantRead else err;
+    }
+
+    pub fn write(self: *Connection, bytes: []const u8) !usize {
+        if (self.session) |*session| return session.write(bytes, &self.tls_error);
+        return self.stream.write(bytes) catch |err| if (err == error.WouldBlock) error.WantWrite else err;
+    }
+
+    /// Waits until the client has taken everything or the time is up. For a
+    /// thread of its own.
+    pub fn writeAll(self: *Connection, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (self.write(rest)) |amount| {
+                rest = rest[amount..];
+                continue;
+            } else |err| {
+                const readiness: listener.Readiness = switch (err) {
+                    error.WantRead => .read,
+                    error.WantWrite => .write,
+                    else => return err,
+                };
+                if (self.owner.now() >= @min(self.deadline, self.owner.stop_at.load(.monotonic))) return error.SendTimeout;
+                try self.stream.waitFor(readiness, 200);
+            }
+        }
+    }
+
+    pub fn tlsError(self: *const Connection) []const u8 {
+        return std.mem.sliceTo(&self.tls_error, 0);
+    }
+
+    fn receive(context: ?*anyopaque, buffer: [*c]u8, length: usize) callconv(.c) isize {
+        const self: *Connection = @ptrCast(@alignCast(context.?));
+        const amount = self.stream.read(buffer[0..length]) catch |err|
+            return if (err == error.WouldBlock) tls.would_block else -1;
+        return @intCast(amount);
+    }
+
+    fn send(context: ?*anyopaque, buffer: [*c]const u8, length: usize) callconv(.c) isize {
+        const self: *Connection = @ptrCast(@alignCast(context.?));
+        const amount = self.stream.write(buffer[0..length]) catch |err|
+            return if (err == error.WouldBlock) tls.would_block else -1;
+        return @intCast(amount);
+    }
+};
+
+pub const Options = struct {
+    limit: usize,
+    /// TLS handshakes in progress.
+    handshake_limit: usize = 0,
+    header_seconds: u32,
+    write_seconds: u32,
+    handshake_seconds: u32 = 0,
+    certificate: ?*certificates.Slot = null,
+};
+
+/// Read by anyone, changed by the listener.
+pub const Counters = struct {
+    open: std.atomic.Value(usize) = .init(0),
+    handshakes: std.atomic.Value(usize) = .init(0),
+};
+
+pub const Listener = struct {
+    const max_slots = 16384;
+    /// How many candidates are compared before one has to leave.
+    const candidates = 32;
+    /// Files kept for connections that were told to leave but are not closed yet.
+    pub const leaving_limit = 256;
+    /// Clients send with their first packet, right after they connect.
+    const silence_milliseconds = 100;
+    /// The time a slow but honest client needs: a handshake takes one or two
+    /// round trips.
+    const handshake_patience_milliseconds = 1000;
+    const patience_milliseconds = 3000;
+
+    kind: Kind,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    server: *listener.TcpServer,
+    poller: *Poller,
+    watch: poller.Watch,
+    options: Options,
+    /// Set when stopping: every connection ends by then.
+    stop_at: *const std.atomic.Value(i64),
+    accept_warned_at: i64 = std.math.minInt(i64),
+
+    mutex: std.Io.Mutex = .init,
+    seed: u64,
+    slots: []Slot,
+    /// Connections and handshakes of each slot, by themselves to be quick to
+    /// compare.
+    open_in: []u32,
+    handshakes_in: []u32,
+    silent: std.DoublyLinkedList = .{},
+    cursor: usize = 0,
+    leaving: usize = 0,
+    counters: *Counters,
+
+    pub const Kind = enum { tracker, local, remote };
+    /// The connections of one network, oldest first. Networks share a slot now
+    /// and then.
+    const Slot = std.DoublyLinkedList;
+
+    pub fn init(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        kind: Kind,
+        server: *listener.TcpServer,
+        shared_poller: *Poller,
+        stop_at: *const std.atomic.Value(i64),
+        counters: *Counters,
+        options: Options,
+    ) !Listener {
+        const count = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(options.limit *| 64, 1024, max_slots));
+        const slots = try allocator.alloc(Slot, count);
+        errdefer allocator.free(slots);
+        @memset(slots, .{});
+        const counts = try allocator.alloc(u32, count * 2);
+        @memset(counts, 0);
+        var seed: u64 = undefined;
+        io.random(std.mem.asBytes(&seed));
+        return .{
+            .kind = kind,
+            .io = io,
+            .allocator = allocator,
+            .server = server,
+            .poller = shared_poller,
+            .watch = .{ .kind = .listener, .socket = server.raw() },
+            .options = options,
+            .stop_at = stop_at,
+            .counters = counters,
+            .seed = seed,
+            .slots = slots,
+            .open_in = counts[0..count],
+            .handshakes_in = counts[count..],
+        };
+    }
+
+    pub fn deinit(self: *Listener) void {
+        self.allocator.free(self.slots);
+        self.allocator.free(self.open_in.ptr[0 .. self.open_in.len * 2]);
+    }
+
+    pub fn now(self: *const Listener) i64 {
+        return std.Io.Clock.awake.now(self.io).toMilliseconds();
+    }
+
+    pub fn deadlineIn(self: *const Listener, seconds: u32) i64 {
+        return self.now() +| @as(i64, seconds) * std.time.ms_per_s;
+    }
+
+    /// Takes the connection in, if necessary in place of another. Null when
+    /// there is no room; the caller closes the stream.
+    pub fn enter(self: *Listener, stream: listener.TcpStream, network: u64) ?*Connection {
+        const connection = self.allocator.create(Connection) catch return null;
+        const secure = self.options.certificate != null;
+        connection.* = .{
+            .watch = .{ .kind = .connection, .socket = stream.raw() },
+            .owner = self,
+            .stream = stream,
+            .network = network,
+            .opened_at = self.now(),
+            .deadline = self.deadlineIn(if (secure) self.options.handshake_seconds else self.options.header_seconds),
+            .phase = if (secure) .handshake else .request,
+        };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.leaving >= leaving_limit or
+            (self.counters.open.load(.monotonic) >= self.options.limit and !self.displace(false, connection.opened_at, network)))
+        {
+            self.allocator.destroy(connection);
+            return null;
+        }
+        const slot = self.slotOf(network);
+        self.slots[slot].append(&connection.by_network);
+        self.open_in[slot] += 1;
+        self.silent.append(&connection.by_silence);
+        _ = self.counters.open.fetchAdd(1, .monotonic);
+        return connection;
+    }
+
+    /// Makes one waiting connection leave, to get its file back.
+    pub fn makeRoom(self: *Listener) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        _ = self.displace(false, self.now(), null);
+    }
+
+    /// Before the first step of a handshake. False when too many are under way.
+    pub fn enterHandshake(self: *Listener, connection: *Connection) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.counters.handshakes.load(.monotonic) >= self.options.handshake_limit and
+            !self.displace(true, self.now(), connection.network)) return false;
+        connection.handshaking = true;
+        self.handshakes_in[self.slotOf(connection.network)] += 1;
+        _ = self.counters.handshakes.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    pub fn leaveHandshake(self: *Listener, connection: *Connection) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.forgetHandshake(connection);
+    }
+
+    /// The worker is done with the connection until `interest`, and must not
+    /// touch it again. On failure it still owns it.
+    pub fn park(self: *Listener, connection: *Connection, interest: listener.Readiness, heard: bool) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (heard) self.forgetSilence(connection);
+            connection.waiting = true;
+        }
+        self.poller.arm(self.io, &connection.watch, interest) catch |err| {
+            _ = self.resumed(connection);
+            return err;
+        };
+    }
+
+    /// The worker owns the connection again. If this returns false, all it
+    /// may do is close it.
+    pub fn resumed(self: *Listener, connection: *Connection) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        connection.waiting = false;
+        return connection.ended == null;
+    }
+
+    /// Closes and frees a connection the caller owns.
+    pub fn close(self: *Listener, connection: *Connection) void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (connection.ended != null) self.leaving -= 1 else self.forget(connection);
+        }
+        // Only now: until here, `end` could still use the socket.
+        if (connection.session) |*session| {
+            session.closeNotify();
+            session.deinit();
+        }
+        connection.stream.close(self.io);
+        connection.input.deinit(self.allocator);
+        connection.output.deinit(self.allocator);
+        self.allocator.destroy(connection);
+    }
+
+    /// Ends what has waited past its deadline. When stopping, also what has
+    /// not asked for anything.
+    pub fn sweep(self: *Listener, stopping: bool) void {
+        const time = self.now();
+        const stop_at = self.stop_at.load(.monotonic);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.counters.open.load(.monotonic) == 0) return;
+        for (self.slots) |*slot| {
+            var node = slot.first;
+            while (node) |current| {
+                node = current.next;
+                const connection: *Connection = @fieldParentPtr("by_network", current);
+                if (connection.waiting and
+                    (time >= @min(connection.deadline, stop_at) or (stopping and connection.silent)))
+                    self.end(connection, .late);
+            }
+        }
+    }
+
+    pub fn isEmpty(self: *Listener) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.counters.open.load(.monotonic) + self.leaving == 0;
+    }
+
+    fn slotOf(self: *const Listener, network: u64) usize {
+        return @intCast(std.hash.Wyhash.hash(self.seed, std.mem.asBytes(&network)) & (self.slots.len - 1));
+    }
+
+    /// Ends one connection for another of `network`, or for none.
+    fn displace(self: *Listener, handshakes_only: bool, time: i64, network: ?u64) bool {
+        const victim = self.chooseVictim(handshakes_only, time, network) orelse return false;
+        self.end(victim, .displaced);
+        return true;
+    }
+
+    fn chooseVictim(self: *Listener, handshakes_only: bool, time: i64, network: ?u64) ?*Connection {
+        // What clients want arrives together with their connection. Whoever
+        // sends nothing gets no share.
+        if (!handshakes_only) {
+            var node = self.silent.first;
+            for (0..candidates) |_| {
+                const connection: *Connection = @fieldParentPtr("by_silence", node orelse break);
+                if (time - connection.opened_at < silence_milliseconds) break;
+                if (connection.waiting) return connection;
+                node = node.?.next;
+            }
+        }
+        const counts = if (handshakes_only) self.handshakes_in else self.open_in;
+        const most = std.mem.max(u32, counts);
+        // Many networks may have equally many. A few of them are enough to
+        // find one that is among the oldest.
+        var best: ?*Connection = null;
+        var compared: usize = 0;
+        for (0..counts.len) |offset| {
+            const index = (self.cursor + offset) & (counts.len - 1);
+            if (counts[index] != most) continue;
+            const candidate = oldestIn(self.slots[index], handshakes_only) orelse continue;
+            if (best == null or candidate.opened_at < best.?.opened_at) best = candidate;
+            compared += 1;
+            if (compared == candidates) {
+                self.cursor = index + 1;
+                break;
+            }
+        }
+        const victim = best orelse return null;
+        if (network) |new| {
+            const patience: i64 = if (handshakes_only) handshake_patience_milliseconds else patience_milliseconds;
+            if (most <= counts[self.slotOf(new)] + 1 and time - victim.opened_at < patience) return null;
+        }
+        return victim;
+    }
+
+    fn oldestIn(slot: Slot, handshakes_only: bool) ?*Connection {
+        var node = slot.first;
+        while (node) |current| : (node = current.next) {
+            const connection: *Connection = @fieldParentPtr("by_network", current);
+            if (connection.waiting and (connection.handshaking or !handshakes_only)) return connection;
+        }
+        return null;
+    }
+
+    /// Whoever gets the event this causes closes it. The connection no longer
+    /// counts.
+    fn end(self: *Listener, connection: *Connection, reason: @FieldType(Connection, "ended")) void {
+        connection.waiting = false;
+        connection.ended = reason;
+        self.leaving += 1;
+        self.forget(connection);
+        connection.stream.shutdown();
+        self.poller.nudge(self.io, &connection.watch);
+    }
+
+    fn forget(self: *Listener, connection: *Connection) void {
+        self.forgetHandshake(connection);
+        self.forgetSilence(connection);
+        const slot = self.slotOf(connection.network);
+        self.slots[slot].remove(&connection.by_network);
+        self.open_in[slot] -= 1;
+        _ = self.counters.open.fetchSub(1, .monotonic);
+    }
+
+    fn forgetSilence(self: *Listener, connection: *Connection) void {
+        if (!connection.silent) return;
+        connection.silent = false;
+        self.silent.remove(&connection.by_silence);
+    }
+
+    fn forgetHandshake(self: *Listener, connection: *Connection) void {
+        if (!connection.handshaking) return;
+        connection.handshaking = false;
+        self.handshakes_in[self.slotOf(connection.network)] -= 1;
+        _ = self.counters.handshakes.fetchSub(1, .monotonic);
+    }
+};
+
+test "networks are IPv4 /24, IPv6 /48 and single local addresses" {
+    const address = @import("address.zig");
+    const Case = struct { []const u8, []const u8, bool, bool };
+    for ([_]Case{
+        .{ "192.0.2.1", "192.0.2.200", true, false },
+        .{ "192.0.2.1", "192.0.3.1", false, false },
+        .{ "::ffff:192.0.2.1", "192.0.2.9", true, false },
+        // Behind NAT64, by the IPv4 address.
+        .{ "64:ff9b::192.0.2.1", "192.0.2.9", true, false },
+        .{ "64:ff9b::192.0.2.1", "64:ff9b::192.0.3.1", false, false },
+        .{ "64:ff9b:1:fffe::192.0.2.1", "192.0.2.9", true, false },
+        .{ "64:ff9b:1::10.1.2.3", "64:ff9b:1::10.1.2.4", false, true },
+        .{ "64:ff9c::192.0.2.1", "64:ff9c::192.0.3.1", true, false },
+        .{ "2001:4860:1:2::1", "2001:4860:1:ffff::2", true, false },
+        .{ "2001:4860:1::1", "2001:4860:2::1", false, false },
+        .{ "127.0.0.1", "127.0.0.2", false, true },
+        .{ "10.1.2.3", "10.1.2.4", false, true },
+        .{ "::ffff:172.17.0.1", "172.17.0.1", true, true },
+        .{ "100.64.0.1", "100.127.0.1", false, true },
+        .{ "100.63.0.1", "100.63.0.2", true, false },
+        .{ "100.128.0.1", "100.128.0.2", true, false },
+        .{ "::1", "fe80::1", false, true },
+        .{ "fd00:1:2:3::4", "fd00:1:2:3::5", false, true },
+    }) |case| {
+        const a = networkOf(address.fromSocket(try .parse(case[0], 0)));
+        const b = networkOf(address.fromSocket(try .parse(case[1], 0)));
+        try std.testing.expectEqual(case[2], a == b);
+        try std.testing.expectEqual(case[3], isLocal(a));
+    }
+}
+
+const Fixture = struct {
+    const io = std.testing.io;
+    server: listener.TcpServer,
+    port: u16,
+    poll: Poller,
+    counters: Counters = .{},
+    stop_at: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+    owner: Listener = undefined,
+    clients: [16]std.Io.net.Stream = undefined,
+    connected: usize = 0,
+
+    fn init(self: *Fixture, options: Options) !void {
+        const server = try listener.listenTcp(io, .{ .ip6 = .loopback(0) }, true, 16);
+        self.* = .{
+            .server = server,
+            .port = try listener.boundPort(server.raw()),
+            .poll = try .init(io),
+        };
+        self.owner = try .init(io, std.testing.allocator, .tracker, &self.server, &self.poll, &self.stop_at, &self.counters, options);
+    }
+
+    fn deinit(self: *Fixture) void {
+        for (self.clients[0..self.connected]) |client| client.close(io);
+        self.owner.deinit();
+        self.poll.deinit(io, std.testing.allocator);
+        self.server.deinit(io);
+    }
+
+    /// A connection of `network`, opened `age` milliseconds ago.
+    fn enter(self: *Fixture, network: u64, age: i64) !?*Connection {
+        const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(self.port) };
+        self.clients[self.connected] = try address.connect(io, .{ .mode = .stream });
+        self.connected += 1;
+        const stream = while (true) {
+            break self.server.accept(io) catch |err| {
+                if (err != error.WouldBlock) return err;
+                continue;
+            };
+        };
+        const connection = self.owner.enter(stream, network) orelse {
+            stream.close(io);
+            return null;
+        };
+        connection.opened_at -= age;
+        return connection;
+    }
+
+    /// The connection that had to leave, which is then closed.
+    fn left(self: *Fixture) !*Connection {
+        const watch = self.poll.wait(io, std.testing.allocator, 1000) orelse return error.NobodyLeft;
+        const connection: *Connection = @fieldParentPtr("watch", watch);
+        try std.testing.expect(!self.owner.resumed(connection));
+        self.owner.close(connection);
+        return connection;
+    }
+};
+
+test "who has to leave when there is no room" {
+    var f: Fixture = undefined;
+    try f.init(.{ .limit = 4, .header_seconds = 5, .write_seconds = 5 });
+    defer f.deinit();
+    const active = (try f.enter(1, 9000)).?;
+    const first = (try f.enter(1, 3000)).?;
+    const second = (try f.enter(1, 2500)).?;
+    const other = (try f.enter(2, 4000)).?;
+    try f.owner.park(first, .read, true);
+    try f.owner.park(second, .read, true);
+    try f.owner.park(other, .read, true);
+
+    // The oldest of the network with the most, but never one in use.
+    const silent = (try f.enter(3, 1500)).?;
+    try std.testing.expectEqual(first, try f.left());
+    try f.owner.park(silent, .read, false);
+    // Whoever has sent nothing for a while goes before all others.
+    const fresh = (try f.enter(4, 0)).?;
+    try std.testing.expectEqual(silent, try f.left());
+    try f.owner.park(fresh, .read, false);
+    // One that has just come does not.
+    const next = (try f.enter(5, 0)).?;
+    try std.testing.expectEqual(second, try f.left());
+
+    // With one of each network, a new one waits for its turn.
+    other.opened_at += 2000;
+    try std.testing.expectEqual(null, try f.enter(6, 0));
+    other.opened_at -= 2000;
+
+    // Nobody waits any more: the newcomer has to go.
+    try std.testing.expect(f.owner.resumed(other));
+    try std.testing.expect(f.owner.resumed(fresh));
+    try std.testing.expectEqual(null, try f.enter(6, 0));
+    for ([_]*Connection{ active, other, fresh, next }) |connection| f.owner.close(connection);
+    try std.testing.expect(f.owner.isEmpty());
+}
+
+test "connections end at their deadline, and silent ones when stopping" {
+    var f: Fixture = undefined;
+    try f.init(.{ .limit = 4, .header_seconds = 5, .write_seconds = 5 });
+    defer f.deinit();
+    const late = (try f.enter(1, 0)).?;
+    const busy = (try f.enter(1, 0)).?;
+    const silent = (try f.enter(1, 0)).?;
+    late.deadline = 0;
+    busy.deadline = 0;
+    try f.owner.park(late, .read, true);
+    try f.owner.park(silent, .read, false);
+    f.owner.sweep(false);
+    try std.testing.expectEqual(late, try f.left());
+    f.owner.sweep(true);
+    try std.testing.expectEqual(silent, try f.left());
+    try std.testing.expect(f.owner.resumed(busy));
+    busy.deadline = std.math.maxInt(i64);
+    try f.owner.park(busy, .read, true);
+    f.owner.sweep(true);
+    f.stop_at.store(0, .monotonic);
+    f.owner.sweep(true);
+    try std.testing.expectEqual(busy, try f.left());
+    try std.testing.expect(f.owner.isEmpty());
+}
+
+test "handshakes have a limit of their own" {
+    var f: Fixture = undefined;
+    try f.init(.{ .limit = 8, .handshake_limit = 2, .header_seconds = 5, .write_seconds = 5 });
+    defer f.deinit();
+    const finished = (try f.enter(1, 9000)).?;
+    try std.testing.expect(f.owner.enterHandshake(finished));
+    f.owner.leaveHandshake(finished);
+    try f.owner.park(finished, .read, true);
+    const old = (try f.enter(1, 2000)).?;
+    const new = (try f.enter(2, 400)).?;
+    try std.testing.expect(f.owner.enterHandshake(old));
+    try std.testing.expect(f.owner.enterHandshake(new));
+    const third = (try f.enter(3, 0)).?;
+    // Both are in use.
+    try std.testing.expect(!f.owner.enterHandshake(third));
+    try f.owner.park(new, .read, true);
+    try f.owner.park(old, .read, true);
+    old.opened_at += 1500;
+    try std.testing.expect(!f.owner.enterHandshake(third));
+    old.opened_at -= 1500;
+    try std.testing.expect(f.owner.enterHandshake(third));
+    try std.testing.expectEqual(old, try f.left());
+    try std.testing.expectEqual(2, f.counters.handshakes.load(.monotonic));
+    try std.testing.expect(f.owner.resumed(finished) and f.owner.resumed(new));
+    for ([_]*Connection{ finished, new, third }) |connection| f.owner.close(connection);
+    try std.testing.expectEqual(0, f.counters.handshakes.load(.monotonic));
+}

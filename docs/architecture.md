@@ -74,11 +74,39 @@ private request is already trusted by the host. Wire adapters depend on the
 host resolver for private credentials. Neither interface silently inherits
 standalone bans, accounting, audit, TLS or service lifecycle.
 
+## TCP connections and workers
+
+A worker never waits for a client. Sockets are non-blocking, and
+[runtime/poller.zig](../src/runtime/poller.zig) hands each socket that has
+something to do to one worker, which owns the connection until it arms the
+socket again. The worker collects the whole request, runs the handler, which
+writes its response to memory, and sends as much as the client takes. What is
+left waits in the poller, not in a thread. The TLS libraries say when they need
+to read or write. TLS state is created with the first byte of a handshake, so
+a silent connection costs little memory.
+
+[runtime/connections.zig](../src/runtime/connections.zig) keeps the account:
+connections and handshakes per network, deadlines, and who leaves when there is
+no room. Its mutex decides who owns a connection. Only one that waits can be
+ended, and the worker that gets the resulting event frees it. Every worker
+sweeps for deadlines in turn, twice a second.
+
+Local and remote management share a second poller and their own workers, because
+some of their requests take long. A full scrape can take as long as its client
+wants, up to the write timeout, so it moves to a thread of its own.
+
+Linux uses epoll. Elsewhere one of the waiting workers calls `poll` or
+`WSAPoll` for all, which looks at every waiting socket each time. With 16
+threads and 10,000 waiting connections, epoll served 285,000 connections a
+second in a bare test and poll 21,000. `-Dpoll` builds a Linux tracker with
+poll. The integration suites run a part of their tests with it, so that
+path is tested on Linux too.
+
 ## Transport and encryption
 
 Tracker and management HTTP run over plain TCP, TLS over TCP, or HTTP/3 over
 QUIC. All three feed the same handlers. An HTTP/3 request is rendered as
-an HTTP/1.1 message on an in-memory `transport.Stream` (`Exchange`) and passes
+an HTTP/1.1 message on an in-memory `transport.Stream` and passes
 through `Server.handleConnection` or `handleManagement`. Announce, scrape and
 management semantics, limits and response bytes are therefore identical on
 every transport. The policy source address is the QUIC connection's

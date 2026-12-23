@@ -19,15 +19,16 @@ const WinSock = struct {
     const so_sndbuf = 0x1001;
     const so_rcvbuf = 0x1002;
     const so_rcvtimeo = 0x1006;
-    const so_sndtimeo = 0x1005;
     const tcp_nodelay = 1;
     const wsa_flag_overlapped = 1;
     const poll_read_normal = 0x0100;
     const poll_write_normal = 0x0010;
+    const msg_peek = 2;
+    const fionbio: c_long = @bitCast(@as(c_ulong, 0x8004667e));
     const wsae_would_block = 10035;
     const wsae_timed_out = 10060;
 
-    const PollFd = extern struct {
+    const WsaPollFd = extern struct {
         socket: Socket,
         events: i16,
         revents: i16,
@@ -69,6 +70,7 @@ const WinSock = struct {
         address: *const anyopaque,
         address_length: c_int,
     ) callconv(.winapi) c_int;
+    extern "ws2_32" fn getsockname(socket: Socket, address: *anyopaque, address_length: *c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn listen(socket: Socket, backlog: c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn accept(
         socket: Socket,
@@ -103,6 +105,8 @@ const WinSock = struct {
         destination: *const anyopaque,
         destination_length: c_int,
     ) callconv(.winapi) c_int;
+    extern "ws2_32" fn shutdown(socket: Socket, how: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn ioctlsocket(socket: Socket, command: c_long, argument: *c_ulong) callconv(.winapi) c_int;
     extern "ws2_32" fn closesocket(socket: Socket) callconv(.winapi) c_int;
     extern "ws2_32" fn WSAIoctl(
         socket: Socket,
@@ -141,7 +145,7 @@ const WinSock = struct {
     }
     extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
     extern "ws2_32" fn WSAPoll(
-        descriptors: [*]PollFd,
+        descriptors: [*]WsaPollFd,
         count: u32,
         timeout_milliseconds: c_int,
     ) callconv(.winapi) c_int;
@@ -270,7 +274,7 @@ fn bindLinux(
     // TCP only. On UDP, SO_REUSEADDR lets unrelated sockets bind the same
     // port: another process could bind the tracker's port and receive part
     // of its traffic, and ephemeral binds can collide.
-    if (socket_type == std.posix.SOCK.STREAM) {
+    if (protocol == std.posix.IPPROTO.TCP) {
         var reuse: c_int = 1;
         try std.posix.setsockopt(
             fd,
@@ -329,43 +333,32 @@ fn bindLinux(
     };
 }
 
-const Readiness = enum { read, write };
+pub const Readiness = enum { read, write };
+pub const RawSocket = if (native_windows) WinSock.Socket else std.posix.fd_t;
+pub const PollFd = if (native_windows) WinSock.WsaPollFd else std.posix.pollfd;
 
-fn waitReady(
-    handle: union(enum) {
-        standard: std.Io.net.Socket,
-        windows: WinSock.Socket,
-    },
-    readiness: Readiness,
-    timeout_milliseconds: u31,
-) !bool {
-    return switch (handle) {
-        .standard => |socket| if (comptime !native_windows) blk: {
-            var descriptor = [1]std.posix.pollfd{.{
-                .fd = socket.handle,
-                .events = if (readiness == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
-                .revents = 0,
-            }};
-            break :blk (try std.posix.poll(
-                &descriptor,
-                @intCast(timeout_milliseconds),
-            )) != 0;
-        } else unreachable,
-        .windows => |socket| if (comptime native_windows) blk: {
-            var descriptor = [1]WinSock.PollFd{.{
-                .socket = socket,
-                .events = if (readiness == .read) WinSock.poll_read_normal else WinSock.poll_write_normal,
-                .revents = 0,
-            }};
-            const result = WinSock.WSAPoll(
-                &descriptor,
-                descriptor.len,
-                @intCast(timeout_milliseconds),
-            );
-            if (result == WinSock.socket_error) return error.WinSockPollFailed;
-            break :blk result != 0;
-        } else unreachable,
+pub fn pollFd(socket: RawSocket, readiness: Readiness) PollFd {
+    return if (comptime native_windows) .{
+        .socket = socket,
+        .events = if (readiness == .read) WinSock.poll_read_normal else WinSock.poll_write_normal,
+        .revents = 0,
+    } else .{
+        .fd = socket,
+        .events = if (readiness == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
+        .revents = 0,
     };
+}
+
+/// The number of sockets that are ready or broken.
+pub fn poll(descriptors: []PollFd, timeout_milliseconds: u31) !usize {
+    if (comptime !native_windows) return std.posix.poll(descriptors, timeout_milliseconds);
+    const result = WinSock.WSAPoll(descriptors.ptr, @intCast(descriptors.len), timeout_milliseconds);
+    return if (result == WinSock.socket_error) error.WinSockPollFailed else @intCast(result);
+}
+
+fn waitReady(socket: RawSocket, readiness: Readiness, timeout_milliseconds: u31) !bool {
+    var descriptor = [1]PollFd{pollFd(socket, readiness)};
+    return try poll(&descriptor, timeout_milliseconds) != 0;
 }
 
 pub const TcpStream = struct {
@@ -375,86 +368,80 @@ pub const TcpStream = struct {
         windows: WinSock.Socket,
     },
 
-    /// Reads what has arrived; 0 is the end of the stream. Null after waiting
-    /// `timeout_milliseconds` for something.
-    pub fn readSome(
-        self: TcpStream,
-        io: std.Io,
-        buffer: []u8,
-        timeout_milliseconds: u31,
-    ) !?usize {
-        if (comptime builtin.os.tag == .linux) {
+    /// Every operation returns `error.WouldBlock` instead of waiting.
+    const posix_flags = if (native_windows) {} else std.posix.MSG.DONTWAIT |
+        (if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0);
+
+    /// Reads what has arrived; 0 is the end of the stream.
+    pub fn read(self: TcpStream, buffer: []u8) !usize {
+        return self.receive(buffer, false);
+    }
+
+    /// Whether something has arrived, without taking it.
+    pub fn hasInput(self: TcpStream) !bool {
+        var byte: [1]u8 = undefined;
+        _ = self.receive(&byte, true) catch |err|
+            return if (err == error.WouldBlock) false else err;
+        return true;
+    }
+
+    fn receive(self: TcpStream, buffer: []u8, peek: bool) !usize {
+        if (comptime native_windows) {
+            const amount = WinSock.recv(
+                self.handle.windows,
+                buffer.ptr,
+                @intCast(@min(buffer.len, std.math.maxInt(c_int))),
+                if (peek) WinSock.msg_peek else 0,
+            );
+            if (amount != WinSock.socket_error) return @intCast(amount);
+            return if (WinSock.WSAGetLastError() == WinSock.wsae_would_block) error.WouldBlock else error.WinSockReceiveFailed;
+        }
+        while (true) {
             const result = std.posix.system.recvfrom(
                 self.handle.standard.socket.handle,
                 buffer.ptr,
                 buffer.len,
-                std.posix.MSG.DONTWAIT,
+                posix_flags | if (peek) @as(u32, std.posix.MSG.PEEK) else 0,
                 null,
                 null,
             );
             switch (std.posix.errno(result)) {
                 .SUCCESS => return @intCast(result),
-                .INTR => return null,
-                .AGAIN => {
-                    _ = try self.waitFor(.read, timeout_milliseconds);
-                    return null;
-                },
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
                 .CONNRESET => return error.ConnectionResetByPeer,
                 .NOBUFS, .NOMEM => return error.SystemResources,
                 .NOTCONN => return error.SocketUnconnected,
                 else => return error.PosixReceiveFailed,
             }
         }
-        if (!try self.waitFor(.read, timeout_milliseconds)) return null;
-        switch (self.handle) {
-            .standard => |stream| {
-                var vectors = [_][]u8{buffer};
-                return try stream.read(io, &vectors);
-            },
-            .windows => |socket| if (comptime native_windows) {
-                const amount = WinSock.recv(
-                    socket,
-                    buffer.ptr,
-                    @intCast(@min(buffer.len, std.math.maxInt(c_int))),
-                    0,
-                );
-                if (amount == WinSock.socket_error) return error.WinSockReceiveFailed;
-                return @intCast(amount);
-            } else unreachable,
+    }
+
+    /// Writes what the socket takes now, at least one byte.
+    pub fn write(self: TcpStream, bytes: []const u8) !usize {
+        if (comptime native_windows) {
+            const amount = WinSock.send(
+                self.handle.windows,
+                bytes.ptr,
+                @intCast(@min(bytes.len, 1024 * 1024)),
+                0,
+            );
+            if (amount > 0) return @intCast(amount);
+            return if (WinSock.WSAGetLastError() == WinSock.wsae_would_block) error.WouldBlock else error.WinSockSendFailed;
         }
-    }
-
-    fn waitFor(self: TcpStream, readiness: Readiness, timeout_milliseconds: u31) !bool {
-        return switch (self.handle) {
-            .standard => |stream| waitReady(.{ .standard = stream.socket }, readiness, timeout_milliseconds),
-            .windows => |socket| waitReady(.{ .windows = socket }, readiness, timeout_milliseconds),
-        };
-    }
-
-    /// Writes what the socket takes now. Returns 0 after waiting
-    /// `timeout_milliseconds` in vain.
-    pub fn writeSome(
-        self: TcpStream,
-        io: std.Io,
-        bytes: []const u8,
-        timeout_milliseconds: u31,
-    ) !usize {
-        if (comptime builtin.os.tag == .linux) {
+        while (true) {
             const result = std.posix.system.sendto(
                 self.handle.standard.socket.handle,
                 bytes.ptr,
                 bytes.len,
-                std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT,
+                posix_flags,
                 null,
                 0,
             );
             switch (std.posix.errno(result)) {
                 .SUCCESS => return if (result == 0) error.EndOfStream else @intCast(result),
-                .INTR => return 0,
-                .AGAIN => {
-                    _ = try self.waitFor(.write, timeout_milliseconds);
-                    return 0;
-                },
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
                 .CONNRESET => return error.ConnectionResetByPeer,
                 .PIPE => return error.BrokenPipe,
                 .NOBUFS, .NOMEM => return error.SystemResources,
@@ -462,87 +449,23 @@ pub const TcpStream = struct {
                 else => return error.PosixSendFailed,
             }
         }
-        // A small piece fits once the socket is writable; the send timeout
-        // bounds it otherwise.
-        if (!try self.waitFor(.write, timeout_milliseconds)) return 0;
-        const piece = bytes[0..@min(bytes.len, 4096)];
-        switch (self.handle) {
-            .standard => |stream| {
-                var write_buffer: [4096]u8 = undefined;
-                var writer = stream.writer(io, &write_buffer);
-                try writer.interface.writeAll(piece);
-                try writer.interface.flush();
-                return piece.len;
-            },
-            .windows => |socket| if (comptime native_windows) {
-                const amount = WinSock.send(socket, piece.ptr, @intCast(piece.len), 0);
-                if (amount == WinSock.socket_error or amount == 0)
-                    return error.WinSockSendFailed;
-                return @intCast(amount);
-            } else unreachable,
-        }
     }
 
-    pub fn setReceiveTimeout(self: TcpStream, seconds: u32) !void {
-        switch (self.handle) {
-            .standard => |stream| if (comptime !native_windows) {
-                const timeout: std.posix.timeval = .{
-                    .sec = @intCast(seconds),
-                    .usec = 0,
-                };
-                try std.posix.setsockopt(
-                    stream.socket.handle,
-                    std.posix.SOL.SOCKET,
-                    std.posix.SO.RCVTIMEO,
-                    std.mem.asBytes(&timeout),
-                );
-            } else unreachable,
-            .windows => |socket| if (comptime native_windows) {
-                const milliseconds: u32 = std.math.mul(
-                    u32,
-                    seconds,
-                    std.time.ms_per_s,
-                ) catch std.math.maxInt(u32);
-                if (WinSock.setsockopt(
-                    socket,
-                    WinSock.sol_socket,
-                    WinSock.so_rcvtimeo,
-                    @ptrCast(&milliseconds),
-                    @sizeOf(u32),
-                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
-            } else unreachable,
-        }
+    pub fn raw(self: TcpStream) RawSocket {
+        return if (comptime native_windows) self.handle.windows else self.handle.standard.socket.handle;
     }
 
-    pub fn setSendTimeout(self: TcpStream, seconds: u32) !void {
-        switch (self.handle) {
-            .standard => |stream| if (comptime !native_windows) {
-                const timeout: std.posix.timeval = .{
-                    .sec = @intCast(seconds),
-                    .usec = 0,
-                };
-                try std.posix.setsockopt(
-                    stream.socket.handle,
-                    std.posix.SOL.SOCKET,
-                    std.posix.SO.SNDTIMEO,
-                    std.mem.asBytes(&timeout),
-                );
-            } else unreachable,
-            .windows => |socket| if (comptime native_windows) {
-                const milliseconds: u32 = std.math.mul(
-                    u32,
-                    seconds,
-                    std.time.ms_per_s,
-                ) catch std.math.maxInt(u32);
-                if (WinSock.setsockopt(
-                    socket,
-                    WinSock.sol_socket,
-                    WinSock.so_sndtimeo,
-                    @ptrCast(&milliseconds),
-                    @sizeOf(u32),
-                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
-            } else unreachable,
-        }
+    /// Ends the connection but keeps the socket. Whoever waits for it is told.
+    pub fn shutdown(self: TcpStream) void {
+        _ = if (comptime native_windows)
+            WinSock.shutdown(self.handle.windows, 2)
+        else
+            std.posix.system.shutdown(self.handle.standard.socket.handle, std.posix.SHUT.RDWR);
+    }
+
+    /// For a thread that serves only this connection.
+    pub fn waitFor(self: TcpStream, readiness: Readiness, timeout_milliseconds: u31) !void {
+        _ = try waitReady(self.raw(), readiness, timeout_milliseconds);
     }
 
     pub fn setNoDelay(self: TcpStream) !void {
@@ -584,20 +507,56 @@ pub const TcpServer = struct {
         windows: WinSock.Socket,
     },
 
+    /// The next connection, or `error.WouldBlock`.
     pub fn accept(self: *TcpServer, io: std.Io) !TcpStream {
         var stream: TcpStream = switch (self.handle) {
             .standard => |*server| blk: {
+                if (comptime builtin.os.tag == .linux) {
+                    var source: std.posix.sockaddr.in6 = undefined;
+                    var length: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
+                    const result = std.os.linux.accept4(
+                        server.socket.handle,
+                        @ptrCast(&source),
+                        &length,
+                        std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
+                    );
+                    switch (std.os.linux.errno(result)) {
+                        .SUCCESS => {},
+                        // The client has left already.
+                        .INTR, .AGAIN, .CONNABORTED, .PROTO => return error.WouldBlock,
+                        .MFILE => return error.ProcessFdQuotaExceeded,
+                        .NFILE => return error.SystemFdQuotaExceeded,
+                        .NOBUFS, .NOMEM => return error.SystemResources,
+                        else => return error.AcceptFailed,
+                    }
+                    const address: std.Io.net.IpAddress = .{ .ip6 = .{
+                        .port = std.mem.bigToNative(u16, source.port),
+                        .bytes = source.addr,
+                        .flow = source.flowinfo,
+                        .interface = .{ .index = source.scope_id },
+                    } };
+                    break :blk .{
+                        .source_address = address,
+                        .handle = .{ .standard = .{ .socket = .{ .handle = @intCast(result), .address = address } } },
+                    };
+                }
+                if (!try waitReady(self.raw(), .read, 0)) return error.WouldBlock;
                 const accepted = try server.accept(io);
                 break :blk .{
                     .source_address = accepted.socket.address,
                     .handle = .{ .standard = accepted },
                 };
             },
-            .windows => |socket| if (comptime native_windows) blk: {
+            .windows => |listening| if (comptime native_windows) blk: {
+                if (!try waitReady(self.raw(), .read, 0)) return error.WouldBlock;
                 var source: WinSock.Address6 = undefined;
                 var source_len: c_int = @sizeOf(WinSock.Address6);
-                const accepted = WinSock.accept(socket, &source, &source_len);
+                const accepted = WinSock.accept(listening, &source, &source_len);
                 if (accepted == WinSock.invalid_socket) return error.WinSockAcceptFailed;
+                errdefer _ = WinSock.closesocket(accepted);
+                var enabled: c_ulong = 1;
+                if (WinSock.ioctlsocket(accepted, WinSock.fionbio, &enabled) == WinSock.socket_error)
+                    return error.WinSockIoctlFailed;
                 break :blk .{
                     .source_address = WinSock.toIpAddress(source),
                     .handle = .{ .windows = accepted },
@@ -609,25 +568,8 @@ pub const TcpServer = struct {
         return stream;
     }
 
-    pub fn acceptTimeout(
-        self: *TcpServer,
-        io: std.Io,
-        timeout_milliseconds: u31,
-    ) !?TcpStream {
-        const ready = switch (self.handle) {
-            .standard => |server| try waitReady(
-                .{ .standard = server.socket },
-                .read,
-                timeout_milliseconds,
-            ),
-            .windows => |socket| try waitReady(
-                .{ .windows = socket },
-                .read,
-                timeout_milliseconds,
-            ),
-        };
-        if (!ready) return null;
-        return try self.accept(io);
+    pub fn raw(self: *const TcpServer) RawSocket {
+        return if (comptime native_windows) self.handle.windows else self.handle.standard.socket.handle;
     }
 
     pub fn deinit(self: *TcpServer, io: std.Io) void {
@@ -1167,6 +1109,10 @@ pub const UdpSocket = struct {
         }
     }
 
+    pub fn raw(self: UdpSocket) RawSocket {
+        return if (comptime native_windows) self.handle.windows else self.handle.standard.handle;
+    }
+
     pub fn receiveTimeout(
         self: UdpSocket,
         io: std.Io,
@@ -1182,25 +1128,15 @@ pub const UdpSocket = struct {
                     const nonblocking = std.posix.MSG.DONTWAIT;
                     if (try receiveLinuxTimed(socket, buffer, nonblocking)) |incoming|
                         break :blk incoming;
-                    if (!try waitReady(.{ .standard = socket }, .read, timeout_milliseconds))
+                    if (!try waitReady(self.raw(), .read, timeout_milliseconds))
                         break :blk null;
                     break :blk try receiveLinuxTimed(socket, buffer, nonblocking);
                 }
-                const ready = try waitReady(
-                    .{ .standard = socket },
-                    .read,
-                    timeout_milliseconds,
-                );
-                if (!ready) break :blk null;
+                if (!try waitReady(self.raw(), .read, timeout_milliseconds)) break :blk null;
                 break :blk try self.receive(io, buffer);
             },
-            .windows => |socket| blk: {
-                const ready = try waitReady(
-                    .{ .windows = socket },
-                    .read,
-                    timeout_milliseconds,
-                );
-                if (!ready) break :blk null;
+            .windows => blk: {
+                if (!try waitReady(self.raw(), .read, timeout_milliseconds)) break :blk null;
                 break :blk try self.receive(io, buffer);
             },
         };
@@ -1292,13 +1228,19 @@ pub fn bindUdpReusePort(
     return bindUdpOptions(io, address, ipv6_only, true);
 }
 
-/// The local port the kernel assigned (Linux).
-pub fn boundPort(socket: UdpSocket) !u16 {
-    if (comptime builtin.os.tag != .linux) return error.Unsupported;
+/// The local port the system assigned.
+pub fn boundPort(socket: RawSocket) !u16 {
+    if (comptime native_windows) {
+        var bound: WinSock.Address6 = undefined;
+        var length: c_int = @sizeOf(WinSock.Address6);
+        if (WinSock.getsockname(socket, &bound, &length) == WinSock.socket_error)
+            return error.WinSockGetOptionFailed;
+        return std.mem.bigToNative(u16, bound.port);
+    }
     var address: std.posix.sockaddr.in6 = undefined;
     var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
     if (std.posix.errno(std.posix.system.getsockname(
-        socket.handle.standard.handle,
+        socket,
         @ptrCast(&address),
         &len,
     )) != .SUCCESS) return error.GetSockNameFailed;
@@ -1369,7 +1311,7 @@ pub fn listenTcp(
             try bindLinux(
                 address,
                 ipv6_only,
-                std.posix.SOCK.STREAM,
+                std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK,
                 std.posix.IPPROTO.TCP,
                 false,
             )
@@ -1397,7 +1339,7 @@ test "UDP port cannot be shared: no SO_REUSEADDR on datagram sockets" {
     const tracker = try bindUdp(io, loopback, true);
     defer tracker.close(io);
     var taken = loopback;
-    taken.setPort(try boundPort(tracker));
+    taken.setPort(try boundPort(tracker.raw()));
     // A second bind of the tracker's port, as another process would try.
     try std.testing.expectError(error.AddressInUse, bindUdp(io, taken, true));
     var reuse: c_int = 0;
@@ -1419,7 +1361,7 @@ test "UDP port cannot be shared: no SO_REUSEADDR on datagram sockets" {
     defer ports.deinit(std.testing.allocator);
     while (bound < sockets.len) : (bound += 1) {
         sockets[bound] = try bindUdp(io, loopback, true);
-        const entry = try ports.getOrPut(std.testing.allocator, try boundPort(sockets[bound]));
+        const entry = try ports.getOrPut(std.testing.allocator, try boundPort(sockets[bound].raw()));
         try std.testing.expect(!entry.found_existing);
     }
 }
@@ -1449,7 +1391,7 @@ test "Linux UdpSocket.receiveTimeout honours its argument" {
     var sender = try bindUdp(io, .{ .ip6 = .loopback(0) }, true);
     defer sender.close(io);
     var destination: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
-    destination.setPort(try boundPort(socket));
+    destination.setPort(try boundPort(socket.raw()));
     try sender.send(io, &destination, "ping");
     const incoming = (try socket.receiveTimeout(io, &buffer, 1000)) orelse return error.MissingDatagram;
     try std.testing.expectEqualStrings("ping", incoming.data);
@@ -1461,7 +1403,7 @@ test "Linux UDP: reuse-port sockets share a port and sendmmsg batches deliver in
     const loopback = std.Io.net.IpAddress{ .ip6 = .loopback(0) };
     const first = try bindUdpReusePort(io, loopback, true);
     defer first.close(io);
-    const port = try boundPort(first);
+    const port = try boundPort(first.raw());
     var shared = loopback;
     shared.setPort(port);
     const second = try bindUdpReusePort(io, shared, true);
@@ -1472,7 +1414,7 @@ test "Linux UDP: reuse-port sockets share a port and sendmmsg batches deliver in
     var receiver = try bindUdp(io, loopback, true);
     defer receiver.close(io);
     var destination = loopback;
-    destination.setPort(try boundPort(receiver));
+    destination.setPort(try boundPort(receiver.raw()));
     const batch = try std.testing.allocator.create(LinuxSendBatch);
     defer std.testing.allocator.destroy(batch);
     batch.init();
@@ -1502,7 +1444,7 @@ test "Linux sendmmsg: a partial send skips only the failing datagram" {
     var receiver = try bindUdp(io, loopback, true);
     defer receiver.close(io);
     var destination = loopback;
-    destination.setPort(try boundPort(receiver));
+    destination.setPort(try boundPort(receiver.raw()));
     const batch = try std.testing.allocator.create(LinuxSendBatch);
     defer std.testing.allocator.destroy(batch);
     batch.init();
@@ -1525,7 +1467,7 @@ test "UDP bind retry waits for a released port but not for a held one" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     const holder = try bindUdp(io, .{ .ip6 = .loopback(0) }, true);
-    const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(try boundPort(holder)) };
+    const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(try boundPort(holder.raw())) };
     // Held throughout: refused once the budget is spent, in both modes.
     for ([_]bool{ false, true }) |reuse_port| {
         const started = std.Io.Clock.awake.now(io).nanoseconds;

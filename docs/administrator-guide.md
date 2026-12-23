@@ -88,18 +88,39 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 | `write_timeout_seconds` | `10` | Response write deadline |
 | `shutdown_grace_seconds` | `20` | Maximum graceful drain interval |
 
-Each connection occupies a worker while its request arrives. With rate limits
-on, one network (IPv4 `/24` or IPv6 `/48`) may occupy a quarter of the workers,
-at least one, and have 64 connections open (or `rate_limits.burst`, if that is
-more); its other connections wait or are closed. This keeps one network from
-blocking the others, not several networks together. Loopback, private,
-link-local and unique local addresses and `100.64.0.0/10` have no such limits,
-because a proxy, a container network or a router there can stand for all
-clients. A proxy or NAT with a public address counts as one network. A
-connection that has not sent its request or finished its handshake after two
-seconds is closed if another one could use its worker. At most 768 connections
-are accepted at a time; more wait in the system's backlog. Remote management
-shares its workers in the same way.
+A connection occupies a worker only while there is something to do for it.
+Clients that are slow to send a request, to finish a TLS handshake or to take
+their answer wait beside the workers, up to `max_connections`. Each has a fixed
+time for that, however steadily single bytes arrive.
+
+There are no limits per network while there is room. When all places are taken, a
+new connection gets the place of another one that waits:
+
+1. of one that has sent nothing for a tenth of a second, or else
+2. of the oldest one of the network with the most connections. A network is an
+   IPv4 `/24` or an IPv6 `/48`. Loopback, private, link-local and unique local
+   addresses and `100.64.0.0/10` count one by one. IPv4 clients behind NAT64
+   or SIIT (`64:ff9b::/96` and `64:ff9b:1::/48`) count by their IPv4 address,
+   here and in the rate limits. A translator with a prefix of its own is not
+   recognized: all its clients share a network.
+
+If no network has more than the one of the new connection, each keeps its
+place for three seconds, or one second for a TLS handshake. Until then the new
+connection is closed. So one network, or a few, cannot keep others out. An
+attack from more networks than there are places lets only some clients in, but
+those are served. The same rules apply to `max_concurrent_handshakes` and to
+remote management. `zopentracker_connection_rejected_total` counts every
+connection closed for lack of room.
+
+Every connection is an open file. At start, ZOpenTracker raises its own limit as
+far as the system allows. If that is not enough for `max_connections`, it says
+so in the log and accepts fewer. The systemd unit in `deploy/` sets
+`LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus about 30 KB
+with TLS, or up to 60 KB during the handshake.
+
+On Linux, the number of waiting connections has no effect on speed. Windows and
+macOS look at all of them for each event, so there the tracker gets slower with
+many thousands of slow connections.
 
 Explicit TCP worker counts may be 1–64 and cannot exceed connection capacity.
 The header, write, and TLS handshake timeouts must fit inside the shutdown
@@ -211,7 +232,7 @@ TLS-only listener.
 | `port` | `9443` | Remote management port |
 | `network_mode` | `dual_stack` | `dual_stack` or `ipv6_only` |
 | `tcp_backlog` | `128` | Management listen backlog |
-| `workers` | `2` | Fixed management workers, maximum 16 |
+| `workers` | `2` | Management workers, maximum 16; with the local listener there is one more |
 | `max_connections` | `64` | Management connection capacity, maximum 1024 |
 | `header_timeout_seconds` | `5` | Request-header deadline |
 | `write_timeout_seconds` | `5` | Response deadline |
@@ -879,7 +900,7 @@ Automatic worker counts stop at 8. That cap comes from the scaling runs in
 Scaling properties:
 
 - unrelated info hashes distribute across keyed store shards;
-- TCP workers handle established connections in parallel;
+- TCP workers handle requests in parallel and do not wait for slow clients;
 - UDP workers share one datagram socket; per-worker `SO_REUSEPORT` sockets
   are opt-in on Linux, see [UDP architecture](udp-architecture.md);
 - tracker requests perform no store query;

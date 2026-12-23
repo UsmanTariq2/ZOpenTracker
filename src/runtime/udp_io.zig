@@ -530,7 +530,7 @@ test "every backend answers bursts and releases the port on shutdown" {
         // tracker restart does.
         for (0..20) |_| {
             var server = try listener.bindUdp(io, .{ .ip6 = .loopback(port) }, true);
-            port = try listener.boundPort(server);
+            port = try listener.boundPort(server.raw());
             try server.setReceiveTimeoutMilliseconds(100);
             var client = listener.bindUdp(io, .{ .ip6 = .loopback(0) }, true) catch |err| {
                 server.close(io);

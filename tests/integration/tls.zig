@@ -184,10 +184,11 @@ const Wave = struct {
     }
 };
 
-fn runFloor(floor: Version) !void {
+fn runFloor(floor: Version, use_poll: bool) !void {
     const h = try Harness.create(h_name(floor));
     defer h.destroy();
     errdefer h.dumpLogs();
+    h.use_poll = use_poll;
     const ports = try h.freePorts(2);
     const port = ports[0];
     const admin_port = ports[1];
@@ -317,11 +318,11 @@ fn h_name(floor: Version) []const u8 {
 }
 
 test "TLS listener with a TLS 1.2 floor" {
-    try runFloor(.tls1_2);
+    try runFloor(.tls1_2, true);
 }
 
 test "TLS listener with a TLS 1.3 floor" {
-    try runFloor(.tls1_3);
+    try runFloor(.tls1_3, false);
 }
 
 fn mismatchedPair(h: *Harness, m: *t.Managed) !void {

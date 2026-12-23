@@ -228,7 +228,11 @@ pub fn serveWith(
     if (hooks) |h| {
         zt.runtime_shutdown.reset();
         h.attach(h.context, &server);
-    } else try zt.runtime_shutdown.install();
+    } else {
+        try zt.runtime_shutdown.install();
+        // Each connection needs one. The process of a host is not ours to change.
+        std.process.raiseFileDescriptorLimit();
+    }
     defer if (hooks) |h| h.attach(h.context, null);
     defer server.connection_tokens.deinit();
     try server.run();

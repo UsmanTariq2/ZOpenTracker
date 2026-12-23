@@ -67,6 +67,15 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Changed
 
+- HTTP, HTTPS and both management listeners serve many slow connections with few
+  workers. Waiting for a request, a TLS handshake or a slow reader no longer
+  holds a worker, and `network.max_connections` means what it says: the limits
+  of 0.3.2 to 768 connections, 64 per network and a quarter of the workers are
+  gone. When all places are taken, networks with many connections make room for
+  others. See the [administrator guide](docs/administrator-guide.md#network).
+- The tracker raises its own limit on open files as far as the system allows,
+  and warns if `network.max_connections` does not fit. The embedded library
+  leaves the limit of its program alone.
 - The terminal output is new. The start shows the announce URLs, who can reach
   the tracker, the admin console and, until you delete it, the file with the
   first admin token. Messages are in plain language, without symbols. Later lines
