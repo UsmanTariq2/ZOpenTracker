@@ -87,6 +87,11 @@ fn explain(path: []const u8, err: anyerror) void {
             log.err("The new files need up to {Bi:.1} in the folder of {s}, and only {Bi:.1} are free. Free another {Bi:.1} and try again. Nothing was changed.", .{ space.needed, path, free, space.needed -| free });
         },
         error.UpgradeDriveFull => log.err("The drive became full while the database {s} was split. The unfinished new files were deleted, and the old one was not changed. Free some space and try again.", .{path}),
+        error.SplitWriteFailed => {
+            // libmdbx keeps the reason to itself when a file could not grow.
+            const known = storage.mdbx.last_code != storage.mdbx.c.MDBX_PANIC;
+            log.err("A new file could not be written{s}{s}. Most likely there is no space left, or a quota is used up. The unfinished new files were deleted. The old database {s} is fine and was not changed. Free some space and try again.", .{ if (known) ": " else "", if (known) storage.mdbx.lastErrorText() else "", path });
+        },
         error.SplitKeptFileExists => log.err("The old database is kept as {s}{s}, but that file exists already. It is never replaced. Move it to another folder, or delete it if you do not need it, and try again. Nothing was changed.", .{ path, split.kept_suffix }),
         error.SplitFileInTheWay => log.err("The new database needs the name {s}{s}, but another file has it. Move that one away and try again. Nothing was changed.", .{ path, split.unfinished_suffix }),
         error.PartitionInTheWay => log.err("A new file needs the name {s}{s}, but another one has it. It may be from a database that was split before. Move all such files away and try again. Nothing was changed.", .{ path, &partitions.suffix(partitions.problem orelse 0) }),

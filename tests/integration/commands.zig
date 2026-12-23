@@ -209,6 +209,14 @@ test "commands: database split, and everything works with all of its files" {
     try t.check(!h.exists(h.fmt("{s}.p00", .{database})), "a refused split made files", .{});
     const old = try h.readFile(database);
 
+    // No new file can be written.
+    if (@import("builtin").os.tag == .linux) {
+        const full = try h.run(&.{ "sh", "-c", "trap '' XFSZ; ulimit -f 64; cd \"$1\" && exec \"$2\" database split", "sh", h.root, h.tracker }, 60_000);
+        try t.check(!full.ok(), "a split without space succeeded", .{});
+        try t.expectContains(full.output, "zopentracker.db is fine and was not changed");
+        try t.check(!h.exists(h.fmt("{s}.p00", .{database})) and std.mem.eql(u8, old, try h.readFile(database)), "a failed split changed files", .{});
+    }
+
     // Killed at any time, it leaves a site that starts. The delays grow until
     // one split ends in time.
     var kills: usize = 0;

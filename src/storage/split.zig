@@ -25,6 +25,7 @@ const store_mod = @import("store.zig");
 const table = @import("table.zig");
 const codec = @import("codec.zig");
 const model = @import("model.zig");
+const mdbx = @import("mdbx.zig");
 const upgrade = @import("upgrade.zig");
 const partitions = @import("partitions.zig");
 const Store = store_mod.Store;
@@ -50,6 +51,9 @@ pub const Listener = upgrade.Listener;
 /// error.SplitFileInTheWay: another file has the name of the new main file.
 /// error.PartitionInTheWay: another one has the name of `partitions.problem`.
 /// error.SplitSourceDamaged: a record cannot be read. Nothing was changed.
+/// error.UpgradeDriveFull: the drive became full. The new files were deleted.
+/// error.SplitWriteFailed: a new file could not be written, see `mdbx.last_code`.
+/// They were deleted.
 /// error.SplitCheckFailed: the new files do not match. They were deleted.
 pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener: Listener) !void {
     return runUntil(io, allocator, path, listener, null);
@@ -83,7 +87,7 @@ fn waiting(io: std.Io, allocator: std.mem.Allocator, names: Names) !?State {
 }
 
 /// For tests: stops the way a crash would, with the files left behind.
-const Interruption = enum { no_partitions, some_partitions, unmarked, marked };
+const Interruption = enum { no_partitions, some_partitions, unmarked, marked, cannot_grow };
 
 fn runUntil(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener: Listener, interruption: ?Interruption) !void {
     partitions.problem = null;
@@ -138,14 +142,16 @@ fn runUntil(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener
             listener.started(listener.context, .{ .old_size = old_size, .needed = space.needed, .free = space.free, .resumes = false });
             build(io, allocator, &source, names, state, work, listener, interruption) catch |err| {
                 if (err == error.Interrupted) return err;
+                const code = mdbx.last_code;
+                const free = upgrade.freeSpace(arena.allocator(), std.fs.path.dirname(names.database) orelse ".") orelse std.math.maxInt(u64);
                 removeAll(io, arena.allocator(), names) catch {};
+                mdbx.last_code = code;
                 return switch (@as(anyerror, err)) {
-                    error.CorruptRecord, error.CorruptIndex, error.ConstraintViolation, error.Corrupted => error.SplitSourceDamaged,
-                    // libmdbx calls a full drive an input/output error at times.
-                    error.StorageFailure => if ((upgrade.freeSpace(arena.allocator(), std.fs.path.dirname(names.database) orelse ".") orelse std.math.maxInt(u64)) < 8 << 20)
-                        error.UpgradeDriveFull
-                    else
-                        err,
+                    // `build` reports damage to the old file itself. For a new one,
+                    // libmdbx calls a full drive an input/output error at times, and
+                    // a damaged file when it could not make it larger.
+                    error.StorageFailure, error.Corrupted, error.MapFull, error.NoSpaceLeft => if (free < 8 << 20) error.UpgradeDriveFull else error.SplitWriteFailed,
+                    error.CorruptRecord, error.CorruptIndex, error.ConstraintViolation, error.IntegrityCheckFailed => error.SplitCheckFailed,
                     else => err,
                 };
             };
@@ -212,6 +218,14 @@ const Digest = struct {
 
 const rows_per_commit = 50_000;
 
+/// For an error while the old file is read.
+fn oldFile(err: anyerror) anyerror {
+    return switch (err) {
+        error.CorruptRecord, error.CorruptIndex, error.ConstraintViolation, error.Corrupted => error.SplitSourceDamaged,
+        else => err,
+    };
+}
+
 fn build(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -256,14 +270,23 @@ fn build(
         if (interruption == .some_partitions and number == 20) return error.Interrupted;
     }
 
+    if (interruption == .cannot_grow) {
+        // What libmdbx says when a drive is full at that moment.
+        try mdbx.check(mdbx.c.MDBX_PANIC);
+    }
+
     var meter: upgrade.Meter = .init(io, listener, work);
     var expected: [partitions.tables.len]Digest = @splat(.{});
     inline for (partitions.tables, &expected) |T, *digest| {
-        var rows = try T.scan(&src, .{}, .{});
+        var rows = T.scan(&src, .{}, .{}) catch |err| return oldFile(err);
         defer rows.deinit();
-        while (try rows.next()) |row| {
+        while (rows.next() catch |err| return oldFile(err)) |row| {
             const file = &files.open[partitions.numberOf(row.user_id)];
-            _ = try T.insert(&file.tx, row);
+            _ = T.insert(&file.tx, row) catch |err| return switch (@as(anyerror, err)) {
+                // The record is wrong, not the file it goes to.
+                error.CorruptRecord, error.ConstraintViolation => error.SplitSourceDamaged,
+                else => err,
+            };
             const key = try T.pkKey(row);
             digest.add(key.bytes(), try codec.encode(src.allocator(), row));
             src.releaseRows();
@@ -384,8 +407,8 @@ fn copyRest(src: *Tx, main: *Store) !Digest {
     defer tx.deinit();
     var cursor = try src.txn.cursor(src.dbi);
     defer cursor.close();
-    var entry = try cursor.first();
-    while (entry) |current| : (entry = try cursor.next()) {
+    var entry = cursor.first() catch |err| return oldFile(err);
+    while (entry) |current| : (entry = cursor.next() catch |err| return oldFile(err)) {
         if (!stays(current.key)) continue;
         try tx.putRaw(current.key, current.value);
         digest.add(current.key, current.value);
@@ -524,14 +547,24 @@ test "a split keeps every record, and the old file" {
 }
 
 test "a split that stops anywhere leaves a database that works, and can be done again" {
-    inline for (@typeInfo(Interruption).@"enum".field_names) |name| {
+    inline for (@typeInfo(Interruption).@"enum".field_names) |name| if (@field(Interruption, name) != .cannot_grow) {
         var site: Site = try .init();
         defer site.deinit();
         try std.testing.expectError(error.Interrupted, runUntil(Site.io, Site.gpa, site.path(), .{}, @field(Interruption, name)));
         try site.expect(0);
         try run(Site.io, Site.gpa, site.path(), .{});
         try site.expect(count);
-    }
+    };
+}
+
+test "a new file that cannot grow is not taken for damage to the old one" {
+    var site: Site = try .init();
+    defer site.deinit();
+    const err = runUntil(Site.io, Site.gpa, site.path(), .{}, .cannot_grow);
+    // The second where the tests themselves have nearly no space.
+    if (err) |_| return error.TestUnexpectedResult else |e| try std.testing.expect(e == error.SplitWriteFailed or e == error.UpgradeDriveFull);
+    try std.testing.expect(!site.has("t.db.p00") and !site.has("t.db" ++ unfinished_suffix));
+    try site.expect(0);
 }
 
 test "a split that is complete but was not used is made again after a change" {
