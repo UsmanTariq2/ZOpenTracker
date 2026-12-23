@@ -431,7 +431,7 @@ test "manager preserves one producer consumer ownership and fair draining" {
         4,
         2,
         16,
-        128,
+        4 * prefix_shards, // room for all four in one shard
         10,
     );
     defer manager.deinit();
