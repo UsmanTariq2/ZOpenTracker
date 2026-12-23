@@ -5,14 +5,14 @@
 //!
 //! This one maps memory for a class only while every block of that class is in
 //! use. So a class never holds more than was in use at its busiest moment, plus
-//! one slab of 64 KiB, however many threads there are. Sizes count as rounded up to
-//! a power of two. Blocks up to 32 KiB stay with the process, and serve only
+//! one slab of 64 KiB, however many threads there are. Sizes count as rounded up
+//! to a power of two. Blocks up to 32 KiB stay with the process, and serve only
 //! their own class; larger ones come from the system and go back to it.
 //!
 //! Safe builds also keep one byte per 16 bytes about what is in use. Freeing
 //! or resizing a block with a wrong size class or address, or after it was
-//! freed, stops the program. Two threads that free the same block at the same
-//! instant can escape this, and so can mistakes with blocks over 32 KiB.
+//! freed, stops the program, unless the block was handed out again meanwhile.
+//! Blocks over 32 KiB are not checked.
 const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
@@ -230,9 +230,8 @@ const Heap = struct {
     }
 };
 
-/// What is wrong with a block that comes back, if anything.
-fn fault(block: usize, class: usize) ?[]const u8 {
-    const state = @atomicLoad(u8, stateOf(block), .monotonic);
+/// What is wrong with a block that comes back in `state`, if anything.
+fn fault(block: usize, class: usize, state: u8) ?[]const u8 {
     if (block % blockSize(class) == 0 and state == class + 1) {
         @branchHint(.likely);
         return null;
@@ -241,7 +240,16 @@ fn fault(block: usize, class: usize) ?[]const u8 {
 }
 
 fn check(memory: []u8, class: usize) void {
-    if (safety) if (fault(@intFromPtr(memory.ptr), class)) |message| @panic(message);
+    if (!safety) return;
+    const block = @intFromPtr(memory.ptr);
+    if (fault(block, class, @atomicLoad(u8, stateOf(block), .monotonic))) |message| @panic(message);
+}
+
+/// Marks a block as free. Of two threads that free it at once, one sees that
+/// it is free already.
+fn retire(block: usize, class: usize) ?[]const u8 {
+    if (!safety) return null;
+    return fault(block, class, @atomicRmw(u8, stateOf(block), .Xchg, state_free, .monotonic));
 }
 
 fn alloc(context: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
@@ -275,9 +283,8 @@ fn free(context: *anyopaque, memory: []u8, alignment: Alignment, _: usize) void 
     const heap: *Heap = @ptrCast(@alignCast(context));
     const class = classOf(memory.len, alignment);
     if (class >= class_count) return PageAllocator.unmap(@alignCast(memory));
-    check(memory, class);
     const block = @intFromPtr(memory.ptr);
-    if (safety) @atomicStore(u8, stateOf(block), state_free, .monotonic);
+    if (retire(block, class)) |message| @panic(message);
     if (builtin.is_test) @memset(memory.ptr[0..blockSize(class)], poison);
     const slot = heap.lock();
     defer slot.unlock();
@@ -552,20 +559,29 @@ test "mistakes with a block are noticed" {
     const block = try a.alignedAlloc(u8, .@"8", 100);
     const address = @intFromPtr(block.ptr);
     const class = classOf(100, .@"8");
-    try std.testing.expectEqual(null, fault(address, class));
-    try std.testing.expect(fault(address, classOf(64, .@"8")) != null);
-    try std.testing.expect(fault(address, classOf(129, .@"8")) != null);
-    try std.testing.expect(fault(address, classOf(100, .fromByteUnits(256))) != null);
-    for ([_]usize{ 1, 8, 16, 64 }) |offset| try std.testing.expect(fault(address + offset, class) != null);
-    try std.testing.expect(fault(address + 128, class) != null);
+    const now = struct {
+        fn faultNow(at: usize, wanted: usize) ?[]const u8 {
+            return fault(at, wanted, stateOf(at).*);
+        }
+    }.faultNow;
+    try std.testing.expectEqual(null, now(address, class));
+    try std.testing.expect(now(address, classOf(64, .@"8")) != null);
+    try std.testing.expect(now(address, classOf(129, .@"8")) != null);
+    try std.testing.expect(now(address, classOf(100, .fromByteUnits(256))) != null);
+    for ([_]usize{ 1, 8, 16, 64 }) |offset| try std.testing.expect(now(address + offset, class) != null);
+    try std.testing.expect(now(address + 128, class) != null);
     a.free(block);
-    try std.testing.expectEqualStrings("memory was freed twice", fault(address, class).?);
+    try std.testing.expectEqualStrings("memory was freed twice", now(address, class).?);
     // Freed memory does not keep what was in it.
     try std.testing.expect(std.mem.allEqual(u8, @as([*]const u8, @ptrFromInt(address))[8..128], poison));
     const again = try a.alignedAlloc(u8, .@"8", 100);
     try std.testing.expectEqual(address, @intFromPtr(again.ptr));
-    try std.testing.expectEqual(null, fault(address, class));
+    try std.testing.expectEqual(null, now(address, class));
     a.free(again);
+    // The first of two frees wins, also if both come at once.
+    const other = try a.alignedAlloc(u8, .@"8", 100);
+    try std.testing.expectEqual(null, retire(@intFromPtr(other.ptr), class));
+    try std.testing.expectEqualStrings("memory was freed twice", retire(@intFromPtr(other.ptr), class).?);
 }
 
 test allocator {
