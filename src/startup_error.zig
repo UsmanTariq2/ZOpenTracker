@@ -169,11 +169,17 @@ fn search(
             else => {},
         }
         target.* = @field(other, name);
-        const found = if (root.validate()) |_| probe == .cure else |seen| probe == .provoke and seen == err;
+        const found = if (check(root)) |_| probe == .cure else |seen| probe == .provoke and seen == err;
         target.* = saved;
         if (found) return path;
     }
     return null;
+}
+
+/// `validate` takes the configuration by value. This keeps that copy in one
+/// place instead of once per field in `search`, which adds 240 KB.
+noinline fn check(config: *const Config) anyerror!void {
+    return config.validate();
 }
 
 fn find(allocator: std.mem.Allocator, bytes: []const u8, goal: Goal) !?Place {

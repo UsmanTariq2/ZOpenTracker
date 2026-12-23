@@ -83,9 +83,6 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Fixed
 
-- Started as root on Linux, the tracker no longer follows a link in the place of
-  the database's lock file, `zopentracker.db-lck`. Whoever could write to the
-  data folder could make root empty any file that way. It now refuses to start.
 - The screen after a start only points to `initial-admin.token` while the token in
   it works.
 - A failed first write while opening the database is reported as an error. Before,
@@ -159,6 +156,9 @@ the same as for 0.3.1.
 - An administrator token that expires no longer counts as the last way in. The
   last token without expiry cannot be revoked, nor its administrator disabled,
   and the tracker warns at start if every token expires.
+- Linux: a tracker that runs as root with its data in a folder that another user
+  can write to is better protected from that user. The protection is not complete:
+  do not run it like that, use an account of its own.
 
 ### Fixed
 
