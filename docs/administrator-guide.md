@@ -775,6 +775,7 @@ shows the progress and the time left every 5 seconds.
 - The old file is never changed. When the new one is complete and all totals
   match, the old one is renamed to `zopentracker.db.format1`. Delete it yourself
   when you are sure that you will not go back.
+- Start only one tracker while it converts.
 - You can stop or kill it at any time. The next start begins again, or finishes.
 - If there is already a `zopentracker.db.format1`, the tracker does not start and
   asks you to move it, because it never replaces that file.
