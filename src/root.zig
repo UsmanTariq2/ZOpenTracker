@@ -1,6 +1,7 @@
 pub const serve = @import("runtime/serve.zig").serve;
 pub const commands = @import("runtime/commands.zig");
 pub const embedded = @import("embedded.zig");
+pub const heap = @import("heap.zig");
 /// In-process hosting and management of the full service (embedded profile).
 pub const host = @import("host.zig");
 pub const types = @import("types.zig");
@@ -59,7 +60,7 @@ test {
     _ = @import("runtime/database_upgrade.zig");
     _ = @import("core/maintenance.zig");
     _ = @import("runtime/connection_queue.zig");
-    _ = @import("heap.zig");
+    _ = heap;
     _ = @import("runtime/http3.zig");
     _ = @import("core/tag_index.zig");
     _ = @import("core/expiry_test.zig");

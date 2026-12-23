@@ -86,7 +86,8 @@ pub const Host = struct {
     }
 
     /// Serves `config_path` until `stop` or an authenticated
-    /// `POST shutdown`. Blocks; run it on a host-owned thread.
+    /// `POST shutdown`. Blocks; run it on a host-owned thread. `allocator`
+    /// holds the configuration; the service has its own (heap.zig).
     pub fn run(
         self: *Host,
         allocator: std.mem.Allocator,
@@ -103,7 +104,6 @@ pub const Host = struct {
         defer arena.deinit();
         return serve_mod.serveWith(
             self.io,
-            std.heap.smp_allocator,
             arena.allocator(),
             config_path,
             .{ .context = self, .attach = attach },

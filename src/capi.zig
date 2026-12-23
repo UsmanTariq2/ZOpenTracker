@@ -4,7 +4,7 @@
 const std = @import("std");
 const zt = @import("zopentracker");
 
-const allocator = std.heap.smp_allocator;
+const allocator = zt.heap.allocator;
 
 const Handle = struct {
     threaded: std.Io.Threaded,

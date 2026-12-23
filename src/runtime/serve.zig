@@ -2,11 +2,10 @@
 const std = @import("std");
 const zt = @import("../root.zig");
 const embedded = @import("features").embedded;
-const heap = @import("../heap.zig");
 const log = zt.logging;
 
 pub fn serve(init: std.process.Init, path: []const u8) !void {
-    return serveWith(init.io, heap.allocator, init.arena.allocator(), path, null);
+    return serveWith(init.io, init.arena.allocator(), path, null);
 }
 
 /// Lets an embedding host reach the running server in-process. `attach` is
@@ -20,11 +19,11 @@ pub const Hooks = struct {
 
 pub fn serveWith(
     io: std.Io,
-    allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
     path: []const u8,
     hooks: ?Hooks,
 ) !void {
+    const allocator = zt.heap.allocator;
     var config = try zt.config.load(io, arena, path);
     log.record("Starting ZOpenTracker {s}", .{zt.version.string});
     log.record("Configuration loaded from {s}", .{path});
