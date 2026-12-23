@@ -217,7 +217,7 @@ pub fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Resu
     defer batch.allocator.free(pairs);
     // Bad records are rare, so savepoints are used only after one was found.
     const result = try writeAll(target, batch, pairs, number, time, false) orelse
-        (try writeAll(target, batch, pairs, number, time, true)).?;
+        try writeAll(target, batch, pairs, number, time, true) orelse unreachable;
     if (target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0)) {
         // The accounts are safe already. Evidence may be lost, never credit.
         var tx = try target.main.write();
@@ -297,6 +297,7 @@ fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u
         tx.releaseRows();
     }
     if (!target.split()) writeEvidence(target.records, &tx, null, batch, isolate) catch |err| {
+        if (isolate) return err;
         try requireRecordError(err);
         return null;
     };
@@ -486,8 +487,15 @@ fn writeAddress(tx: *Tx, key: batch_mod.AddressKey, address: batch_mod.Address) 
 /// `records` finds the session numbers when `tx` belongs to the main file only.
 fn writeEvidence(store: *storage.Store, tx: *Tx, records: ?*Tx, batch: *const Batch, isolate: bool) !void {
     for (batch.evidence.items) |event| {
-        if (try model.EvidenceEvents.exists(tx, .{event.observation_id})) continue;
-        _ = try model.EvidenceEvents.insert(tx, event);
+        if (isolate) {
+            var savepoint = try store.savepoint(tx);
+            defer savepoint.deinit();
+            insertEvidence(&savepoint, event) catch |err| {
+                try requireRecordError(err);
+                continue;
+            };
+            try savepoint.commit();
+        } else try insertEvidence(tx, event);
         tx.releaseRows();
     }
     for (batch.events.keys(), batch.events.values()) |key, event| {
@@ -503,6 +511,11 @@ fn writeEvidence(store: *storage.Store, tx: *Tx, records: ?*Tx, batch: *const Ba
         } else try writeEvent(tx, records orelse tx, key, event);
         tx.releaseRows();
     }
+}
+
+fn insertEvidence(tx: *Tx, event: model.EvidenceEvent) RecordError!void {
+    if (try model.EvidenceEvents.exists(tx, .{event.observation_id})) return;
+    _ = try model.EvidenceEvents.insert(tx, event);
 }
 
 /// Coalesces into the newest open anomaly of the same identity and kind, or
@@ -1691,6 +1704,30 @@ fn sweepAll(target: Target, time: Time) !usize {
         if (step.finished) return removed;
     }
     return error.SweepNotFinished;
+}
+
+test "evidence that cannot be written is left out" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "Alice");
+    var batch: Batch = .{ .allocator = std.testing.allocator };
+    defer batch.deinit();
+    for ([_]i64{ 1, -1, 2 }, 1..) |credential, i| try batch.evidence.append(std.testing.allocator, .{
+        .observation_id = @splat(@intCast(i)),
+        .user_id = 1,
+        .credential_id = credential,
+        .kind = .principal_session_limit,
+        .peer_fingerprint = @splat(1),
+        .source_fingerprint = @splat(1),
+        .observed_at = 1,
+        .policy_generation = 1,
+    });
+    _ = try write(.{ .records = store, .main = store }, &batch, 1, .{ .now = 1, .running = 1 });
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(2, try model.EvidenceEvents.count(&tx));
+    try std.testing.expectEqual(1, try lastBatch(&tx));
 }
 
 test "an extreme deadline of an older version does not stop the accounting" {
