@@ -34,6 +34,8 @@ pub const Options = struct {
     /// How long a commit waits for another writer, such as an administrator,
     /// before it is tried again.
     database_busy_timeout_milliseconds: u32 = 100,
+    /// How long `requestStop` goes on trying when something cannot be saved.
+    stop_patience_milliseconds: u32 = 18_000,
     announce_interval_seconds: u64 = 1800,
     seed_grace_seconds: u64 = 120,
     history_key_file: ?[]const u8 = null,
@@ -66,6 +68,11 @@ const Shard = struct {
     frozen: Batch,
     phase: std.atomic.Value(Phase) = .init(.idle),
     number: u64,
+    /// What the last attempt to write the frozen batch would have written.
+    attempted: ?writer.Result = null,
+    /// Batches that are in the file, while the main file lacks their evidence.
+    /// Only at a stop. They belong to whoever `frozen` belongs to.
+    late: std.ArrayList(Late) = .empty,
     /// `writer.runningSeconds` at the start.
     ran_before: i64,
     started: i96,
@@ -79,6 +86,11 @@ const Shard = struct {
     write_failing: std.atomic.Value(bool) = .init(false),
     /// How often in a row another writer was in the way.
     busy_attempts: u8 = 0,
+    /// At a stop, when it was impossible for too long. Other files go on.
+    read_gave_up: std.atomic.Value(bool) = .init(false),
+    write_gave_up: std.atomic.Value(bool) = .init(false),
+    /// Why, for the log.
+    failure: []const u8 = "",
     full_due: i96,
     urgent_due: i96 = 0,
     /// Taken from a queue while the store could not be read.
@@ -88,7 +100,18 @@ const Shard = struct {
     sweep: writer.Sweep = .{},
     sweep_due: i96 = 0,
 
-    const Phase = enum(u8) { idle, ready, writing };
+    const Late = struct { batch: Batch, number: u64 };
+
+    const Phase = enum(u8) {
+        /// `frozen` belongs to the reducer.
+        idle,
+        /// The committer has to write it.
+        ready,
+        writing,
+        /// Its records are in the file, and its evidence is not in the main
+        /// file yet. At a stop, the reducer may go on with the next batch.
+        saved,
+    };
 };
 
 /// What one reducer and one committer look after.
@@ -97,12 +120,13 @@ const Lane = struct {
     /// This committer also does the work that is there once.
     first: bool,
     reduced: std.atomic.Value(bool) = .init(false),
-    /// At a stop, when one of its files cannot be written. The others go on.
-    gave_up: std.atomic.Value(bool) = .init(false),
+    /// Committer only: something failed in the last pass.
+    failing: bool = false,
+    /// Committer only: the main file could not be written until the end.
+    main_gave_up: bool = false,
 };
 
 pub const Pipeline = struct {
-    const max_drain_commit_attempts: u8 = 10;
     /// The store's own work holds the writer now and then. Each attempt waits
     /// for `database_busy_timeout_milliseconds`.
     const maximum_busy_attempts: u8 = 10;
@@ -132,11 +156,12 @@ pub const Pipeline = struct {
     /// Places in each queue.
     queue_places: usize,
     pending_limit: usize,
+    /// Milliseconds of the awake clock. Set before `stop_requested`.
+    stop_deadline: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
     ids: observation.IdGenerator,
     fingerprint_secret: [16]u8,
     state_value: std.atomic.Value(u8) = .init(@backingInt(State.healthy)),
     stop_requested: std.atomic.Value(bool) = .init(false),
-    gave_up: std.atomic.Value(bool) = .init(false),
     reservation_rejected_total: std.atomic.Value(u64) = .init(0),
     queue_full_total: std.atomic.Value(u64) = .init(0),
     unpersisted_stops_total: std.atomic.Value(u64) = .init(0),
@@ -166,6 +191,8 @@ pub const Pipeline = struct {
     reported_unpersisted_stops: u64 = 0,
     incident_failing: std.atomic.Value(bool) = .init(false),
     slow_in_a_row: u32 = 0,
+    /// Announces that a stop could not save.
+    lost_at_stop: usize = 0,
 
     pub const Reservation = struct {
         pipeline: *Pipeline,
@@ -288,6 +315,8 @@ pub const Pipeline = struct {
         for (self.shards) |*shard| {
             shard.active.deinit();
             shard.frozen.deinit();
+            for (shard.late.items) |*late| late.batch.deinit();
+            shard.late.deinit(self.allocator);
             shard.waiting.deinit(self.allocator);
             shard.store.close();
         }
@@ -363,6 +392,13 @@ pub const Pipeline = struct {
     }
 
     pub fn requestStop(self: *Pipeline) void {
+        self.requestStopWithin(self.options.stop_patience_milliseconds);
+    }
+
+    /// Without trouble it takes no longer than the writing. Otherwise it goes on
+    /// trying for `milliseconds`: what is not saved by then is lost.
+    pub fn requestStopWithin(self: *Pipeline, milliseconds: u32) void {
+        self.stop_deadline.store(std.Io.Clock.awake.now(self.io).toMilliseconds() + milliseconds, .release);
         self.stop_requested.store(true, .release);
         self.state_value.store(@backingInt(State.draining), .release);
     }
@@ -432,29 +468,46 @@ pub const Pipeline = struct {
         var committer: std.Io.Group = .init;
         defer committer.cancel(self.io);
         const separate = if (committer.concurrent(self.io, commitTask, .{ self, lane })) true else |_| false;
-        var attempts: u8 = 0;
-        while (!lane.gave_up.load(.acquire)) {
+        while (true) {
             const stopping = self.stop_requested.load(.acquire);
             var busy = false;
+            var failing = false;
             var done = true;
             for (lane.shards) |*shard| {
+                if (shard.read_gave_up.load(.acquire) or shard.write_gave_up.load(.acquire)) continue;
                 if (self.reduce(shard, stopping)) |worked| {
                     busy = busy or worked;
                     self.recover(&shard.read_failing);
                 } else |err| {
+                    failing = true;
                     self.fail(&shard.read_failing, err);
-                    if (stopping) attempts +|= 1;
-                    if (attempts >= max_drain_commit_attempts) self.giveUp(lane);
+                    if (stopping and self.isTooLate()) {
+                        shard.failure = reasonOf(err);
+                        shard.read_gave_up.store(true, .release);
+                        continue;
+                    }
                 }
-                done = done and shard.active.isEmpty() and shard.waiting.items.len == 0 and
-                    shard.phase.load(.acquire) == .idle and queuedIn(shard) == 0;
+                const written = switch (shard.phase.load(.acquire)) {
+                    .idle, .saved => true,
+                    .ready, .writing => false,
+                };
+                done = done and written and shard.active.isEmpty() and shard.waiting.items.len == 0 and queuedIn(shard) == 0;
             }
-            if (!separate) _ = self.commitPass(lane, stopping, &attempts);
+            if (!separate) _ = self.commitPass(lane, stopping);
             if (stopping and done) break;
-            if (!busy) try self.io.sleep(.fromMilliseconds(if (attempts == 0) 2 else 100), .awake);
+            if (!busy) try self.pause(stopping and (failing or (!separate and lane.failing)));
         }
         lane.reduced.store(true, .release);
-        if (separate) try committer.await(self.io);
+        if (separate) try committer.await(self.io) else try self.commitTask(lane);
+    }
+
+    fn pause(self: *Pipeline, long: bool) std.Io.Cancelable!void {
+        try self.io.sleep(.fromMilliseconds(if (long) 100 else 2), .awake);
+    }
+
+    /// Whether a stop has waited long enough for a file that cannot be used.
+    fn isTooLate(self: *Pipeline) bool {
+        return std.Io.Clock.awake.now(self.io).toMilliseconds() >= self.stop_deadline.load(.acquire);
     }
 
     fn queuedIn(shard: *const Shard) usize {
@@ -467,8 +520,9 @@ pub const Pipeline = struct {
     /// batch over when it is time. False when there was nothing to take.
     fn reduce(self: *Pipeline, shard: *Shard, stopping: bool) !bool {
         // Before the snapshot is taken: a commit that ended before is in it.
-        const idle = shard.phase.load(.acquire) == .idle;
-        if (idle) shard.frozen.deinit();
+        const phase = shard.phase.load(.acquire);
+        if (phase == .idle) shard.frozen.deinit();
+        const written = phase == .idle or phase == .saved;
         const crowded = shard.active.size() >= self.pending_limit;
 
         // Whatever arrived until now is either in a queue or already here.
@@ -503,7 +557,7 @@ pub const Pipeline = struct {
             var separate: ?storage.Tx = if (self.shards.len > 1) try self.store.read() else null;
             defer if (separate) |*main| main.deinit();
             const source: batch_mod.Source = .{
-                .earlier = if (idle) null else &shard.frozen,
+                .earlier = if (written) null else &shard.frozen,
                 .records = &records,
                 .main = if (separate) |*main| main else &records,
             };
@@ -528,7 +582,7 @@ pub const Pipeline = struct {
             }
         }
 
-        if (idle) try self.handOver(shard, stopping, received_until);
+        if (written) try self.handOver(shard, stopping, received_until);
         return taken != 0;
     }
 
@@ -540,21 +594,43 @@ pub const Pipeline = struct {
             if (shard.waiting.items.len == 0) advance(shard, received_until);
             return;
         }
-        if (stopping or now >= shard.full_due or shard.active.size() >= self.pending_limit) {
+        const full = stopping or now >= shard.full_due or shard.active.size() >= self.pending_limit;
+        if (!full and (shard.active.urgent.items.len == 0 or now < shard.urgent_due)) return;
+        if (!try self.takeBack(shard, stopping)) return;
+        if (full) {
             shard.frozen = shard.active;
             shard.active = .{ .allocator = self.allocator };
             shard.frozen_whole = true;
             shard.frozen_complete_until = received_until;
             shard.full_due = now + intervalNanoseconds(self.options);
             shard.urgent_due = now + urgent_interval_ns;
-        } else if (shard.active.urgent.items.len != 0 and now >= shard.urgent_due) {
+        } else {
             shard.frozen = try shard.active.takeUrgent();
             shard.frozen_whole = false;
             shard.frozen_complete_until = null;
             shard.urgent_due = now + urgent_interval_ns;
-        } else return;
+        }
         shard.number += 1;
         shard.phase.store(.ready, .release);
+    }
+
+    /// Makes `frozen` free for the next batch. False while it is needed.
+    fn takeBack(self: *Pipeline, shard: *Shard, stopping: bool) !bool {
+        if (shard.phase.load(.acquire) == .idle) {
+            shard.frozen.deinit();
+            return true;
+        }
+        // While the tracker runs, evidence waits for the main file, and announces
+        // wait for the evidence. At a stop, credit goes first.
+        if (!stopping) return false;
+        try shard.late.ensureUnusedCapacity(self.allocator, 1);
+        if (shard.phase.cmpxchgStrong(.saved, .idle, .acq_rel, .acquire) != null) return false;
+        if (writer.hasEvidence(self.targetOf(shard), &shard.frozen))
+            shard.late.appendAssumeCapacity(.{ .batch = shard.frozen, .number = shard.number })
+        else
+            shard.frozen.deinit();
+        shard.frozen = .{ .allocator = self.allocator };
+        return true;
     }
 
     /// Also goes back, when the clock was set back.
@@ -563,41 +639,83 @@ pub const Pipeline = struct {
     }
 
     fn commitTask(self: *Pipeline, lane: *Lane) std.Io.Cancelable!void {
-        var attempts: u8 = 0;
         while (true) {
+            // First, so that nothing is handed over after the last look.
+            const reduced = lane.reduced.load(.acquire);
             const stopping = self.stop_requested.load(.acquire);
-            const worked = self.commitPass(lane, stopping, &attempts);
-            if (lane.gave_up.load(.acquire)) break;
-            if (lane.reduced.load(.acquire) and !worked and !(lane.first and self.incident_failing.load(.acquire))) break;
-            if (!worked) try self.io.sleep(.fromMilliseconds(if (attempts == 0) 2 else 100), .awake);
+            const worked = self.commitPass(lane, stopping);
+            if (reduced and !self.hasMore(lane)) break;
+            if (!worked) try self.pause(stopping and lane.failing);
         }
+    }
+
+    fn hasMore(self: *Pipeline, lane: *const Lane) bool {
+        for (lane.shards) |*shard| switch (shard.phase.load(.acquire)) {
+            .idle => {},
+            .ready, .writing => if (!shard.write_gave_up.load(.acquire)) return true,
+            .saved => if (!lane.main_gave_up) return true,
+        };
+        return lane.first and !lane.main_gave_up and
+            self.unpersisted_stops_total.load(.acquire) > self.reported_unpersisted_stops;
     }
 
     /// Writes what is ready, then looks after the store. False when there was
     /// nothing to write, or it failed.
-    fn commitPass(self: *Pipeline, lane: *Lane, stopping: bool, attempts: *u8) bool {
+    fn commitPass(self: *Pipeline, lane: *Lane, stopping: bool) bool {
         var worked = false;
+        lane.failing = false;
+        // The accounts of all files before any evidence.
         for (lane.shards) |*shard| {
-            if (shard.phase.load(.acquire) == .idle) continue;
+            if (shard.write_gave_up.load(.acquire) or shard.phase.load(.acquire) != .ready) continue;
             shard.phase.store(.writing, .monotonic);
             if (self.commit(shard)) {
-                attempts.* = 0;
-                shard.busy_attempts = 0;
                 worked = true;
             } else |err| {
-                shard.busy_attempts = if (err == error.DatabaseBusy) shard.busy_attempts +| 1 else maximum_busy_attempts;
-                // The announces wait in memory meanwhile, and lose nothing.
-                if (shard.busy_attempts < maximum_busy_attempts and !stopping) continue;
-                self.fail(&shard.write_failing, err);
-                _ = self.commit_failure_total.fetchAdd(1, .monotonic);
-                if (stopping) attempts.* +|= 1;
-                if (attempts.* >= max_drain_commit_attempts) self.giveUp(lane);
+                shard.phase.store(.ready, .release);
+                self.failWrite(lane, shard, err, stopping);
+                if (stopping and self.isTooLate()) {
+                    shard.failure = reasonOf(err);
+                    shard.write_gave_up.store(true, .release);
+                }
             }
         }
-        if (lane.first) self.reportCleanupLoss(lane, stopping, attempts);
-        if (!worked and attempts.* == 0) self.maintain(lane, stopping);
+        if (!lane.main_gave_up) for (lane.shards) |*shard| {
+            if (shard.phase.cmpxchgStrong(.saved, .writing, .acq_rel, .acquire) != null) continue;
+            if (self.commitEvidence(shard)) {
+                self.recover(&shard.write_failing);
+                shard.phase.store(.idle, .release);
+                worked = true;
+            } else |err| {
+                shard.phase.store(.saved, .release);
+                self.failWrite(lane, shard, err, stopping);
+                if (stopping and self.isTooLate()) lane.main_gave_up = true;
+                // It is the same main file for the others.
+                if (err == error.DatabaseBusy) break;
+            }
+        };
+        if (lane.first) self.reportCleanupLoss(lane, stopping);
+        if (!worked) self.maintain(lane, stopping);
         if (lane.first) self.reportRejections(stopping);
         return worked;
+    }
+
+    fn failWrite(self: *Pipeline, lane: *Lane, shard: *Shard, err: anyerror, stopping: bool) void {
+        lane.failing = true;
+        shard.busy_attempts = if (err == error.DatabaseBusy) shard.busy_attempts +| 1 else maximum_busy_attempts;
+        // The announces wait in memory meanwhile, and lose nothing.
+        if (shard.busy_attempts < maximum_busy_attempts and !stopping) return;
+        self.fail(&shard.write_failing, err);
+        _ = self.commit_failure_total.fetchAdd(1, .monotonic);
+    }
+
+    /// For the log, in the thread that had the error.
+    fn reasonOf(err: anyerror) []const u8 {
+        return switch (err) {
+            error.DatabaseBusy => "another program kept the database locked",
+            error.StorageFailure, error.Corrupted => storage.mdbx.lastErrorText(),
+            error.MapFull => "the database has reached data.maximum_size_gib",
+            else => @errorName(err),
+        };
     }
 
     fn timeOf(self: *Pipeline, shard: *const Shard, wall: i64) writer.Time {
@@ -612,12 +730,16 @@ pub const Pipeline = struct {
     fn commit(self: *Pipeline, shard: *Shard) !void {
         const started = std.Io.Clock.awake.now(self.io).nanoseconds;
         const committed_at = std.Io.Clock.real.now(self.io).toSeconds();
-        const result = try writer.write(
-            self.targetOf(shard),
+        const target = self.targetOf(shard);
+        const result = try writer.writeRecords(
+            target,
             &shard.frozen,
             shard.number,
             self.timeOf(shard, committed_at),
+            &shard.attempted,
         );
+        shard.attempted = null;
+        shard.busy_attempts = 0;
         const took: u64 = @intCast(@max(std.Io.Clock.awake.now(self.io).nanoseconds - started, 0));
         const size = result.committed + result.rejections.count;
         _ = self.committed_total.fetchAdd(result.committed, .monotonic);
@@ -631,19 +753,30 @@ pub const Pipeline = struct {
         _ = shard.unwritten.fetchSub(size, .acq_rel);
         advance(shard, shard.frozen_complete_until);
         self.maintainWal(shard, committed_at);
+        if (shard.late.items.len != 0 or writer.hasEvidence(target, &shard.frozen))
+            return shard.phase.store(.saved, .release);
         self.recover(&shard.write_failing);
         // From here on the reducer may free the batch.
         shard.phase.store(.idle, .release);
     }
 
-    fn giveUp(self: *Pipeline, lane: *Lane) void {
-        lane.gave_up.store(true, .release);
-        self.gave_up.store(true, .release);
+    /// In the order of the batches, because the main file has only the number of
+    /// the last one.
+    fn commitEvidence(self: *Pipeline, shard: *Shard) !void {
+        const target = self.targetOf(shard);
+        while (shard.late.items.len != 0) {
+            const late = &shard.late.items[0];
+            try writer.writeMain(target, &late.batch, late.number);
+            late.batch.deinit();
+            _ = shard.late.orderedRemove(0);
+        }
+        if (writer.hasEvidence(target, &shard.frozen)) try writer.writeMain(target, &shard.frozen, shard.number);
+        shard.busy_attempts = 0;
     }
 
     fn fail(self: *Pipeline, failing: *std.atomic.Value(bool), err: anyerror) void {
         failing.store(true, .release);
-        self.enter(.degraded, @errorName(err));
+        self.enter(.degraded, reasonOf(err));
     }
 
     /// Healthy again once nothing fails any more.
@@ -657,12 +790,31 @@ pub const Pipeline = struct {
     /// The last thing the committer does.
     fn finish(self: *Pipeline) void {
         self.reportRejections(true);
-        if (self.gave_up.load(.acquire)) {
-            const reason = if (storage.mdbx.last_code == 0) "it could not write" else storage.mdbx.lastErrorText();
+        var announces: usize = 0;
+        var evidence: usize = 0;
+        var files: usize = 0;
+        var reason: []const u8 = "";
+        for (self.shards) |*shard| {
+            for (shard.late.items) |*late| evidence += evidenceIn(&late.batch);
+            if (shard.phase.load(.acquire) == .saved and writer.hasEvidence(self.targetOf(shard), &shard.frozen))
+                evidence += evidenceIn(&shard.frozen);
+            if (!shard.read_gave_up.load(.acquire) and !shard.write_gave_up.load(.acquire)) continue;
+            files += 1;
+            reason = shard.failure;
+            announces += shard.unwritten.load(.acquire) + queuedIn(shard);
+        }
+        if (evidence != 0)
+            log.warn("{d} entries about suspicious announces could not be saved before the stop, because the database file could not be written. The accounts are not affected.", .{evidence});
+        if (files != 0) {
+            self.lost_at_stop = announces;
             return self.enter(.failed, reason);
         }
         for (self.shards) |*shard| self.checkpoint(shard, std.Io.Clock.real.now(self.io).toSeconds());
         self.enter(.stopped, "");
+    }
+
+    fn evidenceIn(batch: *const Batch) usize {
+        return batch.events.count() + batch.evidence.items.len;
     }
 
     /// Logs only when accounting starts failing, recovers, or gives up.
@@ -672,8 +824,14 @@ pub const Pipeline = struct {
         ));
         if (previous == next) return;
         switch (next) {
-            .degraded => log.warn("Announces for private torrents cannot be saved, so they are refused for now: {s}. ZOpenTracker keeps trying. Check the free disk space and the database file.", .{reason}),
-            .failed => log.err("The last announces for private torrents could not be saved before the stop and are not counted: {s}.", .{reason}),
+            .degraded => if (self.stop_requested.load(.acquire))
+                log.warn("The last accounting cannot be saved yet: {s}. ZOpenTracker keeps trying for up to {d} seconds, then it stops.", .{
+                    reason,
+                    @divTrunc(@max(0, self.stop_deadline.load(.acquire) - std.Io.Clock.awake.now(self.io).toMilliseconds()) + 999, 1000),
+                })
+            else
+                log.warn("Announces for private torrents cannot be saved, so they are refused for now: {s}. ZOpenTracker keeps trying. Check the free disk space and the database file.", .{reason}),
+            .failed => log.err("{d} announces for private torrents could not be saved before the stop and are not counted: {s}.", .{ self.lost_at_stop, reason }),
             .healthy, .draining => if (previous == .degraded)
                 log.info("Announces for private torrents are saved again.", .{}),
             .stopped => {},
@@ -682,9 +840,9 @@ pub const Pipeline = struct {
 
     /// Stops that found their queue full are counted by the workers. The
     /// administrators must hear of them.
-    fn reportCleanupLoss(self: *Pipeline, lane: *Lane, stopping: bool, attempts: *u8) void {
+    fn reportCleanupLoss(self: *Pipeline, lane: *Lane, stopping: bool) void {
         const total = self.unpersisted_stops_total.load(.acquire);
-        if (total <= self.reported_unpersisted_stops) return;
+        if (lane.main_gave_up or total <= self.reported_unpersisted_stops) return;
         if (writer.recordStoppedCleanupLoss(
             &self.store,
             total - self.reported_unpersisted_stops,
@@ -695,8 +853,11 @@ pub const Pipeline = struct {
         } else |err| {
             _ = self.incident_persist_failure_total.fetchAdd(1, .monotonic);
             self.fail(&self.incident_failing, err);
-            if (stopping) attempts.* +|= 1;
-            if (attempts.* >= max_drain_commit_attempts) self.giveUp(lane);
+            lane.failing = true;
+            if (stopping and self.isTooLate()) {
+                log.warn("{d} sessions ended without being saved, and this could not be noted in the database.", .{total - self.reported_unpersisted_stops});
+                lane.main_gave_up = true;
+            }
         }
     }
 
@@ -1139,6 +1300,7 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
             .maximum_batch = 64,
             .commit_interval_milliseconds = 10,
             .database_busy_timeout_milliseconds = 10,
+            .stop_patience_milliseconds = 50,
         },
     );
     defer pipeline.deinit();
@@ -1292,81 +1454,214 @@ test "the advice to split comes only after many slow saves of everything" {
     try std.testing.expect(pipeline.slow_in_a_row > Pipeline.slow_batches);
 }
 
+/// A split site with a user for every file, for tests of its stop.
+const StopSite = struct {
+    directory: std.testing.TmpDir,
+    path_buffer: [64]u8 = undefined,
+    path: []const u8 = "",
+
+    const io = std.testing.io;
+    const users = storage.partitions.count;
+
+    fn init(self: *StopSite) !void {
+        self.* = .{ .directory = std.testing.tmpDir(.{}) };
+        self.path = try std.fmt.bufPrint(&self.path_buffer, ".zig-cache/tmp/{s}/t.db", .{&self.directory.sub_path});
+        {
+            var store = try storage.ControlStore.initialize(std.testing.allocator, self.path, 1);
+            defer store.close();
+            try seedTestIdentity(&store, "u0", true);
+            var tx = try store.write();
+            defer tx.deinit();
+            for (1..users) |i| {
+                var name: [8]u8 = undefined;
+                _ = try storage.model.createUser(&tx, .{ .name = try std.fmt.bufPrint(&name, "u{d}", .{i}), .created_at = 1 });
+            }
+            try tx.commit();
+        }
+        try storage.split.run(io, std.testing.allocator, self.path, .{});
+    }
+
+    fn pipelineWith(self: *StopSite, patience: u32) !Pipeline {
+        return .init(io, std.testing.allocator, self.path, .{
+            .database_busy_timeout_milliseconds = 10,
+            .stop_patience_milliseconds = patience,
+            // Every announce is a full batch.
+            .pending_limit = 1,
+        });
+    }
+
+    /// Each has an entry for the main file.
+    fn publish(to: *Pipeline, user: u64, client: u8) !void {
+        var place = (try to.reserveCleanup(user)).?;
+        var item = fixture(place.observation_id);
+        item.principal_id = user;
+        item.session_tag = @splat(client);
+        item.peer_fingerprint = @splat(client);
+        item.client_classification = .warned;
+        place.publish(item);
+    }
+
+    fn clientsIn(file: *storage.Store) !u64 {
+        var tx = try file.read();
+        defer tx.deinit();
+        return storage.model.Clients.count(&tx);
+    }
+
+    fn warnings(pipeline: *Pipeline) !i64 {
+        var tx = try pipeline.store.read();
+        defer tx.deinit();
+        var total: i64 = 0;
+        var rows = try storage.model.Anomalies.scan(&tx, .{}, .{});
+        defer rows.deinit();
+        while (try rows.next()) |row| total += row.count;
+        return total;
+    }
+};
+
 test "at a stop, a file that cannot be written does not cost the others anything" {
     const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    const model = storage.model;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/t.db", .{&temporary.sub_path});
-    {
-        var store = try storage.ControlStore.initialize(allocator, path, 1);
-        defer store.close();
-        try seedTestIdentity(&store, "u0", true);
-        var tx = try store.write();
-        defer tx.deinit();
-        for (1..storage.partitions.count) |i| {
-            var name: [8]u8 = undefined;
-            _ = try model.createUser(&tx, .{ .name = try std.fmt.bufPrint(&name, "u{d}", .{i}), .created_at = 1 });
-        }
-        try tx.commit();
-    }
-    try storage.split.run(io, allocator, path, .{});
-    var pipeline = try Pipeline.init(io, allocator, path, .{
-        .database_busy_timeout_milliseconds = 10,
-        // Every announce is a full batch.
-        .pending_limit = 1,
-    });
+    var site: StopSite = undefined;
+    try site.init();
+    defer site.directory.cleanup();
+    var pipeline = try site.pipelineWith(300);
     defer pipeline.deinit();
-    const Announce = struct {
-        fn publish(to: *Pipeline, user: u64, client: u8) !void {
-            var place = (try to.reserve(user)).?;
-            var item = fixture(place.observation_id);
-            item.principal_id = user;
-            item.session_tag = @splat(client);
-            item.peer_fingerprint = @splat(client);
-            place.publish(item);
-        }
-    };
-    // Another thread is still busy with file 40 when the one of file 5 gives up.
+    // Another thread is still busy with file 40 when file 5 is given up.
     const slow = &pipeline.shards[40];
     slow.store.busy_timeout.?.milliseconds = 60_000;
     var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
     {
         var held = try pipeline.partitions.files[5].write();
         defer held.deinit();
         {
             var busy = try pipeline.partitions.files[40].write();
             defer busy.deinit();
-            for (1..storage.partitions.count + 1) |user| {
-                if (user != 5) try Announce.publish(&pipeline, user, 1);
+            for (1..StopSite.users + 1) |user| {
+                if (user != 5) try StopSite.publish(&pipeline, user, 1);
             }
             try tasks.concurrent(io, Pipeline.run, .{&pipeline});
             while (slow.phase.load(.acquire) != .writing) try io.sleep(.fromMilliseconds(1), .awake);
             // Waits behind the batch that is being written.
-            try Announce.publish(&pipeline, 40, 2);
-            try Announce.publish(&pipeline, 5, 1);
+            try StopSite.publish(&pipeline, 40, 2);
+            try StopSite.publish(&pipeline, 5, 1);
             pipeline.requestStop();
             // With fewer than four processors, one thread does all, and does not give
             // up before file 40 is free.
-            for (0..5000) |_| {
-                if (pipeline.gave_up.load(.acquire)) break;
+            for (0..2000) |_| {
+                if (pipeline.shards[5].write_gave_up.load(.acquire)) break;
                 try io.sleep(.fromMilliseconds(1), .awake);
             }
         }
         try tasks.await(io);
     }
     try std.testing.expectEqual(State.failed, pipeline.state());
-    for (pipeline.partitions.files, 0..) |*file, number| {
-        var tx = try file.read();
-        defer tx.deinit();
-        try std.testing.expectEqual(@as(usize, switch (number) {
+    try std.testing.expectEqual(1, pipeline.lost_at_stop);
+    for (pipeline.partitions.files, 0..) |*file, number|
+        try std.testing.expectEqual(@as(u64, switch (number) {
             5 => 0,
             40 => 2,
             else => 1,
-        }), try model.Clients.count(&tx));
+        }), try StopSite.clientsIn(file));
+}
+
+test "at a stop, a main file that cannot be written costs evidence and no credit" {
+    const io = std.testing.io;
+    var site: StopSite = undefined;
+    try site.init();
+    defer site.directory.cleanup();
+    for ([_]bool{ false, true }) |freed| {
+        var pipeline = try site.pipelineWith(if (freed) 30_000 else 300);
+        defer pipeline.deinit();
+        const before = try StopSite.warnings(&pipeline);
+        const client: u8 = if (freed) 3 else 1;
+        var tasks: std.Io.Group = .init;
+        defer tasks.cancel(io);
+        {
+            var held = try pipeline.store.write();
+            defer held.deinit();
+            try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+            // The second batch of each file comes while the evidence of the first
+            // waits. All accounts are safe while the main file is still locked.
+            for (1..3) |round| {
+                for (1..StopSite.users + 1) |user|
+                    try StopSite.publish(&pipeline, user, client + @as(u8, @intCast(round - 1)));
+                if (round == 2) pipeline.requestStop();
+                for (0..10_000) |_| {
+                    if (pipeline.committed_total.load(.acquire) == round * StopSite.users) break;
+                    try io.sleep(.fromMilliseconds(1), .awake);
+                } else return error.TestTimeout;
+            }
+            if (!freed) try tasks.await(io);
+        }
+        try tasks.await(io);
+        try std.testing.expectEqual(State.stopped, pipeline.state());
+        try std.testing.expectEqual(0, pipeline.pendingApprox());
+        for (pipeline.partitions.files) |*file|
+            try std.testing.expectEqual(client + 1, try StopSite.clientsIn(file));
+        try std.testing.expectEqual(if (freed) before + 2 * StopSite.users else 0, try StopSite.warnings(&pipeline));
     }
+}
+
+test "a stop waits for a database that is locked, and not without a reason" {
+    const io = std.testing.io;
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    try seedTestIdentity(&database.store, "patience", true);
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{ .database_busy_timeout_milliseconds = 10 });
+    defer pipeline.deinit();
+    try StopSite.publish(&pipeline, 1, 1);
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    {
+        var held = try database.store.write();
+        defer held.deinit();
+        try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+        pipeline.requestStop();
+        // It used to give up after ten attempts.
+        while (pipeline.commit_failure_total.load(.acquire) < 15 and pipeline.state() != .failed) try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const freed = std.Io.Clock.awake.now(io);
+    try tasks.await(io);
+    try std.testing.expect(freed.untilNow(io, .awake).toMilliseconds() < 5000);
+    try std.testing.expectEqual(State.stopped, pipeline.state());
+    try std.testing.expectEqual(1, try StopSite.clientsIn(&database.store));
+}
+
+test "records that were left out are counted although the main file failed" {
+    var site: StopSite = undefined;
+    try site.init();
+    defer site.directory.cleanup();
+    var pipeline = try site.pipelineWith(30_000);
+    defer pipeline.deinit();
+    const shard = &pipeline.shards[7];
+    {
+        // Damaged after the announce was applied.
+        try StopSite.publish(&pipeline, 7, 1);
+        _ = try pipeline.reduce(shard, true);
+        var tx = try pipeline.partitions.files[7].write();
+        defer tx.deinit();
+        const key = try storage.model.UserTotalsTable.keyFor(.{@as(i64, 7)});
+        try tx.putRaw(key.bytes(), "nonsense");
+        try tx.commit();
+    }
+    var lane: Lane = .{ .shards = pipeline.shards, .first = true };
+    {
+        var held = try pipeline.store.write();
+        defer held.deinit();
+        for (0..3) |_| _ = pipeline.commitPass(&lane, false);
+        try std.testing.expectEqual(1, pipeline.rejected_total.load(.monotonic));
+        try std.testing.expectEqual(0, pipeline.pendingApprox());
+    }
+    // As after a commit that reached the file but reported an error.
+    var attempted: ?writer.Result = null;
+    const target = pipeline.targetOf(shard);
+    const time: writer.Time = .{ .now = 1, .running = 1 };
+    try StopSite.publish(&pipeline, 7, 2);
+    try std.testing.expect(pipeline.commitPass(&lane, false));
+    try std.testing.expectEqual(1, try StopSite.warnings(&pipeline));
+    _ = try pipeline.reduce(shard, true);
+    for (0..2) |_|
+        try std.testing.expectEqual(1, (try writer.writeRecords(target, &shard.frozen, shard.number, time, &attempted)).rejections.count);
 }
 
 test "announces wait in the queues while the store cannot be read" {
@@ -1508,9 +1803,8 @@ test "a wrong clock never makes the clean-up delete a client" {
     slot.publish(item);
     const shard = &pipeline.shards[0];
     _ = try pipeline.reduce(shard, true);
-    var attempts: u8 = 0;
     var lane: Lane = .{ .shards = pipeline.shards, .first = true };
-    try std.testing.expect(pipeline.commitPass(&lane, false, &attempts));
+    try std.testing.expect(pipeline.commitPass(&lane, false));
     for (0..4) |_| {
         shard.sweep_due = 0;
         pipeline.maintain(&lane, false);

@@ -38,6 +38,24 @@ pub fn suffix(number: u8) [suffix_length]u8 {
     return .{ '.', 'p', '0' + number / 10, '0' + number % 10 };
 }
 
+pub const batch_key = [_]u8{ 0, 0, 'b' };
+
+/// In the main file: the last batch of a partition that left something there.
+pub fn batchKey(number: u8) [batch_key.len + 1]u8 {
+    return batch_key ++ [_]u8{number};
+}
+
+/// The number of the last batch in the file.
+pub fn lastBatch(tx: *Tx) !u64 {
+    return readNumber(tx, &batch_key);
+}
+
+pub fn readNumber(tx: *Tx, key: []const u8) !u64 {
+    const raw = try tx.getRaw(key) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return std.mem.readInt(u64, raw[0..8], .little);
+}
+
 /// Every file knows which site it belongs to and which one it is.
 pub const Identity = struct {
     site: [16]u8,
