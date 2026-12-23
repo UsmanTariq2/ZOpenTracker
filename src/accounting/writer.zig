@@ -1429,7 +1429,10 @@ test "traffic counted from another key is held to the speed envelope" {
 test "random socket orders earn exactly what the client moved" {
     var prng = std.Random.DefaultPrng.init(0x5EC0_0032);
     const random = prng.random();
-    for (0..200) |_| {
+    for (0..200) |round| {
+        // A client record has room for nine keys. More must earn no less and,
+        // above all, no more.
+        const sockets: usize = if (round % 2 == 0) 4 else 20;
         var items: std.ArrayList(observation_mod.Observation) = .empty;
         defer items.deinit(std.testing.allocator);
         // The model: a client run is worth its highest report.
@@ -1437,9 +1440,9 @@ test "random socket orders earn exactly what the client moved" {
         var counter: u64 = 0;
         var reported: u64 = 0;
         // Zero marks a socket that is not open yet.
-        var keys: [4]u8 = @splat(0);
+        var keys: [20]u8 = @splat(0);
         var next_key: u8 = 1;
-        for (0..40) |step| {
+        for (0..100) |step| {
             const id: u64 = step + 1;
             if (step == 0 or random.uintLessThan(u8, 12) == 0) {
                 // The client restarts without `stopped`, at zero.
@@ -1448,7 +1451,7 @@ test "random socket orders earn exactly what the client moved" {
                 reported = 0;
                 keys = @splat(0);
             } else counter += random.uintLessThan(u64, 1000);
-            const socket = &keys[random.uintLessThan(usize, keys.len)];
+            const socket = &keys[random.uintLessThan(usize, sockets)];
             // An open socket may be replaced: the network changed.
             const opens = socket.* == 0 or random.uintLessThan(u8, 8) == 0;
             if (opens) {
