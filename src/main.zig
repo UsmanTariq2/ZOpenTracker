@@ -9,10 +9,12 @@ pub const std_options: std.Options = .{
     .logFn = stdLog,
     // Every thread has this for a crash after a stack overflow, in builds with
     // safety checks. A stripped build prints one line then and needs no more; a
-    // stack trace needs far more.
+    // stack trace needs far more. macOS accepts no less than 32 KiB.
     .signal_stack_size = if (!std.debug.default_enable_segfault_handler)
         null
-    else if (builtin.strip_debug_info) 16 * 1024 else 256 * 1024,
+    else if (!builtin.strip_debug_info)
+        256 * 1024
+    else if (builtin.os.tag.isDarwin()) 32 * 1024 else 16 * 1024,
 };
 
 fn stdLog(

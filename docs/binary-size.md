@@ -81,8 +81,10 @@ compile out stack tracing.
   parsing per route. Moving route handlers into separate non-inlined
   functions sharing one parse helper should shrink it. Measure before
   changing.
-- **Per-thread memory.** This does not affect file size. The default 256 KiB
-  `signal_stack_size` (the `.tbss` section) is reserved per thread.
+- **Per-thread memory.** This does not affect file size. Done: stripped builds with
+  safety checks have a `signal_stack_size` (the `.tbss` section) of 16 KiB per
+  thread, or 32 KiB on macOS, instead of 256 KiB. Builds without safety checks have
+  none.
 
 ## TLS size work
 
