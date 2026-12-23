@@ -240,6 +240,9 @@ pub const Server = struct {
             } else null;
         defer if (management_server) |*server| server.deinit(self.io);
 
+        const udp_memory = try udp_io.WorkerMemory.alloc(self.allocator, @max(self.config.udp.workers, 1));
+        defer udp_io.WorkerMemory.free(self.allocator, udp_memory);
+
         const network = self.config.network;
         const management = self.config.management;
         var tracker_poller: Poller = try .init(self.io);
@@ -352,6 +355,7 @@ pub const Server = struct {
             try self.background_tasks.concurrent(self.io, udpTask, .{
                 self,
                 udp_sockets[worker_index % udp_sockets.len],
+                &udp_memory[worker_index],
                 @as(usize, self.config.network.tcp_workers) + worker_index,
             });
         if (self.accounting != null)
@@ -383,14 +387,17 @@ pub const Server = struct {
             self.config.reachability.workers *
                 @intFromBool(self.reachability != null) +
             @intFromBool(self.local_network != null);
-        const startup_deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(5),
-        );
-        while (self.background_started.load(.acquire) != expected_background) {
-            if (std.Io.Clock.awake.now(self.io).nanoseconds >=
-                startup_deadline.nanoseconds)
-                return error.BackgroundStartupTimeout;
+        // Many workers on a busy machine take their time, so only a standstill
+        // is an error.
+        var started: usize = 0;
+        var changed_at = std.Io.Clock.awake.now(self.io);
+        while (started != expected_background) {
             try self.io.sleep(.fromMilliseconds(1), .awake);
+            const now = std.Io.Clock.awake.now(self.io);
+            const before = started;
+            started = self.background_started.load(.acquire);
+            if (started != before) changed_at = now;
+            if (changed_at.durationTo(now).toSeconds() >= 5) return error.BackgroundStartupTimeout;
         }
         self.ready.store(true, .release);
         defer self.ready.store(false, .release);
@@ -1573,10 +1580,12 @@ pub const Server = struct {
     fn udpTask(
         self: *Server,
         socket: listener.UdpSocket,
+        memory: *udp_io.WorkerMemory,
         worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         udp_io.runWorker(self.allocator, self.io, socket, .{
+            .memory = memory,
             .backend = switch (self.udp_plan.io_backend) {
                 .uring => .uring,
                 .mmsg => .mmsg,
