@@ -131,6 +131,8 @@ pub const Pair = struct {
     seeding_epoch: u64 = 0,
     seeding: std.ArrayList(model.SeedingSpan) = .empty,
     clients: std.ArrayList(Client) = .empty,
+    /// Where each client is, once there are more than `searched_clients`.
+    places: std.AutoHashMapUnmanaged([16]u8, u32) = .empty,
     held: std.ArrayList(Held) = .empty,
     /// Credited seeding for the bonus.
     intervals: std.ArrayList(Interval) = .empty,
@@ -143,16 +145,46 @@ pub const Pair = struct {
     fn destroy(self: *Pair, allocator: std.mem.Allocator) void {
         for (self.clients.items) |*client| client.deinit(allocator);
         self.clients.deinit(allocator);
+        self.places.deinit(allocator);
         self.seeding.deinit(allocator);
         self.held.deinit(allocator);
         self.intervals.deinit(allocator);
         allocator.destroy(self);
     }
 
+    /// Nearly every pair has one client, so few are simply searched.
+    const searched_clients = 16;
+
     fn find(self: *const Pair, fingerprint: [16]u8) ?*Client {
+        if (self.places.size != 0)
+            return if (self.places.get(fingerprint)) |place| &self.clients.items[place] else null;
         for (self.clients.items) |*client|
             if (std.mem.eql(u8, &client.fingerprint, &fingerprint)) return client;
         return null;
+    }
+
+    /// `client` is not in the list yet.
+    fn add(self: *Pair, allocator: std.mem.Allocator, client: Client) !*Client {
+        const place = self.clients.items.len;
+        if (place < searched_clients) {
+            try self.clients.ensureTotalCapacityPrecise(allocator, place + 1);
+        } else {
+            try self.clients.ensureUnusedCapacity(allocator, 1);
+            const first: usize = if (self.places.size == 0) 0 else place;
+            try self.places.ensureUnusedCapacity(allocator, @intCast(place + 1 - first));
+            for (self.clients.items[first..], first..) |old, index|
+                self.places.putAssumeCapacity(old.fingerprint, @intCast(index));
+            self.places.putAssumeCapacity(client.fingerprint, @intCast(place));
+        }
+        self.clients.appendAssumeCapacity(client);
+        return &self.clients.items[place];
+    }
+
+    /// Everything that grows with the number of announces.
+    fn listed(self: *const Pair) usize {
+        var total = self.held.items.len + self.intervals.items.len;
+        for (self.clients.items) |client| total += client.completions.items.len;
+        return total;
     }
 };
 
@@ -255,6 +287,9 @@ pub const Batch = struct {
     /// Pairs with a stop or completion, which should not wait for the next full
     /// batch.
     urgent: std.ArrayList(PairKey) = .empty,
+    /// Over all pairs: their clients, and what `Pair.listed` counts.
+    clients: usize = 0,
+    listed: usize = 0,
 
     pub fn deinit(self: *Batch) void {
         const allocator = self.allocator;
@@ -275,6 +310,14 @@ pub const Batch = struct {
         return self.pairs.count() == 0 and self.evidence.items.len == 0;
     }
 
+    /// How large it is, in units of a pair with one client. Whatever a member
+    /// can make grow counts, so no list grows without limit while the store
+    /// cannot be written to.
+    pub fn size(self: *const Batch) usize {
+        return @max(self.pairs.count(), self.clients, self.listed, self.addresses.count(), self.events.count()) +
+            self.evidence.items.len;
+    }
+
     /// Moves the urgent pairs into a batch of their own.
     pub fn takeUrgent(self: *Batch) !Batch {
         var taken: Batch = .{ .allocator = self.allocator };
@@ -283,7 +326,11 @@ pub const Batch = struct {
         for (self.urgent.items) |key| {
             const entry = self.pairs.fetchRemove(key) orelse continue;
             taken.pairs.putAssumeCapacity(key, entry.value);
+            taken.clients += entry.value.clients.items.len;
+            taken.listed += entry.value.listed();
         }
+        self.clients -= taken.clients;
+        self.listed -= taken.listed;
         self.urgent.clearRetainingCapacity();
         return taken;
     }
@@ -427,6 +474,7 @@ pub const Batch = struct {
                 amounts.credited_uploaded = 0;
             }
             pair.amounts.add(amounts);
+            self.listed += @as(usize, @intFromBool(held)) + @intFromBool(listed) + @intFromBool(reduction.snatch);
             if (listed) pair.intervals.appendAssumeCapacity(.{ .ended_at = wall, .seconds = coverage.credited });
             if (reduction.snatch) {
                 if (client.completions.items.len == 0) client.earlier_completion = client.completion;
@@ -508,10 +556,9 @@ pub const Batch = struct {
                 try copyExactly(model.FormerKey, allocator, &client.former_keys, stored.former_keys);
             }
         }
-        try pair.clients.ensureTotalCapacityPrecise(allocator, pair.clients.items.len + 1);
-        const slot = pair.clients.addOneAssumeCapacity();
-        slot.* = client;
-        return slot;
+        const added = try pair.add(allocator, client);
+        self.clients += 1;
+        return added;
     }
 
     fn addAddress(self: *Batch, user_id: i64, observation: Observation) !void {

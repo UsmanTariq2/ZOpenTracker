@@ -43,7 +43,8 @@ pub const Options = struct {
     wal_checkpoint_interval_seconds: u32 = 60,
     evidence_prune_interval_seconds: u32 = 3600,
     evidence_prune_batch: usize = 256,
-    /// A batch is written early when this many users and torrents wait in it.
+    /// A batch is written early when this many users and torrents, clients or
+    /// addresses wait in it.
     /// Each takes about 700 bytes, and a second batch may be on its way to the
     /// drive.
     pending_limit: usize = 262_144,
@@ -402,7 +403,7 @@ pub const Pipeline = struct {
         // Before the snapshot is taken: a commit that ended before is in it.
         const idle = shard.phase.load(.acquire) == .idle;
         if (idle) shard.frozen.deinit();
-        const crowded = shard.active.pairs.count() >= self.options.pending_limit;
+        const crowded = shard.active.size() >= self.options.pending_limit;
 
         // Whatever arrived until now is either in a queue or already here.
         const wall = std.Io.Clock.real.now(self.io).toSeconds() - arrival_margin_seconds;
@@ -473,7 +474,7 @@ pub const Pipeline = struct {
             if (shard.waiting.items.len == 0) advance(shard, received_until);
             return;
         }
-        if (stopping or now >= shard.full_due or shard.active.pairs.count() >= self.options.pending_limit) {
+        if (stopping or now >= shard.full_due or shard.active.size() >= self.options.pending_limit) {
             shard.frozen = shard.active;
             shard.active = .{ .allocator = self.allocator };
             shard.frozen_complete_until = received_until;

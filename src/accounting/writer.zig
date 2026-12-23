@@ -1706,6 +1706,43 @@ fn sweepAll(target: Target, time: Time) !usize {
     return error.SweepNotFinished;
 }
 
+test "one member with thousands of clients keeps every one, and they count" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "Alice");
+    const clients = 3000;
+    var batch: Batch = .{ .allocator = std.testing.allocator };
+    defer batch.deinit();
+    var rejections: Rejections = .{};
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        const policy = try batch_mod.Policy.load(&tx);
+        for (1..3) |round| for (0..clients) |i| {
+            var item = fixture(round * clients + i, round);
+            std.mem.writeInt(u64, item.peer_fingerprint[0..8], i, .little);
+            item.event = if (round == 1) .started else .completed;
+            item.uploaded = if (round == 1) 0 else i;
+            item.left = if (round == 1) 1 else 0;
+            _ = try reduce(&batch, .{ .records = &tx, .main = &tx }, policy, testing_options, item, &rejections);
+        };
+    }
+    try std.testing.expectEqual(0, rejections.count);
+    try std.testing.expectEqual(clients, batch.size());
+    try std.testing.expectEqual(clients, batch.listed);
+    var urgent = try batch.takeUrgent();
+    defer urgent.deinit();
+    try std.testing.expectEqual(clients, urgent.size());
+    try std.testing.expectEqual(0, batch.clients + batch.listed);
+    _ = try write(.{ .records = store, .main = store }, &urgent, 1, .{ .now = 1100, .running = 1 });
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(clients, try model.Clients.count(&tx));
+    try std.testing.expectEqual(clients, try model.Snatches.count(&tx));
+    try std.testing.expectEqual(clients * (clients - 1) / 2, (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.raw_uploaded);
+}
+
 test "evidence that cannot be written is left out" {
     var fixture_store = try storage.TestStore.init(std.testing.allocator);
     defer fixture_store.deinit(std.testing.allocator);
