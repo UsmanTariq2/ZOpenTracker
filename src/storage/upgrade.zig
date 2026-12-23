@@ -1400,8 +1400,10 @@ const Old = struct {
 test "a database of 0.3 is converted and its file kept as it was" {
     var old = try Old.init();
     defer old.deinit();
-    try std.testing.expectError(error.SchemaUpgradeRequired, Store.open(Old.gpa, old.names.database, false));
     const before = try old.digest(old.names.database);
+    try std.testing.expectError(error.SchemaUpgradeRequired, Store.open(Old.gpa, old.names.database, false));
+    try std.testing.expectError(error.SchemaUpgradeRequired, Store.openExclusive(Old.gpa, old.names.database));
+    try std.testing.expectEqual(before, try old.digest(old.names.database));
     try std.testing.expectEqual(Outcome.upgraded, try old.upgrade());
     try old.expectNew();
     try std.testing.expectEqual(before, try old.digest(old.names.kept));

@@ -147,15 +147,26 @@ pub const Store = struct {
         read_only: bool,
         maximum_size_gib: ?u32,
     ) !Store {
+        if (!read_only) try leaveOlderAlone(allocator, path);
         var store = try acquire(allocator, path, if (read_only) .read_only else .existing, maximum_size_gib);
         errdefer store.close();
         try store.checkFormat();
         return store;
     }
 
+    /// libmdbx writes to a file as soon as it opens it for writing. One of an
+    /// older format must stay as it is.
+    fn leaveOlderAlone(allocator: std.mem.Allocator, path: []const u8) !void {
+        // The open that follows reports any other problem.
+        var store = openAnyFormat(allocator, path) catch return;
+        defer store.close();
+        store.checkFormat() catch |err| if (err == error.SchemaUpgradeRequired) return err;
+    }
+
     /// Opens an existing store for writing and keeps every other process
     /// out. error.Busy when one, such as a running tracker, has it open.
     pub fn openExclusive(allocator: std.mem.Allocator, path: []const u8) !Store {
+        try leaveOlderAlone(allocator, path);
         var store = try acquire(allocator, path, .exclusive, null);
         errdefer store.close();
         try store.checkFormat();
