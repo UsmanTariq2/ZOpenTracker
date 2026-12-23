@@ -1231,6 +1231,40 @@ test "a split site accounts every user in the right file, also after a restart" 
     }
 }
 
+test "what an urgent write leaves behind is written at a clean stop" {
+    const io = std.testing.io;
+    const model = storage.model;
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    try seedTestIdentity(&database.store, "Alice", true);
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{ .queue_capacity = 64 });
+    defer pipeline.deinit();
+    const shard = &pipeline.shards[0];
+    // Every pair is urgent.
+    for ([_]@FieldType(observation.Observation, "event"){ .started, .stopped }, 1..) |event, sequence| {
+        var place = (try pipeline.reserve(1)).?;
+        var item = fixture(place.observation_id);
+        item.event = event;
+        item.session_sequence = sequence;
+        item.flags = .{ .inserted_session = event == .started, .removed_session = event == .stopped };
+        item.client_classification = .warned;
+        place.publish(item);
+    }
+    shard.full_due = std.math.maxInt(i64);
+    _ = try pipeline.reduce(shard, false);
+    try std.testing.expectEqual(1, shard.frozen.pairs.count());
+    try std.testing.expectEqual(0, shard.active.pairs.count());
+
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    pipeline.requestStop();
+    try tasks.await(io);
+    var tx = try database.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(1, try model.SourceAddresses.count(&tx));
+    try std.testing.expectEqual(1, try model.Anomalies.count(&tx));
+}
+
 test "announces wait in the queues while the store cannot be read" {
     var database = try storage.TestStore.init(std.testing.allocator);
     defer database.deinit(std.testing.allocator);

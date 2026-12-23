@@ -29,4 +29,3 @@ with one writer.
 - **Adjustments** store their request ID in the partition, so a retry after a crash
   between the two files changes nothing.
 - **Torrent pages** ask every partition. Backup covers all files or fails.
-
