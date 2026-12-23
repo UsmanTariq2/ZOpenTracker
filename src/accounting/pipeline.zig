@@ -785,7 +785,8 @@ fn fixture(id: observation.ObservationId) observation.Observation {
         .downloaded = 0,
         .left = 1,
         .observed_monotonic_seconds = 1,
-        .observed_wall_seconds = 1,
+        // Clients that were not seen for 30 days are deleted.
+        .observed_wall_seconds = std.Io.Clock.real.now(std.testing.io).toSeconds(),
         .policy_generation = 1,
         .announce_key = 1,
         .upload_multiplier_bp = 10_000,
@@ -1291,7 +1292,7 @@ test "hundreds of producers share the queues, and every client stays in order" {
                 item.uploaded = i * 10;
                 item.event = .none;
                 item.observed_monotonic_seconds = 100 + i;
-                item.observed_wall_seconds = @intCast(1000 + i);
+                item.observed_wall_seconds += @intCast(i);
                 slot.publish(item);
             }
             _ = done.fetchAdd(1, .monotonic);
