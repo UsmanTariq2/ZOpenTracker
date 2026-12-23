@@ -824,12 +824,13 @@ pub const Harness = struct {
         const deadline = nowMs(h.io) + 10_000;
         while (nowMs(h.io) < deadline) {
             if (p.exited()) return fail("{s} exited during startup: {f}", .{ p.name, p.term });
-            if (api.call("GET", "health", null, null)) |response| {
+            // `health` answers a moment earlier, while workers still start.
+            if (api.call("GET", "ready", null, null)) |response| {
                 if (response.status == 200) return;
             } else |err| try tolerate(err);
             sleepMs(h.io, 50);
         }
-        return fail("{s} management did not become healthy", .{p.name});
+        return fail("{s} management did not become ready", .{p.name});
     }
 
     /// Polls a UDP BEP 15 connect until the tracker answers.

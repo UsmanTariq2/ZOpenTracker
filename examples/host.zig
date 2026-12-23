@@ -42,7 +42,10 @@ pub fn main(init: std.process.Init) !void {
         .body = "{\"name\":\"alice\"}",
     });
     defer created.deinit(allocator);
-    if (created.status != 201) return error.UserNotCreated;
+    if (created.status != 201) {
+        std.debug.print("unexpected reply {d}: {s}\n", .{ created.status, created.body });
+        return error.UserNotCreated;
+    }
 
     var users = try host.manage(allocator, .{ .path = "users?limit=10", .token = &token });
     defer users.deinit(allocator);

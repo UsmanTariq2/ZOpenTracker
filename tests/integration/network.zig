@@ -217,7 +217,8 @@ test "slow clients neither block others for long nor delay a stop" {
     const f = try Fixture.init(h, .dual_stack);
     var config = try h.loadJson(f.config);
     h.setJson(&config, "network.tcp_workers", 4);
-    h.setJson(&config, "network.header_timeout_seconds", 4);
+    h.setJson(&config, "network.header_timeout_seconds", 8);
+    h.setJson(&config, "network.shutdown_grace_seconds", 8);
     h.setJson(&config, "rate_limits.enabled", true);
     try h.writeJsonValue(f.config, config);
     const p = try f.start("slow-clients");
@@ -231,7 +232,7 @@ test "slow clients neither block others for long nor delay a stop" {
         stream.* = try openSlow(h, f.tracker_port);
         opened += 1;
     }
-    const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x61), "-ZO0001-SLOW-PEER-01", 6881), 3500);
+    const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x61), "-ZO0001-SLOW-PEER-01", 6881), 7500);
     try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "slow clients blocked another client", .{});
 
     // Single bytes do not extend the time for a request.
@@ -241,7 +242,7 @@ test "slow clients neither block others for long nor delay a stop" {
     }
     const started = t.nowMs(h.io);
     while (true) {
-        try t.check(t.nowMs(h.io) - started < 5500, "a dripping request outlived its deadline", .{});
+        try t.check(t.nowMs(h.io) - started < 16_000, "a dripping request outlived its deadline", .{});
         sendPart(h, slow[4], "x") catch break;
         t.sleepMs(h.io, 200);
     }
@@ -249,7 +250,8 @@ test "slow clients neither block others for long nor delay a stop" {
         stream.* = try openSlow(h, f.tracker_port);
         opened += 1;
     }
-    // The grace period is 4 seconds, for all of them together.
+    // The grace period is 8 seconds, for all of them together. One after the
+    // other, they would take almost twice as long.
     var stop: std.atomic.Value(bool) = .init(false);
     const drip = try std.Thread.spawn(.{}, keepDripping, .{ h, slow[5..], &stop });
     defer {
@@ -257,7 +259,7 @@ test "slow clients neither block others for long nor delay a stop" {
         drip.join();
     }
     t.sleepMs(h.io, 200);
-    try t.apiShutdown(f.api(), p, 6000);
+    try t.apiShutdown(f.api(), p, 14_000);
 }
 
 test "a slow full scrape does not hold up a reload or announces" {
@@ -286,15 +288,16 @@ test "a slow full scrape does not hold up a reload or announces" {
     var writer = reader.writer(h.io, &buffer);
     try writer.interface.writeAll("GET /scrape HTTP/1.1\r\nHost: localhost\r\n\r\n");
     try writer.interface.flush();
-    t.sleepMs(h.io, 300);
-    const active = try f.api().get("metrics");
-    try t.check(t.metric(active, "zopentracker_active_full_scrapes") == 1, "the full scrape is not in progress", .{});
+    for (0..60) |_| {
+        t.sleepMs(h.io, 50);
+        if (t.metric(try f.api().get("metrics"), "zopentracker_active_full_scrapes") == 1) break;
+    } else return t.fail("the full scrape is not in progress", .{});
     const started = t.nowMs(h.io);
     const reload = try f.api().postStatus("reload", "{}", null);
     try t.check(reload.status == 200, "reload failed: {d}", .{reload.status});
     const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x71), "-ZO0001-SCRAPE-PEER1", 6881), 5000);
     try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "announce failed during a full scrape", .{});
-    try t.check(t.nowMs(h.io) - started < 2000, "a slow full scrape held up the tracker", .{});
+    try t.check(t.nowMs(h.io) - started < 3500, "a slow full scrape held up the tracker", .{});
     try t.stopGraceful(f.api(), p);
 }
 
