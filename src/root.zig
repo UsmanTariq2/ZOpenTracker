@@ -56,6 +56,7 @@ test {
     _ = commands;
     _ = @import("core/maintenance.zig");
     _ = @import("runtime/connection_queue.zig");
+    _ = @import("heap.zig");
     _ = @import("runtime/http3.zig");
     _ = @import("core/tag_index.zig");
     _ = @import("core/expiry_test.zig");
