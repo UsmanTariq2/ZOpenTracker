@@ -543,6 +543,8 @@ pub const Service = struct {
                 if (row.enabled) enabled += 1;
             }
             if (enabled <= 1) return error.LastEnabledAdmin;
+            if (admin.enabled and !try accessOutlasts(&tx, .{ .admin = admin.id }, now))
+                return error.LastLiveAdminToken;
         }
         admin.enabled = state == .enabled;
         try updateRow(model.Admins, &tx, admin);
@@ -749,7 +751,7 @@ pub const Service = struct {
         var token = try model.AdminTokens.get(&tx, .{@as(i64, @intCast(token_id))}) orelse
             return error.AdminTokenNotFound;
         if (!liveToken(token, now)) return error.AdminTokenNotFound;
-        if (try countLiveEnabledTokens(&tx, token.id, now) == 0) return error.LastLiveAdminToken;
+        if (!try accessOutlasts(&tx, .{ .token = token.id }, now)) return error.LastLiveAdminToken;
         token.revoked_at = now;
         try updateRow(model.AdminTokens, &tx, token);
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
@@ -4861,17 +4863,27 @@ fn liveToken(token: model.AdminToken, now: i64) bool {
         (token.expires_at == null or token.expires_at.? > now);
 }
 
-/// Live tokens of enabled administrators other than `excluded_token_id`.
-fn countLiveEnabledTokens(tx: *Tx, excluded_token_id: i64, now: i64) !usize {
-    var total: usize = 0;
+const forever = std.math.maxInt(i64);
+
+/// Whether administrators keep access for at least as long without `removed`
+/// as with it. A token without expiry lasts forever, so the last one of those
+/// stays. While every token expires, the one that lasts longest does.
+fn accessOutlasts(tx: *Tx, removed: union(enum) { token: i64, admin: i64 }, now: i64) !bool {
+    var kept: i64 = 0;
+    var lost: i64 = 0;
     var it = try model.AdminTokens.scan(tx, .{}, .{});
     defer it.deinit();
     while (try it.next()) |token| {
-        if (token.id == excluded_token_id or !liveToken(token, now)) continue;
+        if (!liveToken(token, now)) continue;
         const admin = try model.Admins.get(tx, .{token.admin_id}) orelse continue;
-        if (admin.enabled) total += 1;
+        if (!admin.enabled) continue;
+        const end = if (switch (removed) {
+            .token => |id| token.id == id,
+            .admin => |id| admin.id == id,
+        }) &lost else &kept;
+        end.* = @max(end.*, token.expires_at orelse forever);
     }
-    return total;
+    return kept >= lost and kept != 0;
 }
 
 fn liveCredential(credential: model.TrackerCredential, now: i64) bool {
@@ -5642,6 +5654,48 @@ test "administrator creation is secret-safe and prevents total disablement" {
         @as(?i64, 1),
         (try auditEvent(store, &tx, "admin.add")).admin_token_id,
     );
+}
+
+test "a token that expires is never the last way in" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    const root_raw: [64]u8 = @splat('a');
+    var root_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&root_raw, &root_digest, .{});
+    _ = try store.createFirstAdmin(std.testing.allocator, "root", root_digest, 100);
+    var service = testService(store);
+    const root = (try service.authenticate(&root_raw, 101)).?;
+    try std.testing.expectEqual(null, try service.adminAccessEnds(101));
+
+    // Token 1 (root) never expires, 2 and 3 (operator) do.
+    var added = try service.addAdmin(root, "add", @splat(1), "operator", 1000, 200);
+    defer added.deinit();
+    var issued = try service.issueAdminToken(root, "issue", @splat(2), "operator", null, 5000, 200);
+    defer issued.deinit();
+    try std.testing.expectError(error.LastLiveAdminToken, service.revokeAdminToken(root, "revoke-1", @splat(3), 1, 201));
+    try std.testing.expectError(error.LastLiveAdminToken, service.setAdminState(root, "disable-root", @splat(4), "root", .disabled, 201));
+
+    // 0.3.1 allowed that, so a store can have only tokens that expire.
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        var token = (try model.AdminTokens.get(&tx, .{1})).?;
+        token.revoked_at = 202;
+        try updateRow(model.AdminTokens, &tx, token);
+        try tx.commit();
+    }
+    try std.testing.expectEqual(5200, try service.adminAccessEnds(203));
+    try std.testing.expectError(error.LastLiveAdminToken, service.revokeAdminToken(root, "revoke-3", @splat(5), 3, 203));
+    var revoked = try service.revokeAdminToken(root, "revoke-2", @splat(6), 2, 203);
+    defer revoked.deinit();
+    // Rotation is the way out: the new token does not expire.
+    var rotated = try service.rotateAdminToken(root, "rotate-3", @splat(7), 3, 204);
+    defer rotated.deinit();
+    try std.testing.expectEqual(null, try service.adminAccessEnds(205));
+    // The root administrator has no live token left and may go.
+    var disabled = try service.setAdminState(root, "disable-root-2", @splat(8), "root", .disabled, 205);
+    defer disabled.deinit();
 }
 
 test "idempotency lookup distinguishes replay from digest conflict" {
