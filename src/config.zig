@@ -60,9 +60,14 @@ pub const Tls = struct {
     private_key_file: []const u8,
     minimum_version: TlsMinimumVersion = .tls1_2,
     handshake_timeout_seconds: u32 = 5,
-    max_concurrent_handshakes: usize = 512,
+    /// Null follows the number of connections.
+    max_concurrent_handshakes: ?usize = null,
     /// Use renewed certificate files without a restart or a request.
     auto_reload: bool = true,
+
+    pub fn handshakes(self: Tls, connections: usize) usize {
+        return self.max_concurrent_handshakes orelse @min(4096, connections);
+    }
 };
 
 pub const TrackerTcp = struct {
@@ -345,8 +350,8 @@ pub const Config = struct {
             if (tls.handshake_timeout_seconds == 0 or
                 tls.handshake_timeout_seconds >
                     self.network.shutdown_grace_seconds or
-                tls.max_concurrent_handshakes == 0 or
-                tls.max_concurrent_handshakes >
+                tls.handshakes(self.network.max_connections) == 0 or
+                tls.handshakes(self.network.max_connections) >
                     self.network.max_connections)
                 return error.InvalidTlsLimit;
         } else if (self.tracker_tcp.tls != null) {
@@ -430,10 +435,10 @@ pub const Config = struct {
                 return error.InvalidManagementTlsPath;
             if (management_tls.handshake_timeout_seconds == 0 or
                 management_tls.handshake_timeout_seconds > 30 or
-                management_tls.max_concurrent_handshakes == 0 or
-                management_tls.max_concurrent_handshakes >
+                management_tls.handshakes(self.management.max_connections) == 0 or
+                management_tls.handshakes(self.management.max_connections) >
                     self.management.max_connections or
-                management_tls.max_concurrent_handshakes <
+                management_tls.handshakes(self.management.max_connections) <
                     self.management.workers)
                 return error.InvalidManagementTlsLimit;
         } else if (self.management.tls != null) {
@@ -982,6 +987,12 @@ test "remote management is disabled by default and strictly TLS only" {
         .max_concurrent_handshakes = 16,
     };
     try config.validate();
+
+    // Without a number, handshakes may take every connection up to 4096.
+    config.management.tls.?.max_concurrent_handshakes = null;
+    try config.validate();
+    try std.testing.expectEqual(64, config.management.tls.?.handshakes(64));
+    try std.testing.expectEqual(4096, config.management.tls.?.handshakes(50_000));
 
     config.management.bind = "::1";
     try std.testing.expectError(

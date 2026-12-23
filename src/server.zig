@@ -245,6 +245,7 @@ pub const Server = struct {
 
         const network = self.config.network;
         const management = self.config.management;
+        const connection_limit = self.connectionLimit();
         var tracker_poller: Poller = try .init(self.io);
         defer tracker_poller.deinit(self.io, self.allocator);
         var tracker_listeners = [1]connections.Listener{try .init(
@@ -256,13 +257,13 @@ pub const Server = struct {
             &self.connections_end,
             &self.tracker_connections,
             .{
-                .limit = self.connectionLimit(),
+                .limit = connection_limit,
                 // More than a quarter should not go to whoever is slow.
                 .memory_limit = @intCast(std.math.clamp((runtime_cpus.memory(self.io) orelse 1 << 30) / 4, 16 << 20, 1 << 30) / 1024),
                 .header_seconds = network.header_timeout_seconds,
                 .write_seconds = network.write_timeout_seconds,
                 .certificate = if (self.config.tcpTransport() == .tls) &self.tracker_certificate else null,
-                .handshake_limit = if (self.config.tracker_tcp.tls) |value| value.max_concurrent_handshakes else 0,
+                .handshake_limit = if (self.config.tracker_tcp.tls) |value| value.handshakes(connection_limit) else 0,
                 .handshake_seconds = if (self.config.tracker_tcp.tls) |value| value.handshake_timeout_seconds else 0,
             },
         )};
@@ -303,7 +304,7 @@ pub const Server = struct {
                     .header_seconds = management.header_timeout_seconds,
                     .write_seconds = management.write_timeout_seconds,
                     .certificate = &self.management_certificate,
-                    .handshake_limit = management.tls.?.max_concurrent_handshakes,
+                    .handshake_limit = management.tls.?.handshakes(management.max_connections),
                     .handshake_seconds = management.tls.?.handshake_timeout_seconds,
                 },
             ));
@@ -3960,7 +3961,7 @@ pub const Server = struct {
                 .max_sessions = self.config.tracker.max_sessions,
                 .max_connections = self.config.network.max_connections,
                 .max_tls_handshakes = if (self.config.tracker_tcp.tls) |tls_config|
-                    tls_config.max_concurrent_handshakes
+                    tls_config.handshakes(self.config.network.max_connections)
                 else
                     0,
                 .max_peers_per_swarm = self.config.tracker.max_peers_per_swarm,
@@ -4124,14 +4125,7 @@ pub const Server = struct {
                 else
                     0,
                 .management_max_tls_handshakes = if (self.config.management.remote_enabled)
-                    @min(
-                        @as(
-                            usize,
-                            self.config.management.workers,
-                        ),
-                        self.config.management.tls.?
-                            .max_concurrent_handshakes,
-                    )
+                    self.config.management.tls.?.handshakes(self.config.management.max_connections)
                 else
                     0,
                 .tracker_certificate_expires_at = if (self.tracker_certificate.lifetime(self.io)) |life| life.ends else null,
