@@ -439,9 +439,12 @@ pub const Listener = struct {
             var node = self.silent.first;
             for (0..candidates) |_| {
                 const connection: *Connection = @fieldParentPtr("by_silence", node orelse break);
-                if (time - connection.opened_at < silence_milliseconds) break;
-                if (connection.waiting) return connection;
                 node = node.?.next;
+                if (time - connection.opened_at < silence_milliseconds) break;
+                if (!connection.waiting) continue;
+                // When the workers are held up, it may only seem silent.
+                if (!(connection.stream.hasInput() catch false)) return connection;
+                self.forgetSilence(connection);
             }
         }
         const counts = switch (shortage) {
@@ -647,6 +650,20 @@ test "who has to leave when there is no room" {
     try std.testing.expectEqual(null, try f.enter(6, 0));
     for ([_]*Connection{ active, other, fresh, next }) |connection| f.owner.close(connection);
     try std.testing.expect(f.owner.isEmpty());
+}
+
+test "a request that no worker has got to yet is not silence" {
+    var f: Fixture = undefined;
+    try f.init(.{ .limit = 1, .header_seconds = 5, .write_seconds = 5 });
+    defer f.deinit();
+    const early = (try f.enter(1, 200)).?;
+    try f.owner.park(early, .read, false);
+    var writer = f.clients[0].writer(Fixture.io, &.{});
+    try writer.interface.writeAll("G");
+    while (!try early.stream.hasInput()) {}
+    try std.testing.expectEqual(null, try f.enter(2, 0));
+    try std.testing.expect(f.owner.resumed(early));
+    f.owner.close(early);
 }
 
 test "connections end at their deadline, and silent ones when stopping" {
