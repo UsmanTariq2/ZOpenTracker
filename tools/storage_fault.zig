@@ -19,9 +19,9 @@ pub fn main(init: std.process.Init) !void {
         defer store.close();
         var tx = try store.read();
         defer tx.deinit();
-        var sessions = try model.Sessions.scan(&tx, .{}, .{ .reverse = true });
+        var sessions = try model.Clients.scanIndex(&tx, 0, .{}, .{ .reverse = true });
         defer sessions.deinit();
-        const latest = try sessions.next() orelse return error.UnexpectedAccountingCounters;
+        const latest = (try sessions.next() orelse return error.UnexpectedAccountingCounters).latest();
         if (latest.last_uploaded != expected_uploaded or
             latest.last_downloaded != expected_downloaded)
             return error.UnexpectedAccountingCounters;
@@ -77,16 +77,23 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (args.len == 3 and std.mem.eql(u8, args[1], "accounting-counts")) {
-        // Prints "<ledger rows> <incident count sum>" for benchmarks.
+        // Prints "<announces accounted for> <incident count sum>" for
+        // benchmarks. A session's sequence number counts its announces.
         var store = try control_store.Store.open(allocator, args[2], true);
         defer store.close();
         var tx = try store.read();
         defer tx.deinit();
         var incidents: i64 = 0;
         for (try model.Incidents.collect(&tx, .{})) |incident| incidents += incident.count;
+        var announces: u64 = 0;
+        var sessions = try model.Clients.scan(&tx, .{}, .{});
+        defer sessions.deinit();
+        while (try sessions.next()) |session| for (session.keys) |key| {
+            announces += key.last_sequence;
+        };
         var buffer: [64]u8 = undefined;
         var stdout = std.Io.File.stdout().writer(init.io, &buffer);
-        try stdout.interface.print("{d} {d}\n", .{ try model.Ledger.count(&tx), incidents });
+        try stdout.interface.print("{d} {d}\n", .{ announces, incidents });
         try stdout.interface.flush();
         return;
     }

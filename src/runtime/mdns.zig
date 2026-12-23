@@ -695,8 +695,9 @@ pub const Responder = struct {
                 ours[ours_len] = resource;
                 ours_len += 1;
             };
-            std.mem.sort(Resource, list[0..len], {}, Resource.lessThan);
-            std.mem.sort(Resource, ours[0..ours_len], {}, Resource.lessThan);
+            // At most `capacity`, whatever the network sends.
+            std.sort.insertion(Resource, list[0..len], {}, Resource.lessThan);
+            std.sort.insertion(Resource, ours[0..ours_len], {}, Resource.lessThan);
             for (ours[0..@min(ours_len, len)], list[0..@min(ours_len, len)]) |a, b| switch (Resource.order(a, b)) {
                 .lt => return true,
                 .gt => return false,

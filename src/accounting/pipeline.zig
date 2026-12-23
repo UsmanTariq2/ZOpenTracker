@@ -1,11 +1,18 @@
+//! Takes announces from the workers and gets them into the store.
+//!
+//! Workers put announces into a few shared queues. One reducer thread empties
+//! them and applies the accounting rules in memory. Every few seconds it hands
+//! what has changed to a committer thread and goes on with an empty batch.
 const std = @import("std");
 const observation = @import("observation.zig");
 const history_key = @import("history_key.zig");
-const queue_mod = @import("spsc_queue.zig");
+const queue_mod = @import("queue.zig");
+const batch_mod = @import("batch.zig");
 const reducer = @import("reducer.zig");
 const writer = @import("writer.zig");
 const storage = @import("../storage/control_store.zig");
 const log = @import("../logging.zig");
+const Batch = batch_mod.Batch;
 
 pub const State = enum(u8) {
     healthy,
@@ -16,12 +23,13 @@ pub const State = enum(u8) {
 };
 
 pub const Options = struct {
-    queue_capacity: usize = 4096,
+    /// Places in each shared queue.
+    queue_capacity: usize = 16_384,
+    /// Announces taken from the queues at once.
     maximum_batch: usize = 4096,
-    commit_interval_milliseconds: u32 = 100,
-    /// Unused since the libmdbx store: writers are serialized by the
-    /// environment's write lock and wait rather than fail. Kept so
-    /// existing configuration files remain valid.
+    commit_interval_milliseconds: u32 = 5000,
+    /// How long a commit waits for another writer, such as an administrator,
+    /// before it is tried again.
     database_busy_timeout_milliseconds: u32 = 100,
     announce_interval_seconds: u64 = 1800,
     seed_grace_seconds: u64 = 120,
@@ -35,27 +43,78 @@ pub const Options = struct {
     wal_checkpoint_interval_seconds: u32 = 60,
     evidence_prune_interval_seconds: u32 = 3600,
     evidence_prune_batch: usize = 256,
+    /// A batch is written early when this many users and torrents wait in it.
+    /// Each takes about 700 bytes, and a second batch may be on its way to the
+    /// drive.
+    pending_limit: usize = 262_144,
+};
+
+/// The file for the records of some users.
+const Shard = struct {
+    store: storage.Store,
+    queues: []queue_mod.Queue,
+    /// Reducer only.
+    active: Batch,
+    /// Belongs to the committer while `phase` is not `idle`. The reducer may
+    /// read it.
+    frozen: Batch,
+    phase: std.atomic.Value(Phase) = .init(.idle),
+    number: u64,
+    /// `writer.runningSeconds` at the start.
+    ran_before: i64,
+    started: i96,
+    /// The frozen batch is a full one that was complete until then.
+    frozen_complete_until: ?i64 = null,
+    /// Every announce received until this wall time is in the file.
+    complete_until: std.atomic.Value(i64),
+    read_failing: std.atomic.Value(bool) = .init(false),
+    write_failing: std.atomic.Value(bool) = .init(false),
+    /// How often in a row another writer was in the way.
+    busy_attempts: u8 = 0,
+    full_due: i96,
+    urgent_due: i96 = 0,
+    /// Taken from a queue while the store could not be read.
+    waiting: std.ArrayList(observation.Observation) = .empty,
+    /// Announces that are out of the queues and not in the file.
+    unwritten: std.atomic.Value(usize) = .init(0),
+    sweep: writer.Sweep = .{},
+    sweep_due: i96 = 0,
+
+    const Phase = enum(u8) { idle, ready, writing };
 };
 
 pub const Pipeline = struct {
     const max_drain_commit_attempts: u8 = 10;
+    /// The store's own work holds the writer now and then. Each attempt waits
+    /// for `database_busy_timeout_milliseconds`.
+    const maximum_busy_attempts: u8 = 10;
     const commit_latency_bucket_count: usize = 32;
+    const queues_per_file = 4;
+    /// Stops and completions wait no longer than this.
+    const urgent_interval_ns: i96 = std.time.ns_per_s;
+    /// An announce may enter its queue a little after the time it carries.
+    const arrival_margin_seconds = 5;
+    const sweep_rows = 512;
+    const sweep_pause_ns: i96 = std.time.ns_per_hour;
+
     io: std.Io,
     allocator: std.mem.Allocator,
-    store: storage.ControlStore,
+    store: storage.Store,
+    shards: []Shard,
     queues: []queue_mod.Queue,
-    batch_buffer: []observation.Observation,
     options: Options,
     ids: observation.IdGenerator,
     fingerprint_secret: [16]u8,
     state_value: std.atomic.Value(u8) = .init(@backingInt(State.healthy)),
     stop_requested: std.atomic.Value(bool) = .init(false),
-    queue_full_total: std.atomic.Value(u64) = .init(0),
+    reduced: std.atomic.Value(bool) = .init(false),
+    gave_up: std.atomic.Value(bool) = .init(false),
     reservation_rejected_total: std.atomic.Value(u64) = .init(0),
+    queue_full_total: std.atomic.Value(u64) = .init(0),
     unpersisted_stops_total: std.atomic.Value(u64) = .init(0),
     incident_persist_failure_total: std.atomic.Value(u64) = .init(0),
-    commit_failure_total: std.atomic.Value(u64) = .init(0),
     committed_total: std.atomic.Value(u64) = .init(0),
+    commit_failure_total: std.atomic.Value(u64) = .init(0),
     batches_total: std.atomic.Value(u64) = .init(0),
     last_batch_size: std.atomic.Value(usize) = .init(0),
     last_commit_nanoseconds: std.atomic.Value(u64) = .init(0),
@@ -70,14 +129,14 @@ pub const Pipeline = struct {
     last_checkpoint_wall_seconds: std.atomic.Value(i64) = .init(0),
     evidence_pruned_total: std.atomic.Value(u64) = .init(0),
     evidence_prune_failure_total: std.atomic.Value(u64) = .init(0),
+    history_pruned_total: std.atomic.Value(u64) = .init(0),
     last_evidence_prune_wall_seconds: std.atomic.Value(i64) = .init(0),
     rejected_total: std.atomic.Value(u64) = .init(0),
-    batch_pending: std.atomic.Value(usize) = .init(0),
-    reconciliation_active: std.atomic.Value(bool) = .init(false),
-    admission_inflight: std.atomic.Value(usize) = .init(0),
-    reconciliation_requested: std.atomic.Value(u64) = .init(0),
-    reconciliation_completed: std.atomic.Value(u64) = .init(0),
-    reconciliation_rejected_total: std.atomic.Value(u64) = .init(0),
+    rejections_lock: std.Io.Mutex = .init,
+    rejections: Rejections = .{},
+    /// Committer only.
+    reported_unpersisted_stops: u64 = 0,
+    incident_failing: std.atomic.Value(bool) = .init(false),
 
     pub const Reservation = struct {
         pipeline: *Pipeline,
@@ -86,70 +145,17 @@ pub const Pipeline = struct {
         active: bool = true,
 
         pub fn cancel(self: *Reservation) void {
-            if (!self.active) return;
-            self.slot.cancel();
-            self.release();
+            self.end(null);
         }
 
-        pub fn publish(
-            self: *Reservation,
-            item: observation.Observation,
-        ) void {
+        pub fn publish(self: *Reservation, item: observation.Observation) void {
+            self.end(item);
+        }
+
+        fn end(self: *Reservation, item: ?observation.Observation) void {
             if (!self.active) return;
+            self.active = false;
             self.slot.publish(item);
-            self.release();
-        }
-
-        fn release(self: *Reservation) void {
-            self.active = false;
-            _ = self.pipeline.admission_inflight.fetchSub(1, .release);
-        }
-    };
-
-    pub const ReconciliationBarrier = struct {
-        pipeline: *Pipeline,
-        active: bool = true,
-
-        pub fn waitUntilDrained(
-            self: *ReconciliationBarrier,
-            timeout_seconds: u32,
-        ) anyerror!void {
-            if (!self.active) return error.InactiveReconciliationBarrier;
-            if (timeout_seconds == 0)
-                return error.InvalidReconciliationTimeout;
-            const deadline = std.Io.Clock.awake.now(self.pipeline.io)
-                .addDuration(.fromSeconds(timeout_seconds));
-            while (self.pipeline.admission_inflight.load(.acquire) != 0) {
-                if (std.Io.Clock.awake.now(self.pipeline.io).nanoseconds >=
-                    deadline.nanoseconds)
-                    return error.ReconciliationBarrierTimeout;
-                try self.pipeline.io.sleep(.fromMilliseconds(1), .awake);
-            }
-            if (!self.pipeline.isHealthy())
-                return error.AccountingUnavailable;
-            const previous = self.pipeline.reconciliation_requested.fetchAdd(
-                1,
-                .acq_rel,
-            );
-            if (previous == std.math.maxInt(u64))
-                return error.ReconciliationGenerationExhausted;
-            const requested = previous + 1;
-            while (self.pipeline.reconciliation_completed.load(.acquire) <
-                requested)
-            {
-                if (!self.pipeline.isHealthy())
-                    return error.AccountingUnavailable;
-                if (std.Io.Clock.awake.now(self.pipeline.io).nanoseconds >=
-                    deadline.nanoseconds)
-                    return error.ReconciliationBarrierTimeout;
-                try self.pipeline.io.sleep(.fromMilliseconds(1), .awake);
-            }
-        }
-
-        pub fn deinit(self: *ReconciliationBarrier) void {
-            if (!self.active) return;
-            self.active = false;
-            self.pipeline.reconciliation_active.store(false, .release);
         }
     };
 
@@ -157,13 +163,10 @@ pub const Pipeline = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         database_path: []const u8,
-        worker_count: usize,
         options: Options,
     ) !Pipeline {
-        if (worker_count == 0 or worker_count > 2 * 1024 + 1) // TCP, UDP and HTTP/3
-            return error.InvalidAccountingWorkerCount;
         if (options.maximum_batch == 0 or
-            options.maximum_batch > writer.max_batch_observations or
+            options.maximum_batch > 65_536 or
             options.commit_interval_milliseconds == 0 or
             options.database_busy_timeout_milliseconds == 0 or
             options.wal_checkpoint_bytes < 1024 * 1024 or
@@ -171,46 +174,57 @@ pub const Pipeline = struct {
             options.evidence_prune_interval_seconds < 60 or
             options.evidence_prune_interval_seconds > 86_400 or
             options.evidence_prune_batch == 0 or
-            options.evidence_prune_batch > writer.max_batch_observations)
+            options.evidence_prune_batch > writer.maximum_prune_rows or
+            options.pending_limit == 0)
             return error.InvalidAccountingOptions;
-        var store = try storage.ControlStore.open(
-            allocator,
-            database_path,
-            false,
-        );
-        errdefer store.close();
         // Another writer holding the slot past this bound fails the batch,
         // which degrades admission rather than stalling the commit loop.
-        store.busy_timeout = .{
+        const busy_timeout: storage.Store.BusyTimeout = .{
             .io = io,
             .milliseconds = options.database_busy_timeout_milliseconds,
         };
+        var store = try storage.ControlStore.open(allocator, database_path, false);
+        errdefer store.close();
+        store.busy_timeout = busy_timeout;
 
-        const queues = try allocator.alloc(queue_mod.Queue, worker_count);
+        const shards = try allocator.alloc(Shard, 1);
+        errdefer allocator.free(shards);
+        const queues = try allocator.alloc(queue_mod.Queue, queues_per_file);
         errdefer allocator.free(queues);
-        var initialized: usize = 0;
-        errdefer {
-            for (queues[0..initialized]) |*queue| queue.deinit();
-        }
+        var queue_count: usize = 0;
+        errdefer for (queues[0..queue_count]) |*queue| queue.deinit(allocator);
         for (queues) |*queue| {
-            queue.* = try queue_mod.Queue.init(
-                allocator,
-                options.queue_capacity,
-            );
-            initialized += 1;
+            queue.* = try .init(allocator, options.queue_capacity);
+            queue_count += 1;
         }
-        const batch_buffer = try allocator.alloc(
-            observation.Observation,
-            options.maximum_batch,
-        );
-        errdefer allocator.free(batch_buffer);
+        const wall = std.Io.Clock.real.now(io).toSeconds();
+        const now = std.Io.Clock.awake.now(io).nanoseconds;
+        var opened: usize = 0;
+        errdefer for (shards[0..opened]) |*shard| shard.store.close();
+        const per_shard = queues.len / shards.len;
+        for (shards, 0..) |*shard, index| {
+            var records = try storage.ControlStore.open(allocator, database_path, false);
+            errdefer records.close();
+            records.busy_timeout = busy_timeout;
+            var tx = try records.read();
+            defer tx.deinit();
+            shard.* = .{
+                .store = records,
+                .queues = queues[index * per_shard ..][0..per_shard],
+                .active = .{ .allocator = allocator },
+                .frozen = .{ .allocator = allocator },
+                .number = try writer.lastBatch(&tx),
+                .ran_before = try writer.runningSeconds(&tx),
+                .started = now,
+                .complete_until = .init(wall),
+                // Many files take turns.
+                .full_due = now + @divTrunc(intervalNanoseconds(options) * @as(i96, @intCast(index + 1)), @as(i96, @intCast(shards.len))),
+            };
+            opened += 1;
+        }
         var fingerprint_secret: [16]u8 = undefined;
         if (options.history_key_file) |path|
-            fingerprint_secret = history_key.loadOrCreate(
-                io,
-                allocator,
-                path,
-            ) catch |err| {
+            fingerprint_secret = history_key.loadOrCreate(io, allocator, path) catch |err| {
                 log.err("Cannot use the accounting history key {s}: {s}. If the file was lost or damaged, restore it from a backup.", .{ path, @errorName(err) });
                 return err;
             }
@@ -220,8 +234,8 @@ pub const Pipeline = struct {
             .io = io,
             .allocator = allocator,
             .store = store,
+            .shards = shards,
             .queues = queues,
-            .batch_buffer = batch_buffer,
             .options = options,
             .ids = try observation.IdGenerator.init(io),
             .fingerprint_secret = fingerprint_secret,
@@ -229,11 +243,21 @@ pub const Pipeline = struct {
     }
 
     pub fn deinit(self: *Pipeline) void {
-        for (self.queues) |*queue| queue.deinit();
+        for (self.shards) |*shard| {
+            shard.active.deinit();
+            shard.frozen.deinit();
+            shard.waiting.deinit(self.allocator);
+            shard.store.close();
+        }
+        for (self.queues) |*queue| queue.deinit(self.allocator);
         self.allocator.free(self.queues);
-        self.allocator.free(self.batch_buffer);
+        self.allocator.free(self.shards);
         self.store.close();
         self.* = undefined;
+    }
+
+    fn intervalNanoseconds(options: Options) i96 {
+        return @as(i96, options.commit_interval_milliseconds) * std.time.ns_per_ms;
     }
 
     pub fn state(self: *const Pipeline) State {
@@ -244,60 +268,49 @@ pub const Pipeline = struct {
         return self.state() == .healthy;
     }
 
-    pub fn reserve(
-        self: *Pipeline,
-        worker_index: usize,
-    ) !?Reservation {
-        return self.reserveInternal(worker_index, false);
+    pub fn queueCapacity(self: *const Pipeline) usize {
+        return self.queues.len * self.options.queue_capacity;
     }
 
-    /// Cleanup observations may still enter a bounded producer queue while
+    /// Every announce received until this wall time is in the store. Decisions
+    /// that depend on time, such as an expired deadline, use it as the present,
+    /// so they never overtake the announces.
+    pub fn completeUntil(self: *const Pipeline) i64 {
+        var earliest: i64 = std.math.maxInt(i64);
+        for (self.shards) |*shard| earliest = @min(earliest, shard.complete_until.load(.acquire));
+        return earliest;
+    }
+
+    fn queueFor(self: *Pipeline, principal_id: u64) *queue_mod.Queue {
+        const shard = &self.shards[@intCast(principal_id % self.shards.len)];
+        return &shard.queues[@intCast(principal_id / self.shards.len % shard.queues.len)];
+    }
+
+    /// Takes a place for an announce of this user, before the swarm changes.
+    /// Null when the announce must be refused.
+    pub fn reserve(self: *Pipeline, principal_id: u64) !?Reservation {
+        return self.reserveInternal(principal_id, false);
+    }
+
+    /// Cleanup observations may still enter the bounded queue while
     /// the durable writer is degraded. This lets stopped announces remove
     /// live peer state immediately without needlessly losing the durable
     /// session transition. A full queue remains a hard bound.
-    pub fn reserveCleanup(
-        self: *Pipeline,
-        worker_index: usize,
-    ) !?Reservation {
-        return self.reserveInternal(worker_index, true);
+    pub fn reserveCleanup(self: *Pipeline, principal_id: u64) !?Reservation {
+        return self.reserveInternal(principal_id, true);
     }
 
-    fn reserveInternal(
-        self: *Pipeline,
-        worker_index: usize,
-        cleanup: bool,
-    ) !?Reservation {
-        if (worker_index >= self.queues.len)
-            return error.InvalidAccountingWorkerIndex;
-        if (self.reconciliation_active.load(.acquire)) {
-            _ = self.reconciliation_rejected_total.fetchAdd(1, .monotonic);
-            return error.ReconciliationBarrierActive;
-        }
-        _ = self.admission_inflight.fetchAdd(1, .acq_rel);
-        if (self.reconciliation_active.load(.acquire)) {
-            _ = self.admission_inflight.fetchSub(1, .release);
-            _ = self.reconciliation_rejected_total.fetchAdd(1, .monotonic);
-            return error.ReconciliationBarrierActive;
-        }
-        errdefer _ = self.admission_inflight.fetchSub(1, .release);
+    fn reserveInternal(self: *Pipeline, principal_id: u64, cleanup: bool) !?Reservation {
         const current_state = self.state();
-        const admissible = current_state == .healthy or
-            (cleanup and current_state == .degraded);
-        if (!admissible) {
+        if (current_state != .healthy and !(cleanup and current_state == .degraded)) {
             _ = self.reservation_rejected_total.fetchAdd(1, .monotonic);
-            _ = self.admission_inflight.fetchSub(1, .release);
             return null;
         }
-        const queue = &self.queues[worker_index];
-        var slot = queue.reserve() orelse {
+        const id = try self.ids.next();
+        const slot = self.queueFor(principal_id).reserve() orelse {
             _ = self.queue_full_total.fetchAdd(1, .monotonic);
             _ = self.reservation_rejected_total.fetchAdd(1, .monotonic);
-            _ = self.admission_inflight.fetchSub(1, .release);
             return null;
-        };
-        const id = self.ids.next() catch |err| {
-            slot.cancel();
-            return err;
         };
         return .{
             .pipeline = self,
@@ -306,30 +319,17 @@ pub const Pipeline = struct {
         };
     }
 
-    /// Establishes an exact private-accounting cut. New private reservations
-    /// fail closed until the guard is released; public announces do not use
-    /// this gate. The writer acknowledgement proves that every reservation
-    /// which entered before the gate has either cancelled or committed.
-    pub fn beginReconciliation(self: *Pipeline) !ReconciliationBarrier {
-        if (self.reconciliation_active.cmpxchgStrong(
-            false,
-            true,
-            .acq_rel,
-            .acquire,
-        ) != null)
-            return error.ReconciliationAlreadyActive;
-        return .{ .pipeline = self };
-    }
-
     pub fn requestStop(self: *Pipeline) void {
         self.stop_requested.store(true, .release);
         self.state_value.store(@backingInt(State.draining), .release);
     }
 
+    /// Announces that are not in the store yet, and places taken for more.
     pub fn pendingApprox(self: *const Pipeline) usize {
         var total: usize = 0;
+        for (self.shards) |*shard| total += shard.unwritten.load(.acquire);
         for (self.queues) |*queue| total += queue.countApprox();
-        return total + self.batch_pending.load(.acquire);
+        return total;
     }
 
     /// Returns the upper-bound nanoseconds of the requested batch-commit
@@ -360,186 +360,229 @@ pub const Pipeline = struct {
         return upper_microseconds * std.time.ns_per_us;
     }
 
+    /// Runs until `requestStop`, or until the caller cancels it.
     pub fn run(self: *Pipeline) std.Io.Cancelable!void {
-        var batch_len: usize = 0;
-        var next_queue: usize = 0;
-        var consecutive_commit_failures: u8 = 0;
-        var reported_unpersisted_stops: u64 = 0;
-        var last_evidence_prune: i64 = 0;
-        var rejections: Rejections = .{};
-        var last_commit = std.Io.Clock.awake.now(self.io);
-        while (true) {
-            while (batch_len < self.batch_buffer.len) {
-                var found = false;
-                for (0..self.queues.len) |_| {
-                    const index = next_queue;
-                    next_queue = (next_queue + 1) % self.queues.len;
-                    if (self.queues[index].pop()) |item| {
-                        self.batch_buffer[batch_len] = item;
-                        batch_len += 1;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) break;
-            }
-            self.batch_pending.store(batch_len, .release);
+        var committer: std.Io.Group = .init;
+        defer committer.cancel(self.io);
+        const separate = if (committer.concurrent(self.io, commitTask, .{self})) true else |_| false;
+        var attempts: u8 = 0;
+        while (!self.gave_up.load(.acquire)) {
             const stopping = self.stop_requested.load(.acquire);
-            if (batch_len == 0) {
-                const unpersisted_stops =
-                    self.unpersisted_stops_total.load(.acquire);
-                if (unpersisted_stops > reported_unpersisted_stops) {
-                    writer.recordStoppedCleanupLoss(
-                        &self.store,
-                        unpersisted_stops - reported_unpersisted_stops,
-                        std.Io.Clock.real.now(self.io).toSeconds(),
-                    ) catch |err| {
-                        _ = self.incident_persist_failure_total.fetchAdd(
-                            1,
-                            .monotonic,
-                        );
-                        consecutive_commit_failures +|= 1;
-                        self.enter(.degraded, @errorName(err));
-                        if (stopping and
-                            consecutive_commit_failures >=
-                                max_drain_commit_attempts)
-                        {
-                            self.enter(.failed, @errorName(err));
-                            return;
-                        }
-                        try self.io.sleep(.fromMilliseconds(100), .awake);
-                        continue;
-                    };
-                    reported_unpersisted_stops = unpersisted_stops;
-                    consecutive_commit_failures = 0;
-                    self.enter(if (stopping) .draining else .healthy, "");
+            var busy = false;
+            var done = true;
+            for (self.shards) |*shard| {
+                if (self.reduce(shard, stopping)) |worked| {
+                    busy = busy or worked;
+                    self.recover(&shard.read_failing);
+                } else |err| {
+                    self.fail(&shard.read_failing, err);
+                    if (stopping) attempts +|= 1;
+                    if (attempts >= max_drain_commit_attempts) self.gave_up.store(true, .release);
                 }
-                const requested = self.reconciliation_requested.load(
-                    .acquire,
-                );
-                self.reconciliation_completed.store(requested, .release);
+                done = done and shard.active.isEmpty() and shard.waiting.items.len == 0 and
+                    shard.phase.load(.acquire) == .idle and queuedIn(shard) == 0;
             }
-
-            const wall_now = std.Io.Clock.real.now(self.io).toSeconds();
-            if (batch_len == 0 and
-                (last_evidence_prune <= 0 or
-                    (wall_now >= last_evidence_prune and
-                        wall_now - last_evidence_prune >=
-                            self.options.evidence_prune_interval_seconds)))
-            {
-                const pruned = writer.pruneEvidence(
-                    &self.store,
-                    wall_now,
-                    self.options.evidence_prune_batch,
-                ) catch {
-                    _ = self.evidence_prune_failure_total.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    last_evidence_prune = wall_now;
-                    self.last_evidence_prune_wall_seconds.store(
-                        wall_now,
-                        .release,
-                    );
-                    continue;
-                };
-                _ = self.evidence_pruned_total.fetchAdd(
-                    pruned.total(),
-                    .monotonic,
-                );
-                last_evidence_prune = wall_now;
-                self.last_evidence_prune_wall_seconds.store(
-                    wall_now,
-                    .release,
-                );
-            }
-
-            const now = std.Io.Clock.awake.now(self.io);
-            const elapsed_ns = now.nanoseconds - last_commit.nanoseconds;
-            const interval_ns =
-                @as(i128, self.options.commit_interval_milliseconds) *
-                std.time.ns_per_ms;
-            if (batch_len != 0 and
-                (batch_len == self.batch_buffer.len or
-                    elapsed_ns >= interval_ns or stopping))
-            {
-                std.mem.sort(
-                    observation.Observation,
-                    self.batch_buffer[0..batch_len],
-                    {},
-                    observationLessThan,
-                );
-                const commit_started = std.Io.Clock.awake.now(self.io);
-                const committed_at = std.Io.Clock.real.now(self.io).toSeconds();
-                const applied = writer.applyBatch(
-                    &self.store,
-                    self.batch_buffer[0..batch_len],
-                    .{
-                        .announce_interval_seconds = self.options.announce_interval_seconds,
-                        .seed_grace_seconds = self.options.seed_grace_seconds,
-                    },
-                    committed_at,
-                ) catch |err| {
-                    _ = self.commit_failure_total.fetchAdd(1, .monotonic);
-                    consecutive_commit_failures +|= 1;
-                    self.enter(.degraded, @errorName(err));
-                    if (stopping and
-                        consecutive_commit_failures >=
-                            max_drain_commit_attempts)
-                    {
-                        self.enter(.failed, @errorName(err));
-                        return;
-                    }
-                    try self.io.sleep(.fromMilliseconds(100), .awake);
-                    continue;
-                };
-                consecutive_commit_failures = 0;
-                _ = self.committed_total.fetchAdd(
-                    applied.committed,
-                    .monotonic,
-                );
-                if (applied.rejection) |last| {
-                    _ = self.rejected_total.fetchAdd(applied.rejected, .monotonic);
-                    if (last.damaged or rejections.last == null or !rejections.last.?.damaged)
-                        rejections.last = last;
-                    rejections.count += applied.rejected;
-                }
-                _ = self.batches_total.fetchAdd(1, .monotonic);
-                self.last_batch_size.store(batch_len, .monotonic);
-                const commit_finished = std.Io.Clock.awake.now(self.io);
-                const duration = @max(
-                    commit_finished.nanoseconds - commit_started.nanoseconds,
-                    0,
-                );
-                self.last_commit_nanoseconds.store(
-                    @intCast(@min(duration, std.math.maxInt(u64))),
-                    .monotonic,
-                );
-                self.recordCommitLatency(
-                    @intCast(@min(duration, std.math.maxInt(u64))),
-                );
-                self.last_commit_wall_seconds.store(
-                    committed_at,
-                    .release,
-                );
-                self.maintainWal(committed_at);
-                batch_len = 0;
-                self.batch_pending.store(0, .release);
-                last_commit = now;
-                self.enter(if (stopping) .draining else .healthy, "");
-            }
-
-            self.reportRejections(&rejections, stopping);
-
-            if (stopping and batch_len == 0 and self.pendingApprox() == 0) {
-                self.checkpoint(
-                    std.Io.Clock.real.now(self.io).toSeconds(),
-                );
-                self.enter(.stopped, "");
-                return;
-            }
-            try self.io.sleep(.fromMilliseconds(1), .awake);
+            if (!separate) _ = self.commitPass(stopping, &attempts);
+            if (stopping and done) break;
+            if (!busy) try self.io.sleep(.fromMilliseconds(if (attempts == 0) 2 else 100), .awake);
         }
+        self.reduced.store(true, .release);
+        if (separate) try committer.await(self.io) else self.finish();
+    }
+
+    fn queuedIn(shard: *const Shard) usize {
+        var total: usize = 0;
+        for (shard.queues) |*queue| total += queue.countApprox();
+        return total;
+    }
+
+    /// One round for one file: takes announces, applies them, and hands the
+    /// batch over when it is time. False when there was nothing to take.
+    fn reduce(self: *Pipeline, shard: *Shard, stopping: bool) !bool {
+        // Before the snapshot is taken: a commit that ended before is in it.
+        const idle = shard.phase.load(.acquire) == .idle;
+        if (idle) shard.frozen.deinit();
+        const crowded = shard.active.pairs.count() >= self.options.pending_limit;
+
+        // Whatever arrived until now is either in a queue or already here.
+        const wall = std.Io.Clock.real.now(self.io).toSeconds() - arrival_margin_seconds;
+        var received_until: ?i64 = wall;
+        const kept = shard.waiting.items.len;
+        if (crowded) {
+            received_until = null;
+        } else for (shard.queues) |*queue| {
+            const share = self.options.maximum_batch / shard.queues.len + 1;
+            try shard.waiting.ensureUnusedCapacity(self.allocator, share);
+            var taken: usize = 0;
+            while (taken < share) : (taken += 1) {
+                const item = queue.pop() orelse break;
+                shard.waiting.appendAssumeCapacity(item);
+            } else received_until = @min(
+                received_until.?,
+                shard.waiting.getLast().observed_wall_seconds - arrival_margin_seconds,
+            );
+        }
+        const taken = shard.waiting.items.len - kept;
+        if (taken != 0) _ = shard.unwritten.fetchAdd(taken, .acq_rel);
+
+        if (shard.waiting.items.len != 0) {
+            const items = shard.waiting.items;
+            // Workers can overtake each other on the way here.
+            std.mem.sortUnstable(observation.Observation, items, {}, observationLessThan);
+            var records = try shard.store.read();
+            defer records.deinit();
+            var separate: ?storage.Tx = if (self.shards.len > 1) try self.store.read() else null;
+            defer if (separate) |*main| main.deinit();
+            const source: batch_mod.Source = .{
+                .earlier = if (idle) null else &shard.frozen,
+                .records = &records,
+                .main = if (separate) |*main| main else &records,
+            };
+            const policy = try batch_mod.Policy.load(source.main);
+            const options: reducer.Options = .{
+                .announce_interval_seconds = self.options.announce_interval_seconds,
+                .seed_grace_seconds = self.options.seed_grace_seconds,
+            };
+            var rejected: writer.Rejections = .{};
+            defer self.addRejections(rejected);
+            var applied: usize = 0;
+            defer {
+                const rest = items.len - applied;
+                std.mem.copyForwards(observation.Observation, items[0..rest], items[applied..]);
+                shard.waiting.shrinkRetainingCapacity(rest);
+                _ = shard.unwritten.fetchSub(rejected.count, .acq_rel);
+            }
+            for (items) |item| {
+                _ = try writer.reduce(&shard.active, source, policy, options, item, &rejected);
+                applied += 1;
+                if (applied % 256 == 0) records.releaseRows();
+            }
+        }
+
+        if (idle) try self.handOver(shard, stopping, received_until);
+        return taken != 0;
+    }
+
+    /// Gives the committer the batch if it is due, or only its urgent part.
+    fn handOver(self: *Pipeline, shard: *Shard, stopping: bool, received_until: ?i64) !void {
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (shard.active.isEmpty()) {
+            shard.full_due = now + intervalNanoseconds(self.options);
+            if (shard.waiting.items.len == 0) advance(shard, received_until);
+            return;
+        }
+        if (stopping or now >= shard.full_due or shard.active.pairs.count() >= self.options.pending_limit) {
+            shard.frozen = shard.active;
+            shard.active = .{ .allocator = self.allocator };
+            shard.frozen_complete_until = received_until;
+            shard.full_due = now + intervalNanoseconds(self.options);
+            shard.urgent_due = now + urgent_interval_ns;
+        } else if (shard.active.urgent.items.len != 0 and now >= shard.urgent_due) {
+            shard.frozen = try shard.active.takeUrgent();
+            shard.frozen_complete_until = null;
+            shard.urgent_due = now + urgent_interval_ns;
+        } else return;
+        shard.number += 1;
+        shard.phase.store(.ready, .release);
+    }
+
+    /// Also goes back, when the clock was set back.
+    fn advance(shard: *Shard, until: ?i64) void {
+        if (until) |time| shard.complete_until.store(time, .release);
+    }
+
+    fn commitTask(self: *Pipeline) std.Io.Cancelable!void {
+        var attempts: u8 = 0;
+        while (true) {
+            const stopping = self.stop_requested.load(.acquire);
+            const worked = self.commitPass(stopping, &attempts);
+            if (self.gave_up.load(.acquire)) break;
+            if (self.reduced.load(.acquire) and !worked and !self.incident_failing.load(.acquire)) break;
+            if (!worked) try self.io.sleep(.fromMilliseconds(if (attempts == 0) 2 else 100), .awake);
+        }
+        self.finish();
+    }
+
+    /// Writes what is ready, then looks after the store. False when there was
+    /// nothing to write, or it failed.
+    fn commitPass(self: *Pipeline, stopping: bool, attempts: *u8) bool {
+        var worked = false;
+        for (self.shards) |*shard| {
+            if (shard.phase.load(.acquire) == .idle) continue;
+            shard.phase.store(.writing, .monotonic);
+            if (self.commit(shard)) {
+                attempts.* = 0;
+                shard.busy_attempts = 0;
+                worked = true;
+            } else |err| {
+                shard.busy_attempts = if (err == error.DatabaseBusy) shard.busy_attempts +| 1 else maximum_busy_attempts;
+                // The announces wait in memory meanwhile, and lose nothing.
+                if (shard.busy_attempts < maximum_busy_attempts and !stopping) continue;
+                self.fail(&shard.write_failing, err);
+                _ = self.commit_failure_total.fetchAdd(1, .monotonic);
+                if (stopping) attempts.* +|= 1;
+                if (attempts.* >= max_drain_commit_attempts) self.gave_up.store(true, .release);
+            }
+        }
+        self.reportCleanupLoss(stopping, attempts);
+        if (!worked and attempts.* == 0) self.maintain(stopping);
+        self.reportRejections(stopping);
+        return worked;
+    }
+
+    fn timeOf(self: *Pipeline, shard: *const Shard, wall: i64) writer.Time {
+        const passed = std.Io.Clock.awake.now(self.io).nanoseconds - shard.started;
+        return .{ .now = wall, .running = shard.ran_before +| @as(i64, @intCast(@max(0, @divTrunc(passed, std.time.ns_per_s)))) };
+    }
+
+    fn commit(self: *Pipeline, shard: *Shard) !void {
+        const started = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const committed_at = std.Io.Clock.real.now(self.io).toSeconds();
+        const result = try writer.write(
+            .{ .records = &shard.store, .main = &self.store },
+            &shard.frozen,
+            shard.number,
+            self.timeOf(shard, committed_at),
+        );
+        const took: u64 = @intCast(@max(std.Io.Clock.awake.now(self.io).nanoseconds - started, 0));
+        const size = result.committed + result.rejections.count;
+        _ = self.committed_total.fetchAdd(result.committed, .monotonic);
+        _ = self.batches_total.fetchAdd(1, .monotonic);
+        self.addRejections(result.rejections);
+        self.last_batch_size.store(size, .monotonic);
+        self.last_commit_nanoseconds.store(took, .monotonic);
+        self.recordCommitLatency(took);
+        self.last_commit_wall_seconds.store(committed_at, .release);
+        _ = shard.unwritten.fetchSub(size, .acq_rel);
+        advance(shard, shard.frozen_complete_until);
+        self.maintainWal(shard, committed_at);
+        self.recover(&shard.write_failing);
+        // From here on the reducer may free the batch.
+        shard.phase.store(.idle, .release);
+    }
+
+    fn fail(self: *Pipeline, failing: *std.atomic.Value(bool), err: anyerror) void {
+        failing.store(true, .release);
+        self.enter(.degraded, @errorName(err));
+    }
+
+    /// Healthy again once nothing fails any more.
+    fn recover(self: *Pipeline, failing: *std.atomic.Value(bool)) void {
+        if (!failing.swap(false, .acq_rel) or self.incident_failing.load(.acquire)) return;
+        for (self.shards) |*shard|
+            if (shard.read_failing.load(.acquire) or shard.write_failing.load(.acquire)) return;
+        self.enter(if (self.stop_requested.load(.acquire)) .draining else .healthy, "");
+    }
+
+    /// The last thing the committer does.
+    fn finish(self: *Pipeline) void {
+        self.reportRejections(true);
+        if (self.gave_up.load(.acquire)) {
+            const reason = if (storage.mdbx.last_code == 0) "it could not write" else storage.mdbx.lastErrorText();
+            return self.enter(.failed, reason);
+        }
+        for (self.shards) |*shard| self.checkpoint(shard, std.Io.Clock.real.now(self.io).toSeconds());
+        self.enter(.stopped, "");
     }
 
     /// Logs only when accounting starts failing, recovers, or gives up.
@@ -557,46 +600,120 @@ pub const Pipeline = struct {
         }
     }
 
+    /// Stops that found their queue full are counted by the workers. The
+    /// administrators must hear of them.
+    fn reportCleanupLoss(self: *Pipeline, stopping: bool, attempts: *u8) void {
+        const total = self.unpersisted_stops_total.load(.acquire);
+        if (total <= self.reported_unpersisted_stops) return;
+        if (writer.recordStoppedCleanupLoss(
+            &self.store,
+            total - self.reported_unpersisted_stops,
+            std.Io.Clock.real.now(self.io).toSeconds(),
+        )) {
+            self.reported_unpersisted_stops = total;
+            self.recover(&self.incident_failing);
+        } else |err| {
+            _ = self.incident_persist_failure_total.fetchAdd(1, .monotonic);
+            self.fail(&self.incident_failing, err);
+            if (stopping) attempts.* +|= 1;
+            if (attempts.* >= max_drain_commit_attempts) self.gave_up.store(true, .release);
+        }
+    }
+
     /// Any user can send unusable announces, so one log line and one audit
     /// entry an hour cover all of them.
     const Rejections = struct {
         const interval: i96 = std.time.ns_per_hour;
-        last: ?writer.Rejection = null,
-        count: u64 = 0,
+        found: writer.Rejections = .{},
         due: i96 = std.math.minInt(i96),
         damage_due: i96 = std.math.minInt(i96),
     };
 
-    fn reportRejections(self: *Pipeline, rejections: *Rejections, stopping: bool) void {
-        const last = rejections.last orelse return;
-        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const due = if (last.damaged) &rejections.damage_due else &rejections.due;
-        if (now < due.* and !stopping) return;
-        due.* = now + Rejections.interval;
+    fn addRejections(self: *Pipeline, found: writer.Rejections) void {
+        const last = found.last orelse return;
+        _ = self.rejected_total.fetchAdd(found.count, .monotonic);
+        self.rejections_lock.lockUncancelable(self.io);
+        defer self.rejections_lock.unlock(self.io);
+        self.rejections.found.add(
+            .{ .user_id = last.user_id, .torrent_id = last.torrent_id },
+            found.count,
+            last.reason,
+            last.damaged,
+        );
+    }
+
+    /// Committer only.
+    fn reportRejections(self: *Pipeline, stopping: bool) void {
+        const found = found: {
+            self.rejections_lock.lockUncancelable(self.io);
+            defer self.rejections_lock.unlock(self.io);
+            const rejections = &self.rejections;
+            const last = rejections.found.last orelse return;
+            const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+            const due = if (last.damaged) &rejections.damage_due else &rejections.due;
+            if (now < due.* and !stopping) return;
+            due.* = now + Rejections.interval;
+            defer rejections.found = .{};
+            break :found rejections.found;
+        };
+        const last = found.last.?;
         if (last.damaged)
-            log.err("The tracker database is damaged: {s}. {d} announces for private torrents could not be counted, one of them from user {d} for torrent {d}. Restore a backup.", .{ last.reason, rejections.count, last.user_id, last.torrent_id })
+            log.err("The tracker database is damaged: {s}. {d} announces for private torrents could not be counted, one of them from user {d} for torrent {d}. Restore a backup.", .{ last.reason, found.count, last.user_id, last.torrent_id })
         else
-            log.warn("{d} announces for private torrents could not be counted. The last came from user {d} for torrent {d}: {s}.", .{ rejections.count, last.user_id, last.torrent_id, last.reason });
+            log.warn("{d} announces for private torrents could not be counted. The last came from user {d} for torrent {d}: {s}.", .{ found.count, last.user_id, last.torrent_id, last.reason });
         writer.recordRejections(
             &self.store,
             last,
-            rejections.count,
+            found.count,
             std.Io.Clock.real.now(self.io).toSeconds(),
         ) catch |err| {
             _ = self.incident_persist_failure_total.fetchAdd(1, .monotonic);
             log.warn("These announces could not be added to the audit log: {s}.", .{@errorName(err)});
         };
-        rejections.last = null;
-        rejections.count = 0;
     }
 
-    fn maintainWal(self: *Pipeline, now: i64) void {
-        const bytes = self.refreshWalBytes();
+    /// Work that can wait, one short step at a time.
+    fn maintain(self: *Pipeline, stopping: bool) void {
+        if (stopping) return;
+        const wall_now = std.Io.Clock.real.now(self.io).toSeconds();
+        const last_evidence_prune = self.last_evidence_prune_wall_seconds.load(.monotonic);
+        if (last_evidence_prune <= 0 or (wall_now >= last_evidence_prune and
+            wall_now - last_evidence_prune >= self.options.evidence_prune_interval_seconds))
+        {
+            if (writer.pruneEvidence(&self.store, wall_now, self.options.evidence_prune_batch)) |pruned|
+                _ = self.evidence_pruned_total.fetchAdd(pruned.total(), .monotonic)
+            else |_|
+                _ = self.evidence_prune_failure_total.fetchAdd(1, .monotonic);
+            self.last_evidence_prune_wall_seconds.store(wall_now, .release);
+        }
+        for (self.shards) |*shard| {
+            const started = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (started < shard.sweep_due) continue;
+            const step = shard.sweep.step(
+                .{ .records = &shard.store, .main = &self.store },
+                self.timeOf(shard, wall_now),
+                sweep_rows,
+            ) catch {
+                // Nothing was removed. Accounting itself is unaffected.
+                _ = self.evidence_prune_failure_total.fetchAdd(1, .monotonic);
+                shard.sweep_due = started + 10 * std.time.ns_per_s;
+                continue;
+            };
+            _ = self.history_pruned_total.fetchAdd(step.removed, .monotonic);
+            const finished = std.Io.Clock.awake.now(self.io).nanoseconds;
+            // At most a twentieth of the time, until everything was looked at.
+            shard.sweep_due = finished + if (step.finished) sweep_pause_ns else 20 * (finished - started);
+            return;
+        }
+    }
+
+    fn maintainWal(self: *Pipeline, shard: *Shard, now: i64) void {
+        const bytes = self.refreshWalBytes(shard);
         const previous = self.last_checkpoint_wall_seconds.load(.acquire);
         const due_by_time = previous <= 0 or
             now -| previous >= self.options.wal_checkpoint_interval_seconds;
         if (bytes >= self.options.wal_checkpoint_bytes or due_by_time)
-            self.checkpoint(now);
+            self.checkpoint(shard, now);
     }
 
     fn recordCommitLatency(self: *Pipeline, nanoseconds: u64) void {
@@ -611,8 +728,8 @@ pub const Pipeline = struct {
         _ = self.commit_latency_buckets[index].fetchAdd(1, .monotonic);
     }
 
-    fn checkpoint(self: *Pipeline, now: i64) void {
-        self.store.sync() catch |err| {
+    fn checkpoint(self: *Pipeline, shard: *Shard, now: i64) void {
+        shard.store.sync() catch |err| {
             // Another writer is active. Never wait for it here (the state
             // would stay healthy meanwhile); the next commit retries.
             if (err == error.Busy) return;
@@ -621,11 +738,11 @@ pub const Pipeline = struct {
         };
         _ = self.checkpoint_total.fetchAdd(1, .monotonic);
         self.last_checkpoint_wall_seconds.store(now, .release);
-        _ = self.refreshWalBytes();
+        _ = self.refreshWalBytes(shard);
     }
 
-    fn refreshWalBytes(self: *Pipeline) u64 {
-        const info = self.store.info() catch return self.wal_bytes.load(.monotonic);
+    fn refreshWalBytes(self: *Pipeline, shard: *Shard) u64 {
+        const info = shard.store.info() catch return self.wal_bytes.load(.monotonic);
         self.wal_bytes.store(info.unsynced_bytes, .monotonic);
         return info.unsynced_bytes;
     }
@@ -678,7 +795,7 @@ fn fixture(id: observation.ObservationId) observation.Observation {
         .downloaded = 0,
         .left = 1,
         .observed_monotonic_seconds = 1,
-        .observed_wall_seconds = 1,
+        .observed_wall_seconds = std.Io.Clock.real.now(std.testing.io).toSeconds(),
         .policy_generation = 1,
         .announce_key = 1,
         .upload_multiplier_bp = 10_000,
@@ -705,17 +822,20 @@ fn seedTestIdentity(store: *storage.Store, name: []const u8, with_torrent: bool)
     try tx.commit();
 }
 
-fn stoppedCleanupLoss(store: *storage.Store) !i64 {
-    var tx = try store.read();
-    defer tx.deinit();
-    const row = (try storage.model.Incidents.get(
-        &tx,
-        .{storage.model.IncidentKind.stopped_cleanup_unpersisted},
-    )) orelse return 0;
-    return row.count;
+fn expectCleanupLoss(store: *storage.Store, expected: i64) !void {
+    for (0..2000) |_| {
+        {
+            var tx = try store.read();
+            defer tx.deinit();
+            if (try storage.model.Incidents.get(&tx, .{storage.model.IncidentKind.stopped_cleanup_unpersisted})) |row|
+                if (row.count == expected) return;
+        }
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestExpectedIncident;
 }
 
-test "pipeline allocates one bounded producer queue per worker" {
+test "a place is given back when the announce is refused, and refused when degraded" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const database_path = try std.fmt.allocPrint(
@@ -731,31 +851,22 @@ test "pipeline allocates one bounded producer queue per worker" {
     );
     initialized.close();
 
-    try std.testing.expectError(error.InvalidAccountingWorkerCount, Pipeline.init(
-        std.testing.io,
-        std.testing.allocator,
-        database_path,
-        2050,
-        .{ .queue_capacity = 64 },
-    ));
     var pipeline = try Pipeline.init(
         std.testing.io,
         std.testing.allocator,
         database_path,
-        2049,
         .{ .queue_capacity = 64 },
     );
     defer pipeline.deinit();
-    try std.testing.expectEqual(@as(usize, 2049), pipeline.queues.len);
     try std.testing.expectEqual(State.healthy, pipeline.state());
-    var reservation = (try pipeline.reserve(2)).?;
-    try std.testing.expectEqual(@as(usize, 0), pipeline.pendingApprox());
+    var reservation = (try pipeline.reserve(1)).?;
     reservation.cancel();
+    try std.testing.expect(!try pipeline.reduce(&pipeline.shards[0], false));
     try std.testing.expectEqual(@as(usize, 0), pipeline.pendingApprox());
 
     pipeline.state_value.store(@backingInt(State.degraded), .release);
-    try std.testing.expect((try pipeline.reserve(2)) == null);
-    var cleanup = (try pipeline.reserveCleanup(2)).?;
+    try std.testing.expect((try pipeline.reserve(1)) == null);
+    var cleanup = (try pipeline.reserveCleanup(1)).?;
     cleanup.cancel();
     try std.testing.expectEqual(
         @as(u64, 1),
@@ -763,7 +874,7 @@ test "pipeline allocates one bounded producer queue per worker" {
     );
 }
 
-test "a full producer queue rejects reservations within its exact bound" {
+test "a full queue refuses its own users and nobody else" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const database_path = try std.fmt.allocPrint(
@@ -783,19 +894,20 @@ test "a full producer queue rejects reservations within its exact bound" {
         std.testing.io,
         std.testing.allocator,
         database_path,
-        1,
         .{ .queue_capacity = 64 },
     );
     defer pipeline.deinit();
     for (0..64) |_| {
-        var reserved = (try pipeline.reserve(0)).?;
+        var reserved = (try pipeline.reserve(1)).?;
         var item = fixture(reserved.observation_id);
         item.flags.direct_evidence = .principal_rate_limit;
         reserved.publish(item);
     }
     try std.testing.expectEqual(@as(usize, 64), pipeline.pendingApprox());
-    try std.testing.expect((try pipeline.reserve(0)) == null);
-    try std.testing.expect((try pipeline.reserveCleanup(0)) == null);
+    try std.testing.expect((try pipeline.reserve(1)) == null);
+    try std.testing.expect((try pipeline.reserveCleanup(1)) == null);
+    var other = (try pipeline.reserve(2)).?;
+    other.cancel();
     try std.testing.expectEqual(
         @as(u64, 2),
         pipeline.queue_full_total.load(.monotonic),
@@ -822,7 +934,6 @@ test "pipeline drains a published reservation and stops after durable commit" {
         std.testing.io,
         std.testing.allocator,
         database_path,
-        1,
         .{
             .queue_capacity = 64,
             .maximum_batch = 64,
@@ -832,7 +943,7 @@ test "pipeline drains a published reservation and stops after durable commit" {
     defer pipeline.deinit();
     try seedTestIdentity(&pipeline.store, "pipeline", true);
 
-    var reserved = (try pipeline.reserve(0)).?;
+    var reserved = (try pipeline.reserve(1)).?;
     reserved.publish(fixture(reserved.observation_id));
 
     var tasks: std.Io.Group = .init;
@@ -870,76 +981,10 @@ test "pipeline drains a published reservation and stops after durable commit" {
     );
     var tx = try pipeline.store.read();
     defer tx.deinit();
-    try std.testing.expectEqual(@as(u64, 1), try storage.model.Ledger.count(&tx));
+    try std.testing.expectEqual(@as(u64, 1), try storage.model.Clients.count(&tx));
 }
 
-test "reconciliation barrier fences admission and waits for a durable cut" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const database_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting-barrier.db",
-        .{&temporary.sub_path},
-    );
-    defer std.testing.allocator.free(database_path);
-    var initialized = try storage.ControlStore.initialize(
-        std.testing.allocator,
-        database_path,
-        1,
-    );
-    initialized.close();
-
-    var pipeline = try Pipeline.init(
-        std.testing.io,
-        std.testing.allocator,
-        database_path,
-        1,
-        .{
-            .queue_capacity = 64,
-            .maximum_batch = 64,
-            .commit_interval_milliseconds = 10,
-        },
-    );
-    defer pipeline.deinit();
-    try seedTestIdentity(&pipeline.store, "barrier", true);
-
-    var entered_before_barrier = (try pipeline.reserve(0)).?;
-    var barrier = try pipeline.beginReconciliation();
-    defer barrier.deinit();
-    try std.testing.expectError(
-        error.ReconciliationBarrierActive,
-        pipeline.reserve(0),
-    );
-    entered_before_barrier.publish(fixture(
-        entered_before_barrier.observation_id,
-    ));
-
-    var tasks: std.Io.Group = .init;
-    try tasks.concurrent(std.testing.io, Pipeline.run, .{&pipeline});
-    try barrier.waitUntilDrained(2);
-    try std.testing.expectEqual(@as(usize, 0), pipeline.pendingApprox());
-    try std.testing.expectEqual(
-        @as(u64, 1),
-        pipeline.committed_total.load(.acquire),
-    );
-    try std.testing.expectError(
-        error.ReconciliationBarrierActive,
-        pipeline.reserveCleanup(0),
-    );
-    barrier.deinit();
-
-    var after_barrier = (try pipeline.reserve(0)).?;
-    after_barrier.cancel();
-    pipeline.requestStop();
-    try tasks.await(std.testing.io);
-    try std.testing.expectEqual(State.stopped, pipeline.state());
-    try std.testing.expectEqual(
-        @as(u64, 2),
-        pipeline.reconciliation_rejected_total.load(.monotonic),
-    );
-}
-
-test "writer persists coalesced stopped-cleanup loss evidence before a cut" {
+test "stops that were lost are reported, each once" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const database_path = try std.fmt.allocPrint(
@@ -959,7 +1004,6 @@ test "writer persists coalesced stopped-cleanup loss evidence before a cut" {
         std.testing.io,
         std.testing.allocator,
         database_path,
-        1,
         .{ .queue_capacity = 64 },
     );
     defer pipeline.deinit();
@@ -967,16 +1011,10 @@ test "writer persists coalesced stopped-cleanup loss evidence before a cut" {
 
     var tasks: std.Io.Group = .init;
     try tasks.concurrent(std.testing.io, Pipeline.run, .{&pipeline});
-    var first_cut = try pipeline.beginReconciliation();
-    try first_cut.waitUntilDrained(2);
-    first_cut.deinit();
-    try std.testing.expectEqual(@as(i64, 3), try stoppedCleanupLoss(&pipeline.store));
+    try expectCleanupLoss(&pipeline.store, 3);
 
     _ = pipeline.unpersisted_stops_total.fetchAdd(2, .release);
-    var second_cut = try pipeline.beginReconciliation();
-    try second_cut.waitUntilDrained(2);
-    second_cut.deinit();
-    try std.testing.expectEqual(@as(i64, 5), try stoppedCleanupLoss(&pipeline.store));
+    try expectCleanupLoss(&pipeline.store, 5);
 
     pipeline.requestStop();
     try tasks.await(std.testing.io);
@@ -1007,7 +1045,6 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
         std.testing.io,
         std.testing.allocator,
         database_path,
-        1,
         .{
             .queue_capacity = 64,
             .maximum_batch = 64,
@@ -1022,7 +1059,7 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
     defer holder.close();
     var held = try holder.write();
     defer held.deinit();
-    var reserved = (try pipeline.reserve(0)).?;
+    var reserved = (try pipeline.reserve(1)).?;
     reserved.publish(fixture(reserved.observation_id));
 
     var tasks: std.Io.Group = .init;
@@ -1040,7 +1077,7 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
         }
         try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
-    try std.testing.expect((try pipeline.reserve(0)) == null);
+    try std.testing.expect((try pipeline.reserve(1)) == null);
     try std.testing.expectEqual(
         @as(u64, 1),
         pipeline.reservation_rejected_total.load(.monotonic),
@@ -1054,7 +1091,7 @@ test "bad records at shutdown neither block nor lose the others" {
     var database = try storage.TestStore.init(std.testing.allocator);
     defer database.deinit(std.testing.allocator);
     const io = std.testing.io;
-    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, 1, .{
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{
         .queue_capacity = 64,
         .maximum_batch = 64,
         .commit_interval_milliseconds = 10,
@@ -1062,7 +1099,7 @@ test "bad records at shutdown neither block nor lose the others" {
     defer pipeline.deinit();
     try seedTestIdentity(&database.store, "rejected", true);
     for (0..4) |index| {
-        var reserved = (try pipeline.reserve(0)).?;
+        var reserved = (try pipeline.reserve(1)).?;
         var item = fixture(reserved.observation_id);
         item.session_sequence = index + 1;
         item.event = .none;
@@ -1096,7 +1133,7 @@ test "a held writer slot keeps accounting degraded until a commit succeeds" {
     var database = try storage.TestStore.init(std.testing.allocator);
     defer database.deinit(std.testing.allocator);
     const io = std.testing.io;
-    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, 1, .{
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{
         .queue_capacity = 64,
         .maximum_batch = 64,
         .commit_interval_milliseconds = 10,
@@ -1107,7 +1144,7 @@ test "a held writer slot keeps accounting degraded until a commit succeeds" {
     var holder = try database.store.write();
     var held = true;
     defer if (held) holder.deinit();
-    var reserved = (try pipeline.reserve(0)).?;
+    var reserved = (try pipeline.reserve(1)).?;
     reserved.publish(fixture(reserved.observation_id));
     var tasks: std.Io.Group = .init;
     try tasks.concurrent(io, Pipeline.run, .{&pipeline});
@@ -1138,4 +1175,183 @@ test "a held writer slot keeps accounting degraded until a commit succeeds" {
     try std.testing.expectEqual(@as(u64, 1), pipeline.committed_total.load(.monotonic));
     pipeline.requestStop();
     try tasks.await(io);
+}
+
+test "a wrong clock never makes the clean-up delete a client" {
+    var database: storage.TestStore = try .init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    try seedTestIdentity(&database.store, "clock", true);
+    var pipeline: Pipeline = try .init(std.testing.io, std.testing.allocator, database.path, .{ .queue_capacity = 64 });
+    defer pipeline.deinit();
+    // The clock said 1970 when the client announced, and says today now.
+    var slot = (try pipeline.reserve(1)).?;
+    var item = fixture(slot.observation_id);
+    item.observed_wall_seconds = 1;
+    slot.publish(item);
+    const shard = &pipeline.shards[0];
+    _ = try pipeline.reduce(shard, true);
+    var attempts: u8 = 0;
+    try std.testing.expect(pipeline.commitPass(false, &attempts));
+    for (0..4) |_| {
+        shard.sweep_due = 0;
+        pipeline.maintain(false);
+    }
+    var tx = try database.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try storage.model.Clients.count(&tx));
+}
+
+test "a short wait for the writer slot refuses no announces" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{
+        .queue_capacity = 64,
+        .maximum_batch = 64,
+        .commit_interval_milliseconds = 10,
+        .database_busy_timeout_milliseconds = 100,
+    });
+    defer pipeline.deinit();
+    try seedTestIdentity(&database.store, "short-wait", true);
+    var holder = try database.store.write();
+    var held = true;
+    defer if (held) holder.deinit();
+    var reserved = (try pipeline.reserve(1)).?;
+    reserved.publish(fixture(reserved.observation_id));
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    defer tasks.cancel(io);
+    // Two attempts or more end meanwhile, of ten.
+    try io.sleep(.fromMilliseconds(250), .awake);
+    try std.testing.expectEqual(State.healthy, pipeline.state());
+    holder.deinit();
+    held = false;
+    pipeline.requestStop();
+    try tasks.await(io);
+    try std.testing.expectEqual(@as(u64, 1), pipeline.committed_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pipeline.commit_failure_total.load(.monotonic));
+}
+
+test "completions are written within a second or so, however long the interval is" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{
+        .queue_capacity = 64,
+        .maximum_batch = 64,
+        .commit_interval_milliseconds = 300_000,
+    });
+    defer pipeline.deinit();
+    try seedTestIdentity(&database.store, "urgent", true);
+    const wall = std.Io.Clock.real.now(io).toSeconds();
+    // Two users with a usual announce, then one of them stops.
+    {
+        var tx = try database.store.write();
+        defer tx.deinit();
+        _ = try storage.model.createUser(&tx, .{ .name = "patient", .created_at = 1 });
+        try tx.commit();
+    }
+    for ([_]u64{ 1, 2, 1 }, 1..) |user, sequence| {
+        var reserved = (try pipeline.reserve(user)).?;
+        var item = fixture(reserved.observation_id);
+        item.principal_id = user;
+        item.session_sequence = sequence;
+        item.observed_wall_seconds = wall;
+        item.event = if (sequence == 3) .stopped else .none;
+        item.flags = .{ .removed_session = sequence == 3 };
+        reserved.publish(item);
+    }
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    defer tasks.cancel(io);
+    var waited: usize = 0;
+    while (pipeline.committed_total.load(.acquire) == 0) : (waited += 1) {
+        if (waited == 5000) return error.TestTimeout;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    {
+        var tx = try database.store.read();
+        defer tx.deinit();
+        const clients = try storage.model.Clients.collect(&tx, .{});
+        try std.testing.expectEqual(@as(usize, 1), clients.len);
+        try std.testing.expectEqual(storage.model.SessionState.stopped, clients[0].state());
+    }
+    // The other one still waits, so nothing after it counts as complete.
+    try std.testing.expectEqual(@as(usize, 1), pipeline.pendingApprox());
+    try std.testing.expect(pipeline.completeUntil() <= wall);
+    pipeline.requestStop();
+    try tasks.await(io);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.pendingApprox());
+    var tx = try database.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try storage.model.Clients.count(&tx));
+}
+
+test "hundreds of producers share the queues, and every client stays in order" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    const producers = 256;
+    const announces = 40;
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, .{
+        // Small, so that they fill up.
+        .queue_capacity = 64,
+        .maximum_batch = 256,
+        .commit_interval_milliseconds = 20,
+    });
+    defer pipeline.deinit();
+    {
+        var tx = try database.store.write();
+        defer tx.deinit();
+        for (0..producers) |i| {
+            var name: [16]u8 = undefined;
+            _ = try storage.model.createUser(&tx, .{ .name = try std.fmt.bufPrint(&name, "user{d}", .{i}), .created_at = 1 });
+        }
+        _ = try storage.model.Torrents.insert(&tx, .{ .info_hash = @splat(0), .size_bytes = 1, .access = .private, .created_at = 1, .updated_at = 1 });
+        try tx.commit();
+    }
+    const Producer = struct {
+        fn run(p: *Pipeline, user: u64, refused: *std.atomic.Value(u64), done: *std.atomic.Value(u64)) void {
+            for (0..announces) |i| {
+                var slot = while (true) {
+                    if (p.reserve(user) catch null) |reservation| break reservation;
+                    _ = refused.fetchAdd(1, .monotonic);
+                    std.Thread.yield() catch {};
+                };
+                // A refused announce has changed nothing; this one counts.
+                var item = fixture(slot.observation_id);
+                item.principal_id = user;
+                item.session_sequence = i + 1;
+                item.uploaded = i * 10;
+                item.event = .none;
+                item.observed_monotonic_seconds = 100 + i;
+                item.observed_wall_seconds += @intCast(i);
+                slot.publish(item);
+            }
+            _ = done.fetchAdd(1, .monotonic);
+        }
+    };
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    defer tasks.cancel(io);
+    var refused: std.atomic.Value(u64) = .init(0);
+    var done: std.atomic.Value(u64) = .init(0);
+    var threads: [producers]std.Thread = undefined;
+    for (&threads, 1..) |*thread, user|
+        thread.* = try .spawn(.{ .stack_size = 1024 * 1024 }, Producer.run, .{ &pipeline, user, &refused, &done });
+    for (threads) |thread| thread.join();
+    pipeline.requestStop();
+    try tasks.await(io);
+    try std.testing.expectEqual(State.stopped, pipeline.state());
+    try std.testing.expectEqual(@as(u64, producers), done.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, producers * announces), pipeline.committed_total.load(.monotonic));
+    try std.testing.expectEqual(refused.load(.monotonic), pipeline.queue_full_total.load(.monotonic));
+    var tx = try database.store.read();
+    defer tx.deinit();
+    for (1..producers + 1) |user| {
+        // Out of order, an announce would count less or open a second run.
+        const totals = (try storage.model.UserTotalsTable.get(&tx, .{@as(i64, @intCast(user))})).?;
+        try std.testing.expectEqual(@as(i64, (announces - 1) * 10), totals.raw_uploaded);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try storage.model.Anomalies.count(&tx));
 }

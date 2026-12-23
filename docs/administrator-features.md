@@ -185,7 +185,7 @@ generation becomes visible. Historical accounting is preserved.
 
 Accounting features:
 
-- bounded per-worker observation reservation;
+- bounded observation reservation in shared queues;
 - off-hot-path batched store writes;
 - monotonic counter-delta reduction;
 - client counter reset handling;
@@ -475,7 +475,7 @@ per-passkey, or per-torrent labels.
 libmdbx store capabilities (see [Storage](storage.md)):
 
 - typed tables with explicit uniqueness, check and cascade rules;
-- a format record with migrate-on-open and fail-closed newer formats;
+- a format record, an upgrade into a new file and fail-closed newer formats;
 - integrity checking of every row and index;
 - copy-on-write MVCC: durable commits, no recovery step after a crash;
 - a bounded writer wait for the accounting pipeline;

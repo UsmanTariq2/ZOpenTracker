@@ -533,27 +533,27 @@ fn compareHttp(h: *Harness, args: []const []const u8) !void {
 
 const passkey: [64]u8 = @splat('1');
 
-const AccountingCounts = struct { ledger: u64, incidents: u64 };
+const AccountingCounts = struct { announces: u64, incidents: u64 };
 
 fn accountingCounts(h: *Harness, helper: []const u8, database: []const u8) !AccountingCounts {
     const output = try h.runOk(&.{ helper, "accounting-counts", database }, 15_000);
     var words = std.mem.tokenizeAny(u8, output, " \r\n");
     return .{
-        .ledger = try std.fmt.parseInt(u64, words.next() orelse "", 10),
+        .announces = try std.fmt.parseInt(u64, words.next() orelse "", 10),
         .incidents = try std.fmt.parseInt(u64, words.next() orelse "", 10),
     };
 }
 
 fn waitDurable(h: *Harness, p: *t.Process, helper: []const u8, database: []const u8, target: u64) !void {
     const deadline = t.nowMs(h.io) + 20_000;
-    var rows: u64 = 0;
+    var durable: u64 = 0;
     while (t.nowMs(h.io) < deadline) {
         if (p.exited()) return t.fail("tracker exited while draining: {f}", .{p.term});
-        rows = (try accountingCounts(h, helper, database)).ledger;
-        if (rows >= target) return;
+        durable = (try accountingCounts(h, helper, database)).announces;
+        if (durable >= target) return;
         t.sleepMs(h.io, 20);
     }
-    return t.fail("accounting ledger did not reach {d}; got {d}", .{ target, rows });
+    return t.fail("durable announces did not reach {d}; got {d}", .{ target, durable });
 }
 
 /// Live private UDP announces with durable accounting.
@@ -646,8 +646,8 @@ fn privateAccounting(h: *Harness, args: []const []const u8) !void {
         .url_data = h.fmt("/{s}/announce", .{passkey}),
     };
     _ = try h.runOk(try load.argv(h, loadgen), 45_000);
-    var expected_rows: u64 = o.peers;
-    try waitDurable(h, p, helper, database, expected_rows);
+    var expected: u64 = o.peers;
+    try waitDurable(h, p, helper, database, expected);
     load.start = o.peers;
     load.requests = o.requests;
     var samples: [5][]u64 = undefined; // rate, durable, p50, p95, p99
@@ -656,8 +656,8 @@ fn privateAccounting(h: *Harness, args: []const []const u8) !void {
         const started = t.nowNs(h.io);
         const output = try h.runOk(try load.argv(h, loadgen), 45_000);
         const row = try t.expectFind(output, "(#/s), p50<=#us p95<=#us p99<=#us");
-        expected_rows += o.requests;
-        try waitDurable(h, p, helper, database, expected_rows);
+        expected += o.requests;
+        try waitDurable(h, p, helper, database, expected);
         const elapsed: f64 = @floatFromInt(t.nowNs(h.io) - started);
         const durable: u64 = @intFromFloat(@as(f64, @floatFromInt(o.requests)) * std.time.ns_per_s / elapsed);
         for (&samples, [_]u64{ row.int(0), durable, row.int(1), row.int(2), row.int(3) }) |column, value| column[run] = value;

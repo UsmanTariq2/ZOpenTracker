@@ -8,7 +8,10 @@ zig build bench-store -- --operations 5000000
 zig build bench-peer-set
 zig build bench-hot-swarm
 zig build bench-hot-swarm -- --peers 65536 --operations 5000000
-zig build bench-accounting -- --operations 100000 --sessions 1024
+zig build bench-accounting
+zig build bench-accounting -- --bonus
+zig build bench-accounting -- --merging
+zig build bench-accounting -- --sessions 1000000 --rate 556 --operations 22240
 zig build bench-reachability
 zig build bench-sparse-family
 ```
@@ -35,13 +38,24 @@ one indexed swarm under one shard lock. It reports this contended ceiling
 separately because aggregate sharding cannot parallelize mutation of one info
 hash.
 
-`bench-accounting` exercises the bounded announce-to-accounting queue,
-reducer, libmdbx ledger and aggregate writes, batched transactions, periodic
-durable syncs, and the final durable drain. It reports admission and durable
-throughput, batch-commit latency percentiles, queue saturation, and unsynced
-bytes. It intentionally excludes network parsing, TLS, and in-memory swarm
-lookup, so it is an accounting subsystem ceiling rather than a live tracker
-request benchmark.
+`bench-accounting` exercises the shared queues, the reducer, the database writes and
+the final drain. It models a private tracker: 100,000 sessions of 5,000 users on
+10,000 torrents, 80 percent of them seeding, announcing in scattered order. All
+sessions exist before the clock starts, and each announces once per commit, so no
+two announces share a write.
+
+- `--bonus` turns a bonus policy on and settles the points as well.
+- `--rate N` sends N announces per second and commits every 5 seconds, as a tracker
+  does. Use it to see how much memory and writing a site of some size needs.
+- `--merging` sends as fast as possible with commits every 5 seconds, so a session
+  announces many times per commit. That shows the cost of the code, not the speed
+  of a tracker.
+- `--sessions`, `--users`, `--torrents`, `--seeder-percent` and `--operations` change
+  the size.
+
+The database is created in `.zig-cache` in the current directory, and the result
+depends mostly on that drive and file system: name both with every figure. Network
+parsing, TLS and the swarms are not included.
 
 `bench-reachability` measures the fixed initialization allocation and the
 admission cost when the canonical source-prefix gate or an announce worker's

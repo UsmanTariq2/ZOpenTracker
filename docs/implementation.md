@@ -33,8 +33,8 @@ The sample uses the default CPU target. Keep distribution builds portable.
 Measure CPU-specific builds separately on the intended hardware.
 
 A normal build uses the checked-in web assets. To change the frontend,
-install [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5)
-and [Node.js 26.15.0 LTS](https://nodejs.org/en/blog/release/v26.15.0) for the client tests. Then run
+install [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0)
+and [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) for the client tests. Then run
 
 ```sh
 (cd webui && bun install --frozen-lockfile --ignore-scripts && bun run test && bun run build)
@@ -248,9 +248,9 @@ load. Compare socket throughput separately from store microbenchmarks.
 
 ## Data compatibility, rehearsal and rollback
 
-The tracker accepts configuration version 2 and store format 1 (libmdbx).
-Writable opens upgrade older formats through the hook in
-`src/storage/store.zig`, and a newer format stops startup; see
+The tracker accepts configuration version 2 and store format 2 (libmdbx).
+At start it converts format 1 into a new file (`src/storage/upgrade.zig`) and keeps
+the old one. A newer format stops startup; see
 [Storage](storage.md#format-versions-and-migration). Databases from the
 SQLite builds cannot be imported before 1.0: re-initialise the data directory
 and recreate state through the management API. Version 1 configuration

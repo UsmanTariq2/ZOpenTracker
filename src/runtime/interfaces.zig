@@ -58,7 +58,8 @@ pub fn collect(io: std.Io, names: []const []const u8) !List {
         .windows => try windows.collect(names),
         else => .{},
     };
-    std.mem.sort(Address, list.items[0..list.len], {}, lessThan);
+    // At most 128. `std.mem.sort` would add 10 KB to the program.
+    std.sort.insertion(Address, list.items[0..list.len], {}, lessThan);
     return list;
 }
 

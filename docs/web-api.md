@@ -66,10 +66,10 @@ fixture because the temporary deployment has no anomalies. All other views
 exercise the live server. The HTTP test compares the three assets over TLS
 and checks authenticated access separately.
 
-On 15 December 2026 `bun run build` under Bun 1.4.5 reproduced the
-27,210-byte asset byte for byte. Its SHA-256 is
-`b4ab034f66eb6d4d68322b5a78185e36d8e62a27f1cae2fd3a7ae995ba8f417e`.
-The eight client tests and the Brave browser run passed.
+On 23 December 2026 `bun run build` under Bun 1.5.0 produced the
+27,376-byte asset twice, byte for byte the same. Its SHA-256 is
+`255ae185f30fe599bcd8aabc3acc23e926dc13fe2218f616fa223802578aace7`.
+The nine client tests and the Brave browser run passed.
 Recheck after any source, lockfile or compiler change.
 
 The browser entry point is [main.tsx](../webui/main.tsx). Maintain executable
@@ -101,9 +101,17 @@ can return HTTP 503 with `ready: false`. Health returns 200 with
 include `torrents/{identifier}`, `anomalies/{id}`, `accounting/users/{user}`,
 `accounting/torrents/{torrent}`, `accounting/user-torrents/{user}/{torrent}`,
 `bonus/users/{user}`, `ratio-policy/users/{user}` and `user-limits/users/{user}`.
-Encode user identifiers as individual path segments. Avoid polling
-`accounting/reconcile` because it fences private admission while it takes a
-consistent cut of the accounting database.
+Encode user identifiers as individual path segments.
+
+`accounting/sessions` has one entry for each client of a user on a torrent. The
+counters are those of the announce key used last, and `announce_keys` is the
+number of keys the tracker knows of the client, at most nine.
+
+`accounting/reconcile` compares the totals of each user with the sum over the
+torrents, plus adjustments and points, and the number of completions with their
+records. It reads all accounts, so do not poll it, but it refuses no announces. An
+error that is in both numbers cannot be found. What is not saved yet is in
+`pending_observations`.
 
 ### Reading every list page
 

@@ -528,6 +528,7 @@ fn addStorage(
         .file = b.path(mdbx_path ++ "/mdbx.c"),
         .flags = flags,
     });
+    module.addCSourceFile(.{ .file = b.path("src/storage/c/free_space.c"), .flags = &.{"-std=gnu11"} });
     if (target.result.os.tag == .windows) {
         module.linkSystemLibrary("ntdll", .{});
         module.linkSystemLibrary("advapi32", .{});
@@ -560,7 +561,7 @@ fn addTls(
     }
 }
 
-/// System OpenSSL (3.5+, dynamically linked) behind the same zot_tls_* shim
+/// System OpenSSL (4.0+, dynamically linked) behind the same zot_tls_* shim
 /// API as Mbed TLS. Gives TCP TLS the X25519MLKEM768 hybrid group.
 fn addOpenSslTls(
     b: *std.Build,
@@ -840,7 +841,7 @@ fn addTransport(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_bac
     opts.addOption(bool, "poll", use_poll);
     module.addOptions("transport_options", opts);
     if (!enabled) return;
-    const path = "vendor/nghttp3-1.19.0/lib";
+    const path = "vendor/nghttp3-1.20.0/lib";
     module.addIncludePath(b.path(path ++ "/includes"));
     // The HTTP/3 engine is Zig (src/runtime/http3.zig); only the vendored
     // nghttp3 library itself is C, consumed through translate-c.
@@ -1260,6 +1261,7 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
                 .imports = &.{.{ .name = "harness", .module = harness }},
             }),
         });
+        tests.root_module.addAnonymousImport("database-0.3.2", .{ .root_source_file = b.path("tests/fixtures/zopentracker-0.3.2.db.gz") });
         in.check.dependOn(&tests.step);
         const step = b.step(suite.step, suite.description);
         if (runnable) {

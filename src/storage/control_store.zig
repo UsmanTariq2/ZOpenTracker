@@ -10,6 +10,7 @@ pub const current_format = store.current_format;
 pub const model = @import("model.zig");
 pub const codec = @import("codec.zig");
 pub const table = @import("table.zig");
+pub const upgrade = @import("upgrade.zig");
 pub const mdbx = @import("mdbx.zig");
 
 test {
@@ -17,4 +18,6 @@ test {
     _ = codec;
     _ = table;
     _ = model;
+    _ = upgrade;
+    _ = @import("format1.zig");
 }

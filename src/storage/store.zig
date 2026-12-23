@@ -13,7 +13,7 @@ pub const model = @import("model.zig");
 pub const Tx = table.Tx;
 
 /// On-disk format version of the key spaces and record layouts.
-pub const current_format: u32 = 1;
+pub const current_format: u32 = 2;
 const magic = "zopentracker-control-store";
 
 const magic_key = [_]u8{ 0, 0, 'm' };
@@ -23,7 +23,7 @@ const created_key = [_]u8{ 0, 0, 'c' };
 pub const OpenMode = enum {
     /// Create a new, empty store; fails if the file already holds data.
     create,
-    /// Open an existing store read-write and upgrade its format if needed.
+    /// Open an existing store read-write.
     existing,
     /// Like `existing`, but only while no other process has the store open.
     exclusive,
@@ -32,6 +32,13 @@ pub const OpenMode = enum {
     /// Like `read_only`, for a file that nobody else uses. libmdbx opens a
     /// file on a network drive only this way.
     exclusive_read_only,
+    /// Like `create`, for a file that can be made again: commits do not wait
+    /// for the drive. `sync` does, once, at the end.
+    build,
+
+    fn creates(mode: OpenMode) bool {
+        return mode == .create or mode == .build;
+    }
 
     fn readsOnly(mode: OpenMode) bool {
         return mode == .read_only or mode == .exclusive_read_only;
@@ -69,6 +76,8 @@ pub const Store = struct {
     /// accounting pipeline uses it so a stalled writer degrades admission
     /// instead of stalling the commit loop (docs/storage.md).
     busy_timeout: ?BusyTimeout = null,
+    /// Which numbers new rows take when several stores share one sequence.
+    numbering: Tx.Numbering = .{},
 
     pub const BusyTimeout = struct {
         io: std.Io,
@@ -76,7 +85,7 @@ pub const Store = struct {
     };
 
     pub fn initialize(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
-        var store = try acquire(allocator, path, .create);
+        var store = try acquire(allocator, path, .create, null);
         errdefer store.close();
         var tx = try store.write();
         defer tx.deinit();
@@ -93,20 +102,19 @@ pub const Store = struct {
     /// writes the whole initialization transaction and exits the process
     /// with `exit_code` before committing, as a crash would.
     pub fn crashDuringInitialization(allocator: std.mem.Allocator, path: []const u8, exit_code: u8) !noreturn {
-        var store = try acquire(allocator, path, .create);
+        var store = try acquire(allocator, path, .create, null);
         var tx = try store.write();
         try writeInitialFormat(&tx, 0);
         std.process.exit(exit_code);
     }
 
-    /// Explicit `database migrate`: opens an existing store writable, which
-    /// upgrades older formats (migrate-on-open). A file whose initialization
+    /// Opens an existing store writable. A file whose initialization
     /// transaction never committed holds no keys at all; it is completed
     /// here with the current format and default policy rows (no
     /// administrator, matching the state an interrupted SQLite migration
     /// used to leave). Any other store without the magic is refused.
     pub fn migrate(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
-        var store = try acquire(allocator, path, .existing);
+        var store = try acquire(allocator, path, .existing, null);
         errdefer store.close();
         {
             var tx = try store.write();
@@ -119,26 +127,75 @@ pub const Store = struct {
                 try tx.commit();
             }
         }
-        try store.checkFormat(true);
+        try store.checkFormat();
         return store;
     }
 
-    /// Opens an existing store. Writable opens upgrade older formats in
-    /// place, in one transaction, before returning.
+    /// Opens an existing store in the current format. `upgrade.zig` brings an
+    /// older one there.
     pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) !Store {
-        var store = try acquire(allocator, path, if (read_only) .read_only else .existing);
+        return openWithLimit(allocator, path, read_only, null);
+    }
+
+    /// `open` with an upper bound for the file size, in GiB. Null keeps the
+    /// bound stored in the file, so that a command run beside the tracker does
+    /// not change it. The first handle to a file decides for all others of the
+    /// process.
+    pub fn openWithLimit(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        read_only: bool,
+        maximum_size_gib: ?u32,
+    ) !Store {
+        if (!read_only) try leaveOlderAlone(allocator, path);
+        var store = try acquire(allocator, path, if (read_only) .read_only else .existing, maximum_size_gib);
         errdefer store.close();
-        try store.checkFormat(!read_only);
+        try store.checkFormat();
         return store;
+    }
+
+    /// libmdbx writes to a file as soon as it opens it for writing. One of an
+    /// older format must stay as it is.
+    fn leaveOlderAlone(allocator: std.mem.Allocator, path: []const u8) !void {
+        var store = openAnyFormat(allocator, path) catch |err| {
+            // The open that follows lowers a bound that is too high to map.
+            return if (mdbx.lastWasAddressSpace()) {} else err;
+        };
+        defer store.close();
+        store.checkFormat() catch |err| if (err == error.SchemaUpgradeRequired) return err;
     }
 
     /// Opens an existing store for writing and keeps every other process
     /// out. error.Busy when one, such as a running tracker, has it open.
     pub fn openExclusive(allocator: std.mem.Allocator, path: []const u8) !Store {
-        var store = try acquire(allocator, path, .exclusive);
+        try leaveOlderAlone(allocator, path);
+        var store = try acquire(allocator, path, .exclusive, null);
         errdefer store.close();
-        try store.checkFormat(true);
+        try store.checkFormat();
         return store;
+    }
+
+    /// The source of an upgrade, in whatever format it is. Nobody else can open
+    /// the file meanwhile, and nothing changes it. error.Busy when another
+    /// process has it open.
+    pub fn openSource(allocator: std.mem.Allocator, path: []const u8) !Store {
+        return acquire(allocator, path, .exclusive_read_only, null);
+    }
+
+    /// Read-only, also beside a running tracker, in whatever format it is.
+    pub fn openAnyFormat(allocator: std.mem.Allocator, path: []const u8) !Store {
+        return acquire(allocator, path, .read_only, null);
+    }
+
+    /// To prepare an older file.
+    pub fn openForTest(allocator: std.mem.Allocator, path: []const u8) !Store {
+        if (!@import("builtin").is_test) @compileError("only for tests");
+        return acquire(allocator, path, .existing, null);
+    }
+
+    /// An empty file without a format, for an upgrade.
+    pub fn createForUpgrade(allocator: std.mem.Allocator, path: []const u8) !Store {
+        return acquire(allocator, path, .build, null);
     }
 
     pub fn close(self: *Store) void {
@@ -160,29 +217,38 @@ pub const Store = struct {
         self.* = undefined;
     }
 
-    fn acquire(allocator: std.mem.Allocator, path: []const u8, mode: OpenMode) !Store {
+    fn acquire(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        mode: OpenMode,
+        maximum_size_gib: ?u32,
+    ) !Store {
         if (path.len == 0) return error.InvalidDatabasePath;
         lockRegistry();
         defer unlockRegistry();
         var cursor = registry;
         while (cursor) |entry| : (cursor = entry.next) {
             if (std.mem.eql(u8, entry.path, path)) {
-                if (mode == .create) return error.DatabaseAlreadyOpen;
+                if (mode.creates()) return error.DatabaseAlreadyOpen;
                 if (mode == .exclusive or mode == .exclusive_read_only) return error.Busy;
                 if (entry.read_only and mode != .read_only) return error.DatabaseOpenReadOnly;
                 entry.references += 1;
                 return .{ .allocator = allocator, .shared = entry };
             }
         }
-        if (mode != .create and isLegacySqlite(path)) return error.LegacySqliteDatabase;
+        if (!mode.creates() and isLegacySqlite(path)) return error.LegacySqliteDatabase;
         if (mode == .existing or mode == .exclusive) {
             // libmdbx creates missing files on read-write open; probe with
             // a read-only open first so a missing store is an error.
-            var probe = mdbx.Env.open(path, .{ .read_only = true }) catch |err| switch (err) {
+            if (mdbx.Env.open(path, .{ .read_only = true })) |opened| {
+                var probe = opened;
+                probe.close();
+            } else |err| switch (err) {
                 error.FileNotFound => return error.DatabaseNotFound,
-                else => return err,
-            };
-            probe.close();
+                // A file from a machine with more address space may have a
+                // bound this one cannot map. The open below lowers it.
+                else => if (!mdbx.lastWasAddressSpace()) return err,
+            }
         }
         const shared = try std.heap.page_allocator.create(Shared);
         errdefer std.heap.page_allocator.destroy(shared);
@@ -195,12 +261,20 @@ pub const Store = struct {
             .next = registry,
         };
         errdefer std.heap.page_allocator.free(shared.path);
+        const size_upper: ?isize = if (mode.creates() or @bitSizeOf(usize) < 64)
+            mdbx.default_size_upper
+        else if (maximum_size_gib) |gib|
+            @intCast(@as(i64, gib) << 30)
+        else
+            null;
         shared.env = mdbx.Env.open(path, .{
             .read_only = mode.readsOnly(),
-            .create = mode == .create,
+            .create = mode.creates(),
+            .durability = if (mode == .build) .safe_nosync else .durable,
             .exclusive = mode == .exclusive or mode == .exclusive_read_only,
+            .size_upper = size_upper,
         }) catch |err| switch (err) {
-            error.FileNotFound => return if (mode == .create) err else error.DatabaseNotFound,
+            error.FileNotFound => return if (mode.creates()) err else error.DatabaseNotFound,
             else => return err,
         };
         errdefer shared.env.close();
@@ -218,24 +292,10 @@ pub const Store = struct {
         return .{ .allocator = allocator, .shared = shared };
     }
 
-    fn checkFormat(self: *Store, writable: bool) !void {
-        {
-            var tx = try self.read();
-            defer tx.deinit();
-            const stored_magic = try tx.getRaw(&magic_key) orelse return error.SchemaNotInitialized;
-            if (!std.mem.eql(u8, stored_magic, magic)) return error.SchemaNotInitialized;
-            const version = try readFormat(&tx);
-            if (version > current_format) return error.SchemaTooNew;
-            if (version == current_format) return;
-            if (!writable) return error.SchemaUpgradeRequired;
-        }
-        var tx = try self.write();
-        defer tx.deinit();
-        const version = try readFormat(&tx);
-        if (version < current_format) {
-            try upgrade(&tx, version);
-            try tx.commit();
-        }
+    fn checkFormat(self: *Store) !void {
+        const version = try self.formatVersion();
+        if (version > current_format) return error.SchemaTooNew;
+        if (version < current_format) return error.SchemaUpgradeRequired;
     }
 
     pub fn read(self: *Store) !Tx {
@@ -256,6 +316,7 @@ pub const Store = struct {
             .txn = txn,
             .dbi = self.shared.dbi,
             .arena = .init(self.allocator),
+            .numbering = self.numbering,
         };
     }
 
@@ -269,6 +330,7 @@ pub const Store = struct {
             .txn = try self.beginWriteWithin(.{ .io = io, .milliseconds = milliseconds }),
             .dbi = self.shared.dbi,
             .arena = .init(self.allocator),
+            .numbering = self.numbering,
         };
     }
 
@@ -300,12 +362,16 @@ pub const Store = struct {
             .txn = try self.shared.env.beginChild(parent.txn),
             .dbi = self.shared.dbi,
             .arena = .init(self.allocator),
+            .numbering = parent.numbering,
         };
     }
 
+    /// error.SchemaNotInitialized if this is no store of ours.
     pub fn formatVersion(self: *Store) !u32 {
         var tx = try self.read();
         defer tx.deinit();
+        const stored_magic = try tx.getRaw(&magic_key) orelse return error.SchemaNotInitialized;
+        if (!std.mem.eql(u8, stored_magic, magic)) return error.SchemaNotInitialized;
         return readFormat(&tx);
     }
 
@@ -343,7 +409,7 @@ pub const Store = struct {
             if (space == 0) continue;
             var known = false;
             inline for (model.all_tables) |T| {
-                if (T.space == space) known = true;
+                if (T.space == space and (current.key[2] != 0 or T.owns(current.key))) known = true;
             }
             if (!known) return error.IntegrityCheckFailed;
         }
@@ -360,9 +426,9 @@ pub const Store = struct {
     }
 
     pub fn verifyBackup(allocator: std.mem.Allocator, path: []const u8) !void {
-        var backup = try acquire(allocator, path, .exclusive_read_only);
+        var backup = try acquire(allocator, path, .exclusive_read_only, null);
         defer backup.close();
-        try backup.checkFormat(false);
+        try backup.checkFormat();
         try backup.integrityCheck(allocator);
     }
 
@@ -418,35 +484,31 @@ fn isLegacySqlite(path: []const u8) bool {
 }
 
 fn writeInitialFormat(tx: *Tx, now: i64) !void {
+    try writeFormat(tx, now);
+    try seedDefaults(tx, now);
+}
+
+/// Makes an empty file a store without any rows.
+pub fn writeFormat(tx: *Tx, created_at: i64) !void {
     try tx.putRaw(&magic_key, magic);
     var version: [4]u8 = undefined;
     std.mem.writeInt(u32, &version, current_format, .little);
     try tx.putRaw(&format_key, &version);
     var created: [8]u8 = undefined;
-    std.mem.writeInt(i64, &created, now, .little);
+    std.mem.writeInt(i64, &created, created_at, .little);
     try tx.putRaw(&created_key, &created);
-    try seedDefaults(tx, now);
+}
+
+pub fn createdAt(tx: *Tx) !i64 {
+    const raw = try tx.getRaw(&created_key) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return std.mem.readInt(i64, raw[0..8], .little);
 }
 
 fn readFormat(tx: *Tx) !u32 {
     const raw = try tx.getRaw(&format_key) orelse return error.SchemaNotInitialized;
     if (raw.len != 4) return error.SchemaNotInitialized;
     return std.mem.readInt(u32, raw[0..4], .little);
-}
-
-/// Upgrade hook. Format 1 is the first libmdbx format, so there is nothing
-/// to convert yet; a future format N adds a `from == N - 1` step here that
-/// rewrites affected key spaces inside this single write transaction.
-fn upgrade(tx: *Tx, from: u32) !void {
-    var version = from;
-    while (version < current_format) : (version += 1) {
-        switch (version) {
-            else => return error.UnsupportedSchemaVersion,
-        }
-    }
-    var out: [4]u8 = undefined;
-    std.mem.writeInt(u32, &out, current_format, .little);
-    try tx.putRaw(&format_key, &out);
 }
 
 fn seedDefaults(tx: *Tx, now: i64) !void {
@@ -617,7 +679,7 @@ test "missing stores are reported and newer formats fail closed" {
         try tx.putRaw(&format_key, &out);
         try tx.commit();
     }
-    try std.testing.expectError(error.SchemaTooNew, fixture.store.checkFormat(true));
+    try std.testing.expectError(error.SchemaTooNew, fixture.store.checkFormat());
 }
 
 test "explicit migrate completes an interrupted initialization only" {
@@ -628,7 +690,7 @@ test "explicit migrate completes an interrupted initialization only" {
     {
         // The environment exists but the initialization transaction never
         // committed, as after a crash inside `initialize`.
-        var bare = try Store.acquire(std.testing.allocator, path, .create);
+        var bare = try Store.acquire(std.testing.allocator, path, .create, null);
         bare.close();
     }
     try std.testing.expectError(error.SchemaNotInitialized, Store.open(std.testing.allocator, path, false));
@@ -712,4 +774,20 @@ test "bounded writes fail with DatabaseBusy while another writer holds the slot"
     holder.deinit();
     var after = try fixture.store.writeWithin(std.testing.io, 50);
     after.deinit();
+}
+
+test "an existing store takes over a new size limit and keeps it" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const created = (try fixture.store.info()).map_size;
+    try std.testing.expect(created >= 64 << 30);
+    for ([_]?u32{ 64, null, 8192, null }, [_]u64{ 64, 64, 8192, 8192 }) |gib, expected| {
+        fixture.store.close();
+        fixture.store = try Store.openWithLimit(std.testing.allocator, fixture.path, false, gib);
+        const size = (try fixture.store.info()).map_size;
+        // Systems with little address space get less than they ask for.
+        try std.testing.expect(size == expected << 30 or size <= created);
+        try fixture.store.integrityCheck(std.testing.allocator);
+    }
 }

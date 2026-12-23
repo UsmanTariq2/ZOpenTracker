@@ -77,6 +77,8 @@ pub const TrackerTcp = struct {
 
 pub const Data = struct {
     database_file: []const u8 = "zopentracker.db",
+    /// Upper bound of the database file. Reserves address space only.
+    maximum_size_gib: u32 = 1024,
 };
 
 pub const Tracker = struct {
@@ -179,9 +181,9 @@ pub const RateLimits = struct {
 pub const Accounting = struct {
     enabled: bool = true,
     history_key_file: []const u8 = "accounting-history.key",
-    queue_capacity: usize = 4096,
+    queue_capacity: usize = 16_384,
     maximum_batch: usize = 4096,
-    commit_interval_milliseconds: u32 = 100,
+    commit_interval_milliseconds: u32 = 5000,
     database_busy_timeout_milliseconds: u32 = 100,
     seed_grace_seconds: u32 = 120,
     wal_checkpoint_bytes: u64 = 64 * 1024 * 1024,
@@ -279,6 +281,8 @@ pub const Config = struct {
 
     pub fn validate(self: Config) !void {
         if (self.version != 2) return error.UnsupportedVersion;
+        if (self.data.maximum_size_gib < 64 or self.data.maximum_size_gib > 8192)
+            return error.InvalidDatabaseSizeLimit;
         if (self.trackerTcpPort() == 0 or self.trackerUdpPort() == 0)
             return error.InvalidTrackerPort;
         if (self.http3.enabled and self.tcpTransport() == .tls and
@@ -456,7 +460,7 @@ pub const Config = struct {
             self.accounting.maximum_batch == 0 or
             self.accounting.maximum_batch > 4096 or
             self.accounting.commit_interval_milliseconds < 10 or
-            self.accounting.commit_interval_milliseconds > 5000 or
+            self.accounting.commit_interval_milliseconds > 300_000 or
             self.accounting.database_busy_timeout_milliseconds == 0 or
             self.accounting.database_busy_timeout_milliseconds > 1000 or
             self.accounting.wal_checkpoint_bytes < 1024 * 1024 or
@@ -587,6 +591,14 @@ pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
     else
         16;
     return .{ .sockets = sockets, .io_backend = io_backend, .batch_size = batch_size };
+}
+
+test "the database size limit has bounds" {
+    var config: Config = .{ .version = 2 };
+    for ([_]u32{ 0, 63, 8193 }) |gib| {
+        config.data.maximum_size_gib = gib;
+        try std.testing.expectError(error.InvalidDatabaseSizeLimit, config.validate());
+    }
 }
 
 test "UDP plan: automatic choices per platform" {
