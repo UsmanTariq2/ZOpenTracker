@@ -299,7 +299,7 @@ pub const Config = struct {
             return error.InvalidShardCount;
         if (self.network.tcp_backlog == 0 or
             self.network.tcp_backlog > 65_535 or
-            self.network.tcp_workers > 64 or
+            self.network.tcp_workers > max_workers or
             self.network.max_connections == 0 or
             self.network.header_timeout_seconds == 0 or
             self.network.write_timeout_seconds == 0 or
@@ -358,7 +358,7 @@ pub const Config = struct {
             return error.PrivatePlaintextRequiresAcknowledgement;
         if (self.udp.connection_slice_seconds < 10 or self.udp.connection_slice_seconds > 600)
             return error.InvalidConnectionSlice;
-        if (self.udp.workers > 64)
+        if (self.udp.workers > max_workers)
             return error.InvalidUdpWorkers;
         const linux = @import("builtin").os.tag == .linux;
         if (self.udp.receive_batch_size > 16 or
@@ -614,9 +614,18 @@ test "UDP plan: automatic choices per platform" {
     try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .mmsg, .batch_size = 8 }, planUdp(udp, windows));
 }
 
+/// The most TCP workers, and the most UDP workers.
+pub const max_workers = 1024;
+
+/// TCP and UDP get this many workers each. On large machines that leaves CPUs to
+/// the kernel's network code.
+fn automaticWorkers(cpu_count: usize) u16 {
+    const more = (cpu_count -| 16) / 4;
+    return @intCast(@min(@max(cpu_count, 1), 8 + more, max_workers));
+}
+
 pub fn resolveUdpWorkers(configured: u16, cpu_count: usize) u16 {
-    if (configured != 0) return configured;
-    return @intCast(@min(@max(cpu_count, 1), 8));
+    return if (configured != 0) configured else automaticWorkers(cpu_count);
 }
 
 pub fn resolveTcpWorkers(
@@ -625,7 +634,7 @@ pub fn resolveTcpWorkers(
     max_connections: usize,
 ) u16 {
     if (configured != 0) return configured;
-    return @intCast(@min(@min(@max(cpu_count, 1), 8), max_connections));
+    return @intCast(@min(automaticWorkers(cpu_count), max_connections));
 }
 
 const log = @import("logging.zig");
@@ -726,19 +735,30 @@ fn relativeTo(
     return std.fs.path.join(allocator, &.{ directory, path });
 }
 
-test "UDP worker auto mode is bounded and explicit values are preserved" {
-    try std.testing.expectEqual(@as(u16, 1), resolveUdpWorkers(0, 0));
-    try std.testing.expectEqual(@as(u16, 4), resolveUdpWorkers(0, 4));
-    try std.testing.expectEqual(@as(u16, 8), resolveUdpWorkers(0, 64));
+test "automatic worker counts follow the CPUs and explicit ones are kept" {
+    for ([_][2]usize{
+        .{ 0, 1 },     .{ 4, 4 },          .{ 8, 8 },   .{ 16, 8 },   .{ 19, 8 },
+        .{ 20, 9 },    .{ 32, 12 },        .{ 64, 20 }, .{ 128, 36 }, .{ 256, 68 },
+        .{ 512, 132 }, .{ 100_000, 1024 },
+    }) |case| {
+        try std.testing.expectEqual(case[1], resolveUdpWorkers(0, case[0]));
+        try std.testing.expectEqual(case[1], resolveTcpWorkers(0, case[0], 50_000));
+    }
+    try std.testing.expectEqual(@as(u16, 3), resolveTcpWorkers(0, 64, 3));
+    try std.testing.expectEqual(@as(u16, 32), resolveTcpWorkers(32, 2, 64));
     try std.testing.expectEqual(@as(u16, 32), resolveUdpWorkers(32, 2));
 }
 
-test "TCP worker auto mode is bounded by CPUs, eight, and connection capacity" {
-    try std.testing.expectEqual(@as(u16, 1), resolveTcpWorkers(0, 0, 50_000));
-    try std.testing.expectEqual(@as(u16, 4), resolveTcpWorkers(0, 4, 50_000));
-    try std.testing.expectEqual(@as(u16, 8), resolveTcpWorkers(0, 64, 50_000));
-    try std.testing.expectEqual(@as(u16, 3), resolveTcpWorkers(0, 64, 3));
-    try std.testing.expectEqual(@as(u16, 32), resolveTcpWorkers(32, 2, 64));
+test "up to 1,024 workers of each kind are accepted" {
+    var config = plaintextTestConfig();
+    config.network.tcp_workers = 1024;
+    config.udp.workers = 1024;
+    try config.validate();
+    config.udp.workers = 1025;
+    try std.testing.expectError(error.InvalidUdpWorkers, config.validate());
+    config.udp.workers = 0;
+    config.network.tcp_workers = 1025;
+    try std.testing.expectError(error.InvalidNetworkLimit, config.validate());
 }
 
 test "configuration rejects ambiguous dual-stack bind and unknown fields" {
