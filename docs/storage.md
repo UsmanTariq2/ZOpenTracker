@@ -288,14 +288,47 @@ or maintenance path waits for it without a limit:
 - The periodic evaluators first check for work in a read transaction. If there
   is any, they wait at most 100 ms and try again on the next tick.
 
-The accounting pipeline sets
-`busy_timeout` from `accounting.database_busy_timeout_milliseconds` (default
-100 ms). If another writer holds the slot longer than that, the batch fails
-with `DatabaseBusy`, the pipeline counts a commit failure and degrades
-admission, as it did with SQLite's busy timeout. The batch stays pending and
-commits once the slot is free. The state stays `degraded` until a commit
-succeeds. The private-tracking integration test (`zig build integration`) holds
-the slot from a second process to prove this.
+The accounting pipeline waits `accounting.database_busy_timeout_milliseconds`
+(default 100 ms) for the slot and tries up to ten times, so about a second by
+default. Announces are accepted meanwhile and wait in memory. Only after that does
+it count a commit failure and refuse private announces, until a commit succeeds.
+The batch stays in memory and is written once the slot is free. The
+private-tracking integration test (`zig build integration`) holds the slot from a
+second process to prove this.
+
+### Accounting batches
+
+```text
+announce workers → 4 shared queues → reducer thread → committer thread → zopentracker.db
+```
+
+1. A worker takes a place in a queue before it changes the swarm. If the queue is
+   full, the announce is refused and nothing has changed. The user decides the
+   queue. All workers share the four queues of `accounting.queue_capacity` places.
+2. The reducer thread sorts what it takes by client and sequence, loads the row of a
+   client on first use and applies the rules in memory
+   ([`reducer.zig`](../src/accounting/reducer.zig)). A record that can never be
+   stored is dropped, counted and audited here, without its neighbours.
+3. Every 5 seconds (`accounting.commit_interval_milliseconds`, up to 5 minutes) it
+   hands the changes to the committer and goes on with an empty batch. It then
+   looks in the batch being written first, and in the file second.
+4. The committer writes the changes in key order in one transaction with full sync.
+
+- **Totals are written as differences**, because administrators and the bonus change
+  them too. The difference of a user is the sum of the torrents in the same
+  transaction, so every committed state reconciles.
+- **Stops and completions are written within about a second**, with everything
+  that waits for the same user and torrent.
+- **Each transaction stores the number of its batch.** A batch whose number is
+  already in the file is not applied again.
+- **A record that fails while it is written**, for example of a user deleted a moment
+  ago: the batch is redone with a savepoint for each user and torrent, and only the
+  failing one is left out, counted and audited. An error of the store itself keeps
+  the whole batch for another try.
+- **Two workers can swap two announces of one client.** Within one round, sorting
+  repairs that. Between rounds the later one counts and the earlier one is stale.
+  Counters are running totals, so no credit is lost.
+- A batch is written early once 262,144 users and torrents wait in it.
 
 The `wal_checkpoint_*` accounting options are accepted for compatibility.
 The periodic "checkpoint" now calls a non-blocking `mdbx_env_sync`, which is a
@@ -314,12 +347,18 @@ default mode.
   the current format and default policy rows, but no administrator. A file
   that has any keys but no magic is never touched.
 - **Accounting.**
-  - Queued announces are in memory only, so a crash cannot replay them. A batch
-    whose transaction fails left nothing behind and is tried again. If an error
+  - Announces that wait in memory are lost in a crash, and nothing is counted
+    twice: a batch is in the file with its number, or not at all.
+  - Uploaded and downloaded bytes are not lost if the client keeps running. It
+    reports running totals, and the next announce is compared with the counters in
+    the file.
+  - A client that stopped does not announce again, so its last second can be
+    lost, or more while a large commit is running.
+  - Seeding time is lost for what was not written, and for the time since each
+    client's last announce.
+  - A batch whose transaction fails left nothing behind and is tried again. If an error
     comes after the commit may have reached the disk, libmdbx refuses all
     further work until the tracker is restarted.
-  - Sessions persist their last cumulative counters. The next announce after
-    a restart computes the delta against the durable baseline.
   - A stopped-cleanup transition that could not be persisted is recorded as
     an incident.
   - The seed-time union over coverage intervals keeps overlapping sessions
