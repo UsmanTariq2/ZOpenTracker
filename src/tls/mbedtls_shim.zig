@@ -17,6 +17,9 @@ comptime {
         @compileError("refresh Mbed TLS and its pinned TF-PSA-Crypto 1.3.0 sources together");
 }
 
+/// What `zot_tls_handshake` returns if memory ran out.
+pub const zot_tls_no_memory: c_int = c.PSA_ERROR_INSUFFICIENT_MEMORY;
+
 pub const ZOT_TLS_MIN_1_2: c_int = 12;
 pub const ZOT_TLS_MIN_1_3: c_int = 13;
 
@@ -71,6 +74,11 @@ fn setError(code: c_int, buffer: [*c]u8, length: usize) void {
     if (buffer == null or length == 0) return;
     if (code == 0) {
         buffer[0] = 0;
+        return;
+    }
+    if (code == zot_tls_no_memory) {
+        // mbedtls_strerror does not know this one.
+        _ = std.fmt.bufPrintSentinel(buffer[0..length], "not enough memory", .{}, 0) catch {};
         return;
     }
     c.mbedtls_strerror(code, buffer, length);

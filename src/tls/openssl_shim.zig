@@ -76,6 +76,15 @@ fn setOpenSslError(buffer: [*c]u8, length: usize, fallback: []const u8) void {
     c.ERR_clear_error();
 }
 
+/// What `zot_tls_handshake` returns if memory ran out.
+pub const zot_tls_no_memory: c_int = -2;
+
+/// The first error is the cause; those after it only pass it on.
+fn outOfMemory() bool {
+    const reason = c.ERR_reason_error_string(c.ERR_peek_error()) orelse return false;
+    return std.mem.eql(u8, std.mem.span(reason), "malloc failure");
+}
+
 // ------------------------------------------------------------ shared policy
 
 /// Apply the tracker TLS policy to a context. `quic` skips TLS 1.2 settings
@@ -274,8 +283,9 @@ pub fn zot_tls_handshake(session: ?*zot_tls_session, error_buffer: [*c]u8, error
     const value = session orelse return -1;
     c.ERR_clear_error();
     if (c.SSL_accept(value.ssl) != 1) {
+        const no_memory = outOfMemory();
         setOpenSslError(error_buffer, error_buffer_length, "TLS handshake failed");
-        return -1;
+        return if (no_memory) zot_tls_no_memory else -1;
     }
     setMessage(error_buffer, error_buffer_length, "");
     return 0;

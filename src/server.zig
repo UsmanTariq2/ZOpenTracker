@@ -793,6 +793,7 @@ pub const Server = struct {
             plain.close(self.io);
             _ = self.active_connections.fetchSub(1, .monotonic);
             _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+            logNoMemory("tracker");
             return null;
         };
         stream.* = transport.Stream.initPlain(
@@ -803,6 +804,10 @@ pub const Server = struct {
         stream.network = network;
         stream.stop_at = &self.connections_end;
         return stream;
+    }
+
+    fn logNoMemory(service: []const u8) void {
+        log.err("There was not enough memory for a new connection to the {s}, and the client was turned away.", .{service});
     }
 
     /// UDP sockets on a wildcard address. Replies name their source address
@@ -964,7 +969,7 @@ pub const Server = struct {
                         1,
                         .monotonic,
                     );
-                    log.debug(
+                    if (err == error.OutOfMemory) logNoMemory("tracker") else log.debug(
                         "TLS handshake ended: {s}: {s}",
                         .{ @errorName(err), stream.tlsError() },
                     );
@@ -2355,6 +2360,7 @@ pub const Server = struct {
                     1,
                     .monotonic,
                 );
+                logNoMemory("remote management");
                 continue;
             };
             stream.* = transport.Stream.initPlain(
@@ -2397,7 +2403,8 @@ pub const Server = struct {
             );
             const tls_server = self.management_certificate.acquire(self.io) orelse return false;
             defer tls_server.release();
-            stream.enableTls(tls_server) catch {
+            stream.enableTls(tls_server) catch |err| {
+                if (err == error.OutOfMemory) logNoMemory("remote management");
                 _ = self.metrics.management_tls_handshake_failures.fetchAdd(
                     1,
                     .monotonic,

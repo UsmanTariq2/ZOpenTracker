@@ -31,6 +31,7 @@ pub const Error = error{
     ConfigurationFailed,
     SessionFailed,
     HandshakeFailed,
+    OutOfMemory,
     ReadFailed,
     WriteFailed,
 };
@@ -175,11 +176,9 @@ pub const Session = struct {
         self: *Session,
         error_buffer: *[error_buffer_length]u8,
     ) Error!void {
-        if (c.zot_tls_handshake(
-            self.handle,
-            error_buffer,
-            error_buffer.len,
-        ) != 0) return error.HandshakeFailed;
+        const result = c.zot_tls_handshake(self.handle, error_buffer, error_buffer.len);
+        if (result == c.zot_tls_no_memory) return error.OutOfMemory;
+        if (result != 0) return error.HandshakeFailed;
     }
 
     pub fn read(
