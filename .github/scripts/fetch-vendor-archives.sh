@@ -28,6 +28,6 @@ fetch libmdbx-v0.14.4.tar.gz \
 fetch mbedtls-4.3.0.tar.bz2 \
   https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.3.0/mbedtls-4.3.0.tar.bz2 \
   1c87cba094cb40f097ebe0eba440a74939b71dab4e1d0d566bc90749ff381d18
-fetch nghttp3-1.19.0.tar.xz \
-  https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz \
-  228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
+fetch nghttp3-1.20.0.tar.xz \
+  https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/nghttp3-1.20.0.tar.xz \
+  f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864

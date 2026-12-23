@@ -59,7 +59,7 @@ the user-facing summary.
 | macOS | Not supported | Compile-only canary in nightly |
 | FreeBSD | Not supported | Does not build: libmdbx needs BSD types Zig's FreeBSD libc headers hide |
 | 32-bit targets (x86, x32, armv7, x86 Windows, any other) | Not supported | Only 64-bit targets: x86_64, aarch64, riscv64. See "32-bit targets" below |
-| WebUI toolchain | Bun 1.4.5, Node 26.15.0 | Only to rebuild `src/admin/app.bundle` |
+| WebUI toolchain | Bun 1.5.0, Node 26.15.1 | Only to rebuild `src/admin/app.bundle` |
 
 ### What GitHub-hosted runners provide
 

@@ -24,6 +24,9 @@ pub threadlocal var last_code: c_int = 0;
 pub fn check(rc: c_int) Error!void {
     if (rc == c.MDBX_SUCCESS or rc == c.MDBX_RESULT_TRUE) return;
     last_code = rc;
+    // Windows has a code of its own for a missing folder.
+    const path_not_found = 3;
+    if (builtin.os.tag == .windows and rc == path_not_found) return error.FileNotFound;
     return switch (rc) {
         c.MDBX_NOTFOUND => error.NotFound,
         c.MDBX_KEYEXIST => error.KeyExists,
@@ -441,4 +444,20 @@ test "a file that another process keeps open is busy, not broken" {
     try std.testing.expect(!Env.isHeld(.windows, 5));
     try std.testing.expect(Env.isHeld(.linux, @backingInt(std.posix.E.AGAIN)));
     try std.testing.expect(!Env.isHeld(.linux, 32));
+}
+
+test "a link in place of the lock file is recognized" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/a.db-lck", .{tmp.sub_path}, 0);
+    try std.testing.expect(!Env.isLink(path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.db-lck", .data = "" });
+    try std.testing.expect(!Env.isLink(path));
+    try tmp.dir.deleteFile(io, "a.db-lck");
+    // Also one that leads nowhere: opening it would create the file.
+    try tmp.dir.symLink(io, "missing", "a.db-lck", .{});
+    try std.testing.expect(Env.isLink(path));
 }

@@ -1033,15 +1033,27 @@ test "the UDP secret is found next to the configuration file, or where 0.3.1 loo
     const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const path = try std.fs.path.join(allocator, &.{ directory, "zopentracker.json" });
     const beside = try std.fs.path.join(allocator, &.{ directory, "udp.secret" });
-    const format = "{{\"version\":2,\"tracker_tcp\":{{\"transport\":\"plaintext\"}},\"udp\":{{\"connection_secret_file\":\"{s}\"}}}}";
+    const write = struct {
+        /// Escapes the path, which has backslashes on Windows.
+        fn write(dir: std.Io.Dir, gpa: std.mem.Allocator, secret: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{
+                .sub_path = "zopentracker.json",
+                .data = try std.json.Stringify.valueAlloc(gpa, .{
+                    .version = 2,
+                    .tracker_tcp = .{ .transport = "plaintext" },
+                    .udp = .{ .connection_secret_file = secret },
+                }, .{}),
+            });
+        }
+    }.write;
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "zopentracker.json", .data = try std.fmt.allocPrint(allocator, format, .{"udp.secret"}) });
+    try write(tmp.dir, allocator, "udp.secret");
     // Missing everywhere: the documented place is the one to report.
     try std.testing.expectEqualStrings(beside, (try load(io, allocator, path)).udp.connection_secret_file.?);
     try tmp.dir.writeFile(io, .{ .sub_path = "udp.secret", .data = "x" });
     try std.testing.expectEqualStrings(beside, (try load(io, allocator, path)).udp.connection_secret_file.?);
 
     // Relative to the working directory, as 0.3.1 needed it.
-    try tmp.dir.writeFile(io, .{ .sub_path = "zopentracker.json", .data = try std.fmt.allocPrint(allocator, format, .{beside}) });
+    try write(tmp.dir, allocator, beside);
     try std.testing.expectEqualStrings(beside, (try load(io, allocator, path)).udp.connection_secret_file.?);
 }

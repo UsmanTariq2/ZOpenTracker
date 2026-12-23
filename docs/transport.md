@@ -86,7 +86,7 @@ HTTP/3 framing or QPACK is implemented here:
 
 * **QUIC** (handshake, loss recovery, congestion control, flow control,
   Retry address validation, stream state): OpenSSL 4.0's server QUIC stack.
-* **HTTP/3 framing and QPACK**: vendored nghttp3 1.19.0, the same library
+* **HTTP/3 framing and QPACK**: vendored nghttp3 1.20.0, the same library
   that curl and ngtcp2 deployments use.
 * **TLS**: OpenSSL (TCP and QUIC) or vendored Mbed TLS (TCP, static builds).
 
@@ -161,8 +161,9 @@ HTTP/3. The integration test compares them.
 
 Limits: request field section ≤ 16 KiB (nghttp3 `max_field_section_size`),
 tracker request body ≤ 16 KiB (bodies are rejected like on TCP), management
-body ≤ `management_protocol.max_request_bytes`. Responses over the limit
-reset the stream. A full scrape over HTTP/3 is buffered up to
+body ≤ `management_protocol.max_request_bytes`. The field section counts 32
+bytes more per field. Requests over that limit and responses over theirs reset
+the stream; the connection and its other requests continue. A full scrape over HTTP/3 is buffered up to
 `min(full_scrape.max_response_bytes + 4 KiB, 64 MiB)`, and refused while clients
 have yet to take 1 MiB or more of earlier responses.
 
@@ -488,7 +489,7 @@ link time.
 | `-Dtarget=x86_64-windows` (cross default) | Mbed TLS | no | 2,240,000 | none |
 | the three cross rows with `-Dtls12=false` | Mbed TLS, TLS 1.3 only | no | 1,823,272 / 1,713,200 / 2,224,128 | none |
 
-* HTTP/3 (vendored nghttp3 1.19.0 plus the Zig glue) costs
+* HTTP/3 (vendored nghttp3 1.20.0 plus the Zig glue) costs
   **+115,104 bytes (about 112 KiB)**.
 * The system OpenSSL is 203,704 bytes smaller than static Mbed TLS on the
   same native target. The trade-off is a runtime dependency on OpenSSL 4.0

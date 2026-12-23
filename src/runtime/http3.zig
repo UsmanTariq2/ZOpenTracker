@@ -156,12 +156,12 @@ const Request = struct {
     body_offset: usize = 0,
     body_sent: bool = false,
 
+    /// The response is not included: see `Engine.setResponse`.
     fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         self.path.deinit(allocator);
         self.authority.deinit(allocator);
         self.head.deinit(allocator);
         self.body.deinit(allocator);
-        allocator.free(self.response);
     }
 
     fn methodName(self: *const Request) []const u8 {
@@ -216,7 +216,7 @@ const Connection = struct {
 
     fn freeStream(self: *Connection, entry: *Stream) void {
         if (entry.request) |request| {
-            self.engine.buffered_bytes -= request.response.len;
+            self.engine.setResponse(request, &.{});
             request.deinit(self.engine.allocator);
             self.engine.allocator.destroy(request);
         }
@@ -413,9 +413,8 @@ fn readResponseBody(
 // --------------------------------------------------- HTTP/1.1 <-> HTTP/3
 
 fn buildHttp11Request(allocator: std.mem.Allocator, request: *const Request) ?[]u8 {
-    var message: std.ArrayList(u8) = .empty;
-    errdefer message.deinit(allocator);
-    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &message);
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
     const out = &writer.writer;
     out.print("{s} {s} HTTP/1.1\r\n", .{ request.methodName(), request.path.items }) catch return null;
     if (request.has_authority)
@@ -425,8 +424,7 @@ fn buildHttp11Request(allocator: std.mem.Allocator, request: *const Request) ?[]
         out.print("Content-Length: {d}\r\n", .{request.body.items.len}) catch return null;
     out.writeAll("\r\n") catch return null;
     out.writeAll(request.body.items) catch return null;
-    message = writer.toArrayList();
-    return message.toOwnedSlice(allocator) catch null;
+    return writer.toOwnedSlice() catch null;
 }
 
 fn droppedResponseField(name: []const u8) bool {
@@ -484,10 +482,9 @@ fn submitResponse(conn: *Connection, entry: *Stream) bool {
 fn submitStatus(conn: *Connection, entry: *Stream, comptime status: []const u8) bool {
     const allocator = conn.engine.allocator;
     const request = entry.request orelse return false;
-    allocator.free(request.response);
-    request.response = &.{};
-    request.response = allocator.dupe(u8, "HTTP/1.1 " ++ status ++
+    const response = allocator.dupe(u8, "HTTP/1.1 " ++ status ++
         "\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n" ++ status ++ "\n") catch return false;
+    conn.engine.setResponse(request, response);
     return submitResponse(conn, entry);
 }
 
@@ -526,8 +523,7 @@ fn runRequest(conn: *Connection, entry: *Stream) void {
         engine.stats.request_errors += 1;
         return resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
     };
-    request.response = response;
-    engine.buffered_bytes += response.len;
+    engine.setResponse(request, response);
     if (!submitResponse(conn, entry)) {
         engine.stats.request_errors += 1;
         if (!submitStatus(conn, entry, "502 Bad Gateway")) resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
@@ -732,7 +728,8 @@ const Engine = struct {
     listener: *c.SSL,
     connections: std.ArrayList(*Connection) = .empty,
     stats: Stats = .{},
-    /// Responses clients have not taken yet.
+    /// The lengths of all `Request.response`, which clients have not taken
+    /// yet. Only `setResponse` changes either.
     buffered_bytes: usize = 0,
     /// Holds the certificate and key since the last reload.
     reloaded: ?*c.SSL_CTX = null,
@@ -808,6 +805,14 @@ const Engine = struct {
         };
         c.SSL_CTX_set_cert_cb(context, chooseIdentity, engine);
         return engine;
+    }
+
+    /// Frees the response of `request` and puts `response` in its place.
+    fn setResponse(self: *Engine, request: *Request, response: []u8) void {
+        self.buffered_bytes -= request.response.len;
+        self.allocator.free(request.response);
+        request.response = response;
+        self.buffered_bytes += response.len;
     }
 
     fn listenerFd(self: *Engine) ?std.posix.fd_t {
@@ -985,4 +990,236 @@ test "response field filter drops connection-specific HTTP/1.1 fields" {
     try std.testing.expect(droppedResponseField("Connection"));
     try std.testing.expect(droppedResponseField("alt-svc"));
     try std.testing.expect(!droppedResponseField("content-type"));
+}
+
+/// A connection without a network, for requests given to nghttp3 directly.
+/// Its SSL objects are plain TLS ones: every QUIC call on them just fails.
+const TestConnection = struct {
+    handler: Handler = .{ .context = undefined, .admit = admit, .handle = handle },
+    engine: Engine,
+    conn: *Connection,
+    next_stream: i64 = 0,
+    method: []const u8 = "GET",
+    /// What the handler answers with.
+    response: ?[]const u8 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody",
+
+    fn create() !*TestConnection {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(TestConnection);
+        errdefer allocator.destroy(self);
+        const context = c.SSL_CTX_new(c.TLS_method()) orelse return error.OutOfMemory;
+        errdefer c.SSL_CTX_free(context);
+        const conn = try allocator.create(Connection);
+        errdefer allocator.destroy(conn);
+        self.* = .{
+            .engine = .{
+                .allocator = allocator,
+                .options = .{
+                    .allocator = allocator,
+                    .io = std.testing.io,
+                    .bind = "::1",
+                    .port = 0,
+                    .ipv6_only = true,
+                    .certificate_chain_file = "",
+                    .private_key_file = "",
+                    .max_connections = 1,
+                    .max_request_bytes = 4,
+                },
+                .handler = &self.handler,
+                .context = context,
+                .listener = undefined,
+            },
+            .conn = conn,
+        };
+        self.handler.context = self;
+        conn.* = .{
+            .engine = &self.engine,
+            .ssl = c.SSL_new(context) orelse return error.OutOfMemory,
+            .network = 0,
+            .active_ns = 0,
+        };
+        // Opening the server's own streams needs QUIC; the rest is ready.
+        try std.testing.expect(!startH3(conn));
+        return self;
+    }
+
+    fn destroy(self: *TestConnection) void {
+        self.conn.destroy();
+        c.SSL_CTX_free(self.engine.context);
+        std.testing.allocator.destroy(self);
+    }
+
+    fn admit(_: *anyopaque, _: std.Io.net.IpAddress) bool {
+        return true;
+    }
+
+    fn handle(context: *anyopaque, _: std.Io.net.IpAddress, _: []const u8) ?[]u8 {
+        const self: *TestConnection = @ptrCast(@alignCast(context));
+        return std.testing.allocator.dupe(u8, self.response orelse return null) catch null;
+    }
+
+    fn openStream(self: *TestConnection) !*Stream {
+        const ssl = c.SSL_new(self.engine.context) orelse return error.OutOfMemory;
+        self.conn.streams.append(std.testing.allocator, .{ .id = self.next_stream, .ssl = ssl }) catch |err| {
+            c.SSL_free(ssl);
+            return err;
+        };
+        self.next_stream += 4;
+        return &self.conn.streams.items[self.conn.streams.items.len - 1];
+    }
+
+    /// Runs `method` on "/" with `body` and returns its stream, not yet
+    /// collected.
+    fn request(self: *TestConnection, body: []const u8) !*Stream {
+        const entry = try self.openStream();
+        // HEADERS with names and some values from QPACK's static table: the
+        // method, "/", https and the authority "a". Then DATA.
+        var bytes: [64]u8 = undefined;
+        const message = try std.fmt.bufPrint(&bytes, "\x01{c}\x00\x00\x5f\x00{c}{s}\xc1\xd7\x50\x01a\x00{c}{s}", .{
+            @as(u8, @intCast(10 + self.method.len)), @as(u8, @intCast(self.method.len)), self.method,
+            @as(u8, @intCast(body.len)),             body,
+        });
+        entry.flags.read_done = true;
+        if (ng.nghttp3_conn_read_stream(self.conn.h3, entry.id, message.ptr, message.len, 1) < 0) return error.RequestRefused;
+        try std.testing.expect(entry.flags.request_ready);
+        runRequest(self.conn, entry);
+        return entry;
+    }
+
+    fn expectAnswer(self: *TestConnection, entry: *Stream, status: []const u8) !void {
+        const response = entry.request.?.response;
+        try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 ") and std.mem.startsWith(u8, response[9..], status));
+        try std.testing.expectEqual(response.len, self.engine.buffered_bytes);
+    }
+
+    fn expectFreed(self: *TestConnection, entry: *Stream) !void {
+        entry.flags.write_done = true;
+        collectStreams(self.conn);
+        try std.testing.expectEqual(0, self.conn.streams.items.len);
+        try std.testing.expectEqual(0, self.engine.buffered_bytes);
+    }
+};
+
+test "a request that is too large leaves the count of buffered bytes correct" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    for ([_][]const u8{ "", "12345", "1234" }, [_][]const u8{ "200 OK", "413 ", "200 OK" }) |body, status| {
+        const entry = try t.request(body);
+        try t.expectAnswer(entry, status);
+        try t.expectFreed(entry);
+    }
+}
+
+test "refused and failed requests leave the count of buffered bytes correct" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    const good = t.response;
+
+    t.method = "LONGER-THAN-ANY-METHOD";
+    var entry = try t.request("");
+    try t.expectAnswer(entry, "400 ");
+    try t.expectFreed(entry);
+    t.method = "GET";
+
+    // The handler's answer cannot be converted, and is replaced.
+    t.response = "HTTP/1.1 200 OK\r\nno colon\r\n\r\n";
+    entry = try t.request("");
+    try t.expectAnswer(entry, "502 ");
+    try t.expectFreed(entry);
+
+    // The handler has no answer, so the stream is reset.
+    t.response = null;
+    entry = try t.request("");
+    try std.testing.expect(entry.flags.write_done);
+    try t.expectFreed(entry);
+
+    t.response = good;
+    entry = try t.request("");
+    try t.expectAnswer(entry, "200 OK");
+    try t.expectFreed(entry);
+    try std.testing.expectEqual(3, t.engine.stats.request_errors);
+}
+
+test "running out of memory for an answer leaves the count of buffered bytes correct" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    t.response = "HTTP/1.1 200 OK\r\nno colon\r\n\r\n";
+    // Finds how many allocations a request needs, then fails each in turn.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    t.engine.allocator = failing.allocator();
+    try t.expectFreed(try t.request(""));
+    const allocations = failing.alloc_index;
+    try std.testing.expect(allocations > 2);
+    for (0..allocations) |index| {
+        failing = .init(std.testing.allocator, .{ .fail_index = index });
+        const entry = t.request("") catch |err| switch (err) {
+            // nghttp3 closes the connection if there is no room for a request.
+            error.RequestRefused => {
+                try t.expectFreed(&t.conn.streams.items[0]);
+                continue;
+            },
+            else => return err,
+        };
+        try t.expectFreed(entry);
+    }
+}
+
+test "closing a connection frees the responses its client has not taken" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    var buffered: usize = 0;
+    for ([_][]const u8{ "", "12345", "" }) |body| buffered += (try t.request(body)).request.?.response.len;
+    try std.testing.expectEqual(buffered, t.engine.buffered_bytes);
+    for (t.conn.streams.items) |*entry| t.conn.freeStream(entry);
+    t.conn.streams.clearRetainingCapacity();
+    try std.testing.expectEqual(0, t.engine.buffered_bytes);
+}
+
+test "running out of memory while building a request frees what was built" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var request: Request = .{};
+    defer request.deinit(allocator);
+    request.method[0..3].* = "GET".*;
+    request.method_len = 3;
+    try request.path.appendSlice(allocator, "/");
+    try request.head.appendNTimes(allocator, 'h', 2000);
+    try request.body.appendNTimes(allocator, 'b', 8000);
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        // No growing in place, so that each step is an allocation.
+        var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = index, .resize_fail_index = 0 });
+        const message = buildHttp11Request(failing.allocator(), &request) orelse continue;
+        defer failing.allocator().free(message);
+        try std.testing.expect(std.mem.endsWith(u8, message, request.body.items));
+        break;
+    }
+    try std.testing.expect(index > 1);
+}
+
+test "header fields over the limit reset the stream and are freed" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    // 130 fields "x" of 100 bytes. Each counts 32 bytes more than its text.
+    const field = "\x21x\x64" ++ @as([100]u8, @splat('v'));
+    const length = 2 + 130 * field.len;
+    var message: std.ArrayList(u8) = .empty;
+    defer message.deinit(std.testing.allocator);
+    try message.appendSlice(std.testing.allocator, &.{ 0x01, 0x40 | length >> 8, length & 0xff, 0, 0 });
+    for (0..130) |_| try message.appendSlice(std.testing.allocator, field);
+    const entry = try t.openStream();
+    try std.testing.expect(ng.nghttp3_conn_read_stream(t.conn.h3, entry.id, message.items.ptr, message.items.len, 1) >= 0);
+    try std.testing.expect(entry.flags.write_done and !entry.flags.request_ready);
+    try std.testing.expect(entry.request.?.head.items.len > max_head_bytes / 2);
+    entry.flags.read_done = true;
+    try t.expectFreed(entry);
+    // The connection serves the next request.
+    const next = try t.request("");
+    try t.expectAnswer(next, "200 OK");
+    try t.expectFreed(next);
 }

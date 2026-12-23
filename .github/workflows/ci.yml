@@ -55,11 +55,11 @@ jobs:
         run: zig build verify-vendor -- "$PWD/.vendor-archives"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.15.0
+          node-version: 26.15.1
           package-manager-cache: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Type-check, unit-test and rebuild the WebUI bundle
         working-directory: webui
         run: |
@@ -156,11 +156,11 @@ jobs:
       - run: zig build integration-tls -Doptimize=safe -Dtarget=x86_64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.15.0
+          node-version: 26.15.1
           package-manager-cache: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Install the browser test's packages (playwright-core)
         working-directory: webui
         run: bun install --frozen-lockfile --ignore-scripts

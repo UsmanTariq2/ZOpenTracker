@@ -9,7 +9,7 @@ own licenses. Every release archive contains all the license texts in its
 | --- | --- | --- |
 | libmdbx 0.14.4 | Apache 2.0 | All builds |
 | Mbed TLS 4.3.0 and TF-PSA-Crypto 1.3.0 | Apache 2.0 (chosen from Apache 2.0 or GPL 2.0 or later) | All builds except `linux-gnu-standard` |
-| nghttp3 1.19.0 with sfparse | MIT | `linux-gnu-standard`, for HTTP/3 |
+| nghttp3 1.20.0 with sfparse | MIT | `linux-gnu-standard`, for HTTP/3 |
 | Preact 11.3.0 | MIT | The browser console, in the `standard` builds |
 | Zig 0.17.1 standard library and runtime | MIT, with parts from LLVM and musl | All builds |
 | musl | MIT, with parts under other permissive licenses | `linux-musl` builds |
@@ -143,18 +143,18 @@ Its threading library, winpthreads, is under the MIT license, with parts under
 the BSD license of Lockless Inc. See
 [`WINPTHREADS.txt`](licenses/mingw-w64/WINPTHREADS.txt).
 
-## nghttp3 1.19.0, system OpenSSL
+## nghttp3 1.20.0, system OpenSSL
 
 The optional HTTP/3 transport builds the library sources and public headers
-from [nghttp3 1.19.0](https://github.com/ngtcp2/nghttp3/releases/tag/v1.19.0)
-under the [MIT license](vendor/nghttp3-1.19.0/COPYING). They include
-[sfparse](vendor/nghttp3-1.19.0/lib/sfparse), which has its own
-[MIT license](vendor/nghttp3-1.19.0/lib/sfparse/COPYING) with the same terms
+from [nghttp3 1.20.0](https://github.com/ngtcp2/nghttp3/releases/tag/v1.20.0)
+under the [MIT license](vendor/nghttp3-1.20.0/COPYING). They include
+[sfparse](vendor/nghttp3-1.20.0/lib/sfparse), which has its own
+[MIT license](vendor/nghttp3-1.20.0/lib/sfparse/COPYING) with the same terms
 and contains a
 [UTF-8 decoder by Bjoern Hoehrmann](licenses/nghttp3/UTF8-DECODER.txt), also
 under the MIT license.
-The upstream archive `nghttp3-1.19.0.tar.xz` has SHA-256
-`228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155`.
+The upstream archive `nghttp3-1.20.0.tar.xz` has SHA-256
+`f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864`.
 The transport links the system [OpenSSL](https://openssl-library.org/)
 libraries under [Apache 2.0](https://github.com/openssl/openssl/blob/master/LICENSE.txt).
 They are loaded from the system when the program starts and are not in the

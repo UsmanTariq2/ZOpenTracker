@@ -59,6 +59,7 @@ test {
     _ = @import("runtime/database_upgrade.zig");
     _ = @import("core/maintenance.zig");
     _ = @import("runtime/connection_queue.zig");
+    _ = @import("runtime/http3.zig");
     _ = @import("core/tag_index.zig");
     _ = @import("core/expiry_test.zig");
     _ = host;

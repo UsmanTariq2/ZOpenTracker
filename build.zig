@@ -534,7 +534,7 @@ fn addTls(
     }
 }
 
-/// System OpenSSL (3.5+, dynamically linked) behind the same zot_tls_* shim
+/// System OpenSSL (4.0+, dynamically linked) behind the same zot_tls_* shim
 /// API as Mbed TLS. Gives TCP TLS the X25519MLKEM768 hybrid group.
 fn addOpenSslTls(
     b: *std.Build,
@@ -809,7 +809,7 @@ fn addHttp3(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_backend
     opts.addOption(bool, "tls_openssl", tls_backend == .openssl);
     module.addOptions("transport_options", opts);
     if (!enabled) return;
-    const path = "vendor/nghttp3-1.19.0/lib";
+    const path = "vendor/nghttp3-1.20.0/lib";
     module.addIncludePath(b.path(path ++ "/includes"));
     // The HTTP/3 engine is Zig (src/runtime/http3.zig); only the vendored
     // nghttp3 library itself is C, consumed through translate-c.
