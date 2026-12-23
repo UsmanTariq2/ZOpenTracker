@@ -441,11 +441,9 @@ fn insertCompletion(
         row.required_seed_seconds = policy.required_seed_seconds;
         row.required_ratio_bp = policy.minimum_ratio_bp;
         row.allowed_active_violations = policy.allowed_active_violations;
-        row.grace_until = try addSeconds(completion.completed_at, policy.completion_grace_seconds);
-        row.deadline_at = try addSeconds(
-            completion.completed_at,
-            @max(policy.completion_grace_seconds, policy.deadline_seconds),
-        );
+        // Older versions took any number. One that is too large never ends.
+        row.grace_until = completion.completed_at +| policy.completion_grace_seconds;
+        row.deadline_at = completion.completed_at +| @max(policy.completion_grace_seconds, policy.deadline_seconds);
     }
     _ = try model.Snatches.insert(tx, row);
 }
@@ -461,10 +459,6 @@ fn seedPolicy(tx: *Tx, torrent_id: i64) !?model.SeedPolicy {
         policy.allowed_active_violations > std.math.maxInt(u32))
         return error.InvalidSeedPolicyRecord;
     return policy;
-}
-
-fn addSeconds(time: i64, seconds: i64) !i64 {
-    return std.math.add(i64, time, seconds) catch error.AccountingValueOutOfRange;
 }
 
 fn writeAddress(tx: *Tx, key: batch_mod.AddressKey, address: batch_mod.Address) !void {
@@ -1693,6 +1687,34 @@ fn sweepAll(target: Target, time: Time) !usize {
         if (step.finished) return removed;
     }
     return error.SweepNotFinished;
+}
+
+test "an extreme deadline of an older version does not stop the accounting" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "Alice");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        const never = std.math.maxInt(i64);
+        _ = try model.SeedPolicies.insert(&tx, .{ .name = "old", .required_seed_seconds = 1, .deadline_seconds = never, .minimum_ratio_bp = 0, .completion_grace_seconds = never, .allowed_active_violations = 0 });
+        _ = try model.TorrentSeedPolicies.insert(&tx, .{ .torrent_id = 1, .policy_id = 1 });
+        try tx.commit();
+    }
+    var started = fixture(1, 1);
+    started.event = .started;
+    var completed = fixture(2, 2);
+    completed.event = .completed;
+    completed.left = 0;
+    completed.uploaded += 50;
+    const result = try applyBatch(store, &.{ started, completed }, testing_options, 1030);
+    try std.testing.expectEqual(0, result.rejections.count);
+    var tx = try store.read();
+    defer tx.deinit();
+    const snatch = (try model.Snatches.getUnique(&tx, 0, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(std.math.maxInt(i64), snatch.deadline_at.?);
+    try std.testing.expectEqual(1, (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.snatches);
 }
 
 test "a user whose record cannot be written does not hold up the others" {
