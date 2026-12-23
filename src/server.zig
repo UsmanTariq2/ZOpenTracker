@@ -739,7 +739,7 @@ pub const Server = struct {
                 now + @as(i64, if (stopping) 50 else 500),
                 .monotonic,
                 .monotonic,
-            ) == null) for (group.listeners) |*item| item.sweep(stopping);
+            ) == null) for (group.listeners) |*item| if (item.sweep(stopping)) group.next_sweep.store(now, .monotonic);
             if (stopping and group.isEmpty()) return group.poller.wakeAll(self.io);
             const watch = group.poller.wait(self.io, self.allocator, 100) orelse continue;
             switch (watch.kind) {

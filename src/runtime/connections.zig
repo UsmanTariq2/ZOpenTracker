@@ -68,6 +68,9 @@ pub const Connection = struct {
     by_network: std.DoublyLinkedList.Node = .{},
     by_handshake: std.DoublyLinkedList.Node = .{},
     by_silence: std.DoublyLinkedList.Node = .{},
+    by_deadline: std.DoublyLinkedList.Node = .{},
+    /// The list of deadlines it is in.
+    listed: Phase,
     waiting: bool = false,
     /// Nothing has arrived yet.
     silent: bool = true,
@@ -180,6 +183,9 @@ pub const Listener = struct {
     open_in: []u32,
     handshakes_in: []u32,
     silent: std.DoublyLinkedList = .{},
+    /// By phase, because all connections get the same time for one. So the first
+    /// of each list is the first to end.
+    deadlines: std.EnumArray(Phase, std.DoublyLinkedList) = .initFill(.{}),
     cursor: usize = 0,
     leaving: usize = 0,
     counters: *Counters,
@@ -248,6 +254,7 @@ pub const Listener = struct {
             .opened_at = self.now(),
             .deadline = self.deadlineIn(if (secure) self.options.handshake_seconds else self.options.header_seconds),
             .phase = if (secure) .handshake else .request,
+            .listed = if (secure) .handshake else .request,
         };
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -261,6 +268,7 @@ pub const Listener = struct {
         self.slots[slot].append(&connection.by_network);
         self.open_in[slot] += 1;
         self.silent.append(&connection.by_silence);
+        self.deadlines.getPtr(connection.listed).append(&connection.by_deadline);
         _ = self.counters.open.fetchAdd(1, .monotonic);
         return connection;
     }
@@ -299,6 +307,11 @@ pub const Listener = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (heard) self.forgetSilence(connection);
+            if (connection.listed != connection.phase) {
+                self.deadlines.getPtr(connection.listed).remove(&connection.by_deadline);
+                connection.listed = connection.phase;
+                self.deadlines.getPtr(connection.listed).append(&connection.by_deadline);
+            }
             connection.waiting = true;
         }
         self.poller.arm(self.io, &connection.watch, interest) catch |err| {
@@ -335,23 +348,33 @@ pub const Listener = struct {
     }
 
     /// Ends what has waited past its deadline. When stopping, also what has
-    /// not asked for anything.
-    pub fn sweep(self: *Listener, stopping: bool) void {
+    /// not asked for anything. True if it has to go on soon: only some end at a
+    /// time, because newcomers cannot enter while too many are leaving.
+    pub fn sweep(self: *Listener, stopping: bool) bool {
         const time = self.now();
         const stop_at = self.stop_at.load(.monotonic);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.counters.open.load(.monotonic) == 0) return;
-        for (self.slots) |*slot| {
-            var node = slot.first;
+        if (stopping) {
+            var node = self.silent.first;
             while (node) |current| {
                 node = current.next;
-                const connection: *Connection = @fieldParentPtr("by_network", current);
-                if (connection.waiting and
-                    (time >= @min(connection.deadline, stop_at) or (stopping and connection.silent)))
-                    self.end(connection, .late);
+                const connection: *Connection = @fieldParentPtr("by_silence", current);
+                if (connection.waiting) self.end(connection, .late);
             }
         }
+        for (&self.deadlines.values) |*list| {
+            var node = list.first;
+            while (node) |current| {
+                node = current.next;
+                const connection: *Connection = @fieldParentPtr("by_deadline", current);
+                if (!connection.waiting) continue;
+                if (time < @min(connection.deadline, stop_at)) break;
+                if (!stopping and self.leaving >= leaving_limit / 2) return true;
+                self.end(connection, .late);
+            }
+        }
+        return false;
     }
 
     pub fn isEmpty(self: *Listener) bool {
@@ -436,6 +459,7 @@ pub const Listener = struct {
         self.forgetSilence(connection);
         const slot = self.slotOf(connection.network);
         self.slots[slot].remove(&connection.by_network);
+        self.deadlines.getPtr(connection.listed).remove(&connection.by_deadline);
         self.open_in[slot] -= 1;
         _ = self.counters.open.fetchSub(1, .monotonic);
     }
@@ -495,7 +519,7 @@ const Fixture = struct {
     counters: Counters = .{},
     stop_at: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
     owner: Listener = undefined,
-    clients: [16]std.Io.net.Stream = undefined,
+    clients: [Listener.leaving_limit]std.Io.net.Stream = undefined,
     connected: usize = 0,
 
     fn init(self: *Fixture, options: Options) !void {
@@ -592,17 +616,36 @@ test "connections end at their deadline, and silent ones when stopping" {
     busy.deadline = 0;
     try f.owner.park(late, .read, true);
     try f.owner.park(silent, .read, false);
-    f.owner.sweep(false);
+    try std.testing.expect(!f.owner.sweep(false));
     try std.testing.expectEqual(late, try f.left());
-    f.owner.sweep(true);
+    try std.testing.expect(!f.owner.sweep(true));
     try std.testing.expectEqual(silent, try f.left());
     try std.testing.expect(f.owner.resumed(busy));
     busy.deadline = std.math.maxInt(i64);
     try f.owner.park(busy, .read, true);
-    f.owner.sweep(true);
+    try std.testing.expect(!f.owner.sweep(true));
     f.stop_at.store(0, .monotonic);
-    f.owner.sweep(true);
+    try std.testing.expect(!f.owner.sweep(true));
     try std.testing.expectEqual(busy, try f.left());
+    try std.testing.expect(f.owner.isEmpty());
+}
+
+test "many deadlines at once leave room for newcomers" {
+    var f: Fixture = undefined;
+    try f.init(.{ .limit = 1000, .header_seconds = 5, .write_seconds = 5 });
+    defer f.deinit();
+    const some = Listener.leaving_limit / 2;
+    for (0..some + 10) |_| {
+        const connection = (try f.enter(1, 0)).?;
+        connection.deadline = 0;
+        try f.owner.park(connection, .read, true);
+    }
+    try std.testing.expect(f.owner.sweep(false));
+    try std.testing.expectEqual(some, f.owner.leaving);
+    f.owner.close((try f.enter(2, 0)).?);
+    for (0..10) |_| _ = try f.left();
+    try std.testing.expect(!f.owner.sweep(false));
+    for (0..some) |_| _ = try f.left();
     try std.testing.expect(f.owner.isEmpty());
 }
 
