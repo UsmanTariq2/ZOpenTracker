@@ -169,13 +169,27 @@ big-endian space id:
 | `00 00 'v'` | Format version, u32 little-endian (currently 2) |
 | `00 00 'u'` | What the upgrade made this file from, and whether it is complete |
 | `00 00 'c'` | Creation time, i64 little-endian |
+| `00 00 'b'` | Number of the last accounting batch |
 | `space ++ 00 ++ pk` | A row |
 | `space ++ (i+1) ++ index fields [++ pk]` | Secondary index `i`; the value is the encoded primary key |
+| `00 32 ++ user ++ torrent ++ tag ++ rest of pk` | A row of the tables that share space 50, see below |
 | `00 00 's' ++ space` | Auto-id sequence for the table |
 
 Space ids are fixed in [`src/storage/model.zig`](../src/storage/model.zig).
-There are 41 tables, for example users (4), credentials (5), torrents (8),
-sessions (16), ledger (18), audit (26) and idempotency results (27).
+There are 38 tables, for example users (4), credentials (5), torrents (8),
+audit (26) and idempotency results (27).
+
+**What a user has on a torrent is stored side by side**, so an announce changes
+one or two pages of 4 KiB instead of about ten. Three tables share space 50:
+
+| Tag | Table | One row is |
+| ---: | --- | --- |
+| 1 | `UserTorrentTotals` | The totals, the current seeding intervals and the bonus progress of a user on a torrent |
+| 2 | `Clients` | One client, by its peer fingerprint: its session number and its nine newest announce keys, each with the counters it last reported |
+| 3 | `Snatches` | One finished download and its seeding obligation |
+
+Session and snatch numbers are part of the API. A small index finds a row by its
+number and is written once per row.
 
 **Key encoding** ([`codec.zig`](../src/storage/codec.zig)) preserves order:
 
@@ -183,10 +197,13 @@ sessions (16), ledger (18), audit (26) and idempotency results (27).
 - byte strings escape `00` as `00 FF` and end with `00 00`;
 - fixed `[N]u8` arrays (info hashes, digests) are written raw;
 - optionals are `00` for null or `01` followed by the value;
-- enums use their integer tag.
+- enums use their integer tag;
+- the accounting tables (spaces 50 to 52) use short numbers instead: a length,
+  then only the bytes that are needed, which sort the same way.
 
-**Records** are a format byte followed by little-endian fields in
-declaration order. A record that ends early takes the declared defaults for
+**Records** are a format byte followed by the fields in declaration order. Numbers
+take one to ten bytes, depending on their size. Record format 1, with numbers of
+fixed width, is still read. A record that ends early takes the declared defaults for
 the missing trailing fields, so appending a field with a default needs no
 migration.
 
@@ -201,8 +218,8 @@ and covered by tests.
   anything is written, so a failed insert leaves no partial index entries.
   As in SQL, an index value containing null never collides.
 - **Partial indexes.** `indexFilter` keeps an index entry only for rows that
-  match, for example ledger rows with seed time, or score contributions
-  above zero.
+  match, for example downloads whose seeding obligation is undecided, or score
+  contributions above zero.
 - **CHECK constraints.** Each row type's `validate` runs on every insert and
   update (ranges, non-negative counters, all-or-none option groups).
 - **Foreign keys** are checked at the insert sites that need them: the
