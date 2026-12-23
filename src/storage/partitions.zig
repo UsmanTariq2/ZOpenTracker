@@ -106,6 +106,7 @@ pub const Set = struct {
     /// error.PartitionForeign: it belongs to another site, or is another one.
     /// error.PartitionNewer: it knows users that the main file does not. One of
     /// the two was replaced alone.
+    /// error.PartitionOlder: the main file knows a later batch of it.
     /// error.PartitionListDamaged: the main file does not say what it should.
     pub fn open(io: std.Io, allocator: std.mem.Allocator, main: *Store, path: []const u8, access: Access) !Set {
         var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -148,6 +149,8 @@ pub const Set = struct {
             var users = try model.UserTotalsTable.scan(&part, .{}, .{ .reverse = true });
             defer users.deinit();
             if (try users.next()) |last| if (last.user_id > newest_user) return error.PartitionNewer;
+            // A batch reaches the main file only after the partition.
+            if (try lastBatch(&part) < try readNumber(&tx, &batchKey(number))) return error.PartitionOlder;
         }
         return .{ .allocator = allocator, .files = files };
     }

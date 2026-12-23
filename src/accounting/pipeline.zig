@@ -1664,6 +1664,26 @@ test "records that were left out are counted although the main file failed" {
         try std.testing.expectEqual(1, (try writer.writeRecords(target, &shard.frozen, shard.number, time, &attempted)).rejections.count);
 }
 
+test "an older copy of one file is refused" {
+    const io = std.testing.io;
+    var site: StopSite = undefined;
+    try site.init();
+    defer site.directory.cleanup();
+    const dir = site.directory.dir;
+    for (1..3) |round| {
+        try dir.copyFile("t.db.p07", dir, "older", io, .{});
+        var pipeline = try site.pipelineWith(1000);
+        defer pipeline.deinit();
+        try StopSite.publish(&pipeline, 7, @intCast(round));
+        pipeline.requestStop();
+        try pipeline.run();
+        try std.testing.expectEqual(State.stopped, pipeline.state());
+    }
+    try dir.rename("older", dir, "t.db.p07", io);
+    try std.testing.expectError(error.PartitionOlder, site.pipelineWith(1000));
+    try std.testing.expectEqual(7, storage.partitions.problem);
+}
+
 test "announces wait in the queues while the store cannot be read" {
     var database = try storage.TestStore.init(std.testing.allocator);
     defer database.deinit(std.testing.allocator);

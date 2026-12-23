@@ -27,10 +27,17 @@ The tracker, `check` and `backup` refuse to go on, and name the file, if one
 
 - is missing;
 - belongs to another site, or is another partition under a wrong name;
-- knows a user that the main file does not, because only one of them was restored.
+- knows a user that the main file does not, because only one of them was restored;
+- has not got a batch that the main file knows of, because an older copy of it was
+  restored alone.
 
-They never create or replace a partition. What they cannot notice is an older copy of
-one partition from the same site: always restore all files of one backup.
+They never create or replace a partition. Always restore all files of one backup,
+because two cases are not always noticed:
+
+| Restored alone | Noticed if, since that copy | Otherwise |
+| --- | --- | --- |
+| An older partition | a batch of it left an anomaly or evidence in the main file | Its users have the accounts of that time |
+| An older main file | a new user got a record in a partition | Users, passkeys, torrents, rules, anomalies and the audit log are those of that time |
 
 ## Accounting
 

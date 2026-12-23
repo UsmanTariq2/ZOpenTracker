@@ -222,6 +222,7 @@ pub fn backupStore(
             error.PartitionMissing,
             error.PartitionForeign,
             error.PartitionNewer,
+            error.PartitionOlder,
             error.PartitionListDamaged,
             => return error.BackupDamaged,
             else => return err,
