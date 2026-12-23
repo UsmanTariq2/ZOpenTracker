@@ -154,13 +154,15 @@ six runs:
 | UDP, 8 workers, with 1 million peers already in memory | 1.57 million announces/s |
 | Peer store alone, no network, 4,096 swarms, 16 workers | 21.8 million announces/s |
 | Peer store alone, no network, every request on one 65,536-peer swarm | 1.2 million announces/s |
-| Private accounting alone, saved to disk, 100,000 sessions of 5,000 users on 10,000 torrents | 14,000–17,300 updates/s |
-| The same with 500,000 sessions of 25,000 users on 50,000 torrents | 4,900–5,000 updates/s |
+| Private accounting alone, saved to disk, 100,000 sessions of 5,000 users on 10,000 torrents | 309,000–338,000 announces/s |
+| The same with 500,000 sessions of 25,000 users on 50,000 torrents | 298,000 announces/s |
+| The same with 2,000,000 sessions | 78,000 announces/s |
 
 Why it is fast:
 
 - **No database on the announce path.** Peers and access rules are in memory.
-  Private accounting is queued and written in batches by a separate thread.
+  Private accounting is queued, added up in memory and written every 5 seconds by
+  separate threads.
 - **Swarms are sharded.** Announces for different torrents rarely wait for
   each other.
 - **UDP is batched.** On Linux, one system call can receive or send up to 16
@@ -184,8 +186,8 @@ production throughput:
 - TLS and private accounting add work. HTTPS and HTTP/3 announce rates have
   not been measured on this machine.
 - The accounting figures depend on the drive: a WD Blue SN5000 NVMe drive with
-  btrfs, shared with other work during the three runs. Every batch is flushed to
-  the drive. The more sessions there are, the fewer updates fit in a second.
+  btrfs, shared with other work. Every session announced once per commit, and
+  every commit is flushed to the drive.
 
 Sources: [UDP](docs/udp-architecture.md#measurements),
 [store](docs/core-implementation.md#small-swarms-and-memory),
@@ -220,11 +222,10 @@ Two limits matter, and the lower one wins:
 | Announce rate, default UDP connect ceiling | 100,000 connects/s × 1,800 s between announces | 180 million |
 
 **Private trackers have a third limit**, because every private announce is saved
-to disk. The largest private population tested is 500,000 sessions. At the
-default interval they send about 280 announces per second, and the test drive
-saved about 5,000. The database took about 2 KB per session. Millions of private
-peers have not been tested: the rate falls as the database grows, most of all
-once it no longer fits in memory.
+to disk. The largest private population tested is 2 million sessions. At the default
+interval they send about 1,100 announces per second, and the test drive saved up to
+78,000. Plan 0.5 GB of memory plus 1.25 GB for each million sessions
+([details](docs/administrator-guide.md#14-performance-and-capacity)).
 
 Otherwise the peer limit applies long before the announce rate does. At the default
 30-minute interval, 20 million peers send only about 11,000 announces per
