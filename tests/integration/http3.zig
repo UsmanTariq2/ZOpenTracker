@@ -297,6 +297,32 @@ test "HTTP/3 and post-quantum TLS" {
         _ = try stopTracker(api, p);
     }
 
+    // A refused request gets its answer and harms nothing else.
+    {
+        const path = try writeConfig(h, "refused.json", tcp_port, admin_port, .{ .enabled = true, .port = h3_port }, null);
+        var settings = try h.loadJson(path);
+        h.setJson(&settings, "rate_limits.enabled", false);
+        try h.writeJsonValue(path, settings);
+        p = try startTracker(h, path, tcp_port);
+        const health = h.fmt("{s}/healthz", .{h3});
+        const large = h.path("large");
+        try h.writeFile(large, try std.mem.concat(h.gpa, u8, &.{ "X-Large: ", &@as([17_000]u8, @splat('x')) }));
+        const refusals = [_]struct { args: []const []const u8, answer: []const u8 }{
+            .{ .args = &.{ "--data-binary", h.fmt("@{s}", .{large}) }, .answer = "HTTP/3 413" },
+            .{ .args = &.{ "-X", &@as([100]u8, @splat('A')) }, .answer = "HTTP/3 400" },
+        };
+        for (refusals) |refusal| {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.append(h.gpa, "--http3-only");
+            try argv.appendSlice(h.gpa, refusal.args);
+            const refused = try curl(h, argv.items, health);
+            try t.check(t.startsWith(refused.headers, refusal.answer), "expected {s}: {s}\n{s}", .{ refusal.answer, refused.headers, refused.verbose });
+            const next = try curl(h, &.{"--http3-only"}, health);
+            try t.check(t.startsWith(next.headers, "HTTP/3 404"), "no answer after {s}: {s}", .{ refusal.answer, next.verbose });
+        }
+        _ = try stopTracker(api, p);
+    }
+
     // One large answer that its client takes slowly is held in memory, and no
     // second one beside it.
     {
