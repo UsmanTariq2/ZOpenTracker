@@ -219,12 +219,16 @@ const Connection = struct {
         return &self.streams.items[self.streams.items.len - 1];
     }
 
+    fn freeRequest(self: *Connection, entry: *Stream) void {
+        const request = entry.request orelse return;
+        self.engine.setResponse(request, &.{});
+        request.deinit(self.engine.allocator);
+        self.engine.allocator.destroy(request);
+        entry.request = null;
+    }
+
     fn freeStream(self: *Connection, entry: *Stream) void {
-        if (entry.request) |request| {
-            self.engine.setResponse(request, &.{});
-            request.deinit(self.engine.allocator);
-            self.engine.allocator.destroy(request);
-        }
+        self.freeRequest(entry);
         c.SSL_free(entry.ssl);
     }
 
@@ -239,13 +243,13 @@ const Connection = struct {
     fn idleTooLong(self: *Connection) bool {
         const now = monotonicNanoseconds();
         for (self.streams.items) |entry| {
-            // A request, or an answer still on its way.
+            // A request, or an answer that its client does not have yet.
             if (!entry.flags.local and isBidi(entry.id)) {
                 self.busy_ns = now;
                 return false;
             }
         }
-        return now - self.busy_ns >= @as(u64, self.engine.options.idle_timeout_milliseconds) * std.time.ns_per_ms;
+        return now - @max(self.busy_ns, self.active_ns) >= @as(u64, self.engine.options.idle_timeout_milliseconds) * std.time.ns_per_ms;
     }
 
     fn beginClose(self: *Connection, code: u64, reason: [*:0]const u8) void {
@@ -397,6 +401,15 @@ fn onResetStream(_: ?*ng.nghttp3_conn, stream_id: i64, code: u64, user_data: ?*a
         _ = c.SSL_stream_reset(entry.ssl, &args, @sizeOf(c.SSL_STREAM_RESET_ARGS));
         entry.flags.write_done = true;
     }
+    return 0;
+}
+
+/// nghttp3 refuses the rest of a stream. If it is a request, `collectStreams`
+/// frees it, and OpenSSL then tells the client to stop. A unidirectional
+/// stream stays until the connection ends, unread.
+fn onStopSending(_: ?*ng.nghttp3_conn, stream_id: i64, _: u64, user_data: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    const conn = connectionOf(user_data);
+    if (conn.find(stream_id)) |entry| entry.flags.read_done = true;
     return 0;
 }
 
@@ -556,6 +569,7 @@ fn startH3(conn: *Connection) bool {
     callbacks.end_stream = onEndStream;
     callbacks.stream_close = onStreamClose;
     callbacks.reset_stream = onResetStream;
+    callbacks.stop_sending = onStopSending;
     callbacks.rand = onRand;
     var settings: ng.nghttp3_settings = undefined;
     ng.nghttp3_settings_default_versioned(ng.NGHTTP3_SETTINGS_VERSION, &settings);
@@ -693,6 +707,28 @@ fn writeStreams(conn: *Connection) bool {
     }
 }
 
+/// Whether the client has yet to acknowledge part of the answer.
+fn undelivered(ssl: *c.SSL) bool {
+    switch (c.SSL_get_stream_write_state(ssl)) {
+        c.SSL_STREAM_STATE_OK, c.SSL_STREAM_STATE_FINISHED => {},
+        else => return false,
+    }
+    var waiting: u64 = 0;
+    return c.SSL_get_value_uint(ssl, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_STREAM_WRITE_BUF_USED, &waiting) == 1 and waiting != 0;
+}
+
+/// Reads what has arrived of a stream that is about to be freed. OpenSSL
+/// counts unread bytes against what the connection may receive, for good.
+/// What can have arrived is limited; the bound is for a client that goes on
+/// sending meanwhile.
+fn discardInput(engine: *Engine, ssl: *c.SSL) void {
+    for (0..64) |_| {
+        var amount: usize = 0;
+        if (c.SSL_read_ex(ssl, &engine.read_buffer, engine.read_buffer.len, &amount) != 1) break;
+    }
+    c.ERR_clear_error();
+}
+
 fn collectStreams(conn: *Connection) void {
     var index: usize = 0;
     while (index < conn.streams.items.len) {
@@ -707,7 +743,14 @@ fn collectStreams(conn: *Connection) void {
             _ = ng.nghttp3_conn_close_stream(conn.h3, entry.id, ng.NGHTTP3_H3_NO_ERROR);
             entry.flags.h3_closed = true;
         }
-        // A concluded stream keeps flushing inside OpenSSL after free.
+        conn.freeRequest(entry);
+        // OpenSSL would deliver the rest without us, but as long as the stream
+        // is here the connection is not idle.
+        if (undelivered(entry.ssl)) {
+            index += 1;
+            continue;
+        }
+        discardInput(conn.engine, entry.ssl);
         conn.freeStream(entry);
         _ = conn.streams.swapRemove(index);
     }
@@ -725,9 +768,9 @@ fn processConnection(conn: *Connection) void {
             conn.dead = true;
         return;
     }
-    if (conn.idleTooLong()) return conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
     if (conn.h3 == null) {
         if (c.SSL_is_init_finished(conn.ssl) != 1) {
+            if (conn.idleTooLong()) return conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
             _ = c.SSL_handle_events(conn.ssl);
             c.ERR_clear_error();
             return;
@@ -745,6 +788,8 @@ fn processConnection(conn: *Connection) void {
     }
     if (!writeStreams(conn)) return;
     collectStreams(conn);
+    // Last, so that a request that has arrived counts.
+    if (conn.idleTooLong()) conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
 }
 
 const Engine = struct {
@@ -1230,28 +1275,37 @@ test "running out of memory while building a request frees what was built" {
     try std.testing.expect(index > 1);
 }
 
+/// A HEADERS frame with more than `max_head_bytes`: 130 fields "x" of 100
+/// bytes. Each counts 32 bytes more than its text.
+fn oversizedHeaders() ![]u8 {
+    const field = "\x21x\x64" ++ @as([100]u8, @splat('v'));
+    const length = 2 + 130 * field.len;
+    const message = try std.testing.allocator.alloc(u8, 3 + length);
+    message[0..5].* = .{ 0x01, 0x40 | length >> 8, length & 0xff, 0, 0 };
+    for (0..130) |index| message[5 + index * field.len ..][0..field.len].* = field.*;
+    return message;
+}
+
 test "header fields over the limit reset the stream and are freed" {
     if (comptime !enabled) return error.SkipZigTest;
     const t = try TestConnection.create();
     defer t.destroy();
-    // 130 fields "x" of 100 bytes. Each counts 32 bytes more than its text.
-    const field = "\x21x\x64" ++ @as([100]u8, @splat('v'));
-    const length = 2 + 130 * field.len;
-    var message: std.ArrayList(u8) = .empty;
-    defer message.deinit(std.testing.allocator);
-    try message.appendSlice(std.testing.allocator, &.{ 0x01, 0x40 | length >> 8, length & 0xff, 0, 0 });
-    for (0..130) |_| try message.appendSlice(std.testing.allocator, field);
+    const message = try oversizedHeaders();
+    defer std.testing.allocator.free(message);
     const entry = try t.openStream();
-    try std.testing.expect(ng.nghttp3_conn_read_stream(t.conn.h3, entry.id, message.items.ptr, message.items.len, 1) >= 0);
+    try std.testing.expect(ng.nghttp3_conn_read_stream(t.conn.h3, entry.id, message.ptr, message.len, 1) >= 0);
     try std.testing.expect(entry.flags.write_done and !entry.flags.request_ready);
     try std.testing.expect(entry.request.?.head.items.len > max_head_bytes / 2);
-    entry.flags.read_done = true;
+    try std.testing.expect(entry.flags.read_done);
     try t.expectFreed(entry);
     // The connection serves the next request.
     const next = try t.request("");
     try t.expectAnswer(next, "200 OK");
     try t.expectFreed(next);
 }
+
+/// HEADERS with `GET /` for the authority "a".
+const get_request = "\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a";
 
 /// A server and one real QUIC client, both driven by the test's thread.
 const LiveTest = struct {
@@ -1349,7 +1403,7 @@ const LiveTest = struct {
     /// Sends `GET /` and reads up to `limit` bytes of the answer.
     fn get(self: *LiveTest, limit: usize) !*c.SSL {
         var stream: *c.SSL = undefined;
-        try self.send(0, "\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a", c.SSL_WRITE_FLAG_CONCLUDE, &stream);
+        try self.send(0, get_request, c.SSL_WRITE_FLAG_CONCLUDE, &stream);
         errdefer c.SSL_free(stream);
         var total: usize = 0;
         for (0..5000) |_| {
@@ -1438,4 +1492,96 @@ test "a connection without requests is closed after the idle timeout" {
         if (t.server.stats().active_connections == 0) break;
     } else return error.StillOpen;
     try std.testing.expect(monotonicNanoseconds() - started >= 300 * std.time.ns_per_ms);
+}
+
+test "a refused request is dropped before its client has sent it all" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(30_000);
+    defer t.destroy();
+    // Header fields over the limit, and no end of the stream.
+    const headers = try oversizedHeaders();
+    defer std.testing.allocator.free(headers);
+    var stream: *c.SSL = undefined;
+    try t.send(0, headers, 0, &stream);
+    defer c.SSL_free(stream);
+    const connection = while (true) {
+        try t.turn();
+        if (t.server.engine.connections.items.len == 1) break t.server.engine.connections.items[0];
+    };
+    for (0..1000) |_| {
+        try t.turn();
+        if (c.SSL_get_stream_read_state(stream) == c.SSL_STREAM_STATE_RESET_REMOTE) break;
+    } else return error.NotReset;
+    for (0..100) |_| try t.turn();
+    for (connection.streams.items) |entry| try std.testing.expect(entry.request == null);
+    // The client was told to stop: its OpenSSL has reset its side by itself.
+    try std.testing.expectEqual(c.SSL_STREAM_STATE_RESET_LOCAL, c.SSL_get_stream_write_state(stream));
+    c.SSL_free(try t.get(1));
+}
+
+test "small requests keep a connection from being idle" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(300);
+    defer t.destroy();
+    t.answer = 100;
+    const started = monotonicNanoseconds();
+    while (monotonicNanoseconds() - started < 900 * std.time.ns_per_ms) {
+        c.SSL_free(try t.get(100));
+        const pause = monotonicNanoseconds();
+        while (monotonicNanoseconds() - pause < 50 * std.time.ns_per_ms) try t.turn();
+    }
+    try std.testing.expectEqual(1, t.server.stats().active_connections);
+}
+
+test "an answer on its way keeps a connection from being idle" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(300);
+    defer t.destroy();
+    // OpenSSL accepts all of it at once, but the client answers only once in
+    // 200 ms.
+    t.answer = 100_000;
+    var stream: *c.SSL = undefined;
+    try t.send(0, get_request, c.SSL_WRITE_FLAG_CONCLUDE, &stream);
+    defer c.SSL_free(stream);
+    const started = monotonicNanoseconds();
+    var last = started;
+    var total: usize = 0;
+    while (c.SSL_get_stream_read_state(stream) == c.SSL_STREAM_STATE_OK) {
+        if (monotonicNanoseconds() - started > 20 * std.time.ns_per_s) return error.TooSlow;
+        try t.server.poll(2);
+        for (t.server.engine.connections.items) |conn| try std.testing.expect(!conn.closing);
+        if (monotonicNanoseconds() - last < 200 * std.time.ns_per_ms) continue;
+        last = monotonicNanoseconds();
+        _ = c.SSL_handle_events(t.client);
+        var buffer: [4096]u8 = undefined;
+        var amount: usize = 0;
+        while (c.SSL_read_ex(stream, &buffer, buffer.len, &amount) == 1) total += amount;
+        c.ERR_clear_error();
+    }
+    try std.testing.expectEqual(c.SSL_STREAM_STATE_FINISHED, c.SSL_get_stream_read_state(stream));
+    try std.testing.expect(total > t.answer);
+    try std.testing.expect(last - started > 600 * std.time.ns_per_ms);
+}
+
+test "refused requests give back what their connection may send" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const headers = try oversizedHeaders();
+    defer std.testing.allocator.free(headers);
+    const body: [60_000]u8 = @splat(0);
+    // The body comes with the headers, or while the server refuses them.
+    for ([_]usize{ 0, 1, 2, 3 }) |turns| {
+        const t = try LiveTest.create(30_000);
+        defer t.destroy();
+        for (0..60) |_| {
+            var stream: *c.SSL = undefined;
+            try t.send(0, headers, 0, &stream);
+            defer c.SSL_free(stream);
+            for (0..turns) |_| try t.turn();
+            var written: usize = 0;
+            _ = c.SSL_write_ex2(stream, &body, body.len, 0, &written);
+            for (0..15) |_| try t.turn();
+        }
+        c.SSL_free(try t.get(1));
+        try std.testing.expectEqual(1, t.server.stats().connections_accepted);
+    }
 }
