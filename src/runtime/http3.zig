@@ -156,12 +156,12 @@ const Request = struct {
     body_offset: usize = 0,
     body_sent: bool = false,
 
+    /// The response is not included: see `Engine.setResponse`.
     fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         self.path.deinit(allocator);
         self.authority.deinit(allocator);
         self.head.deinit(allocator);
         self.body.deinit(allocator);
-        allocator.free(self.response);
     }
 
     fn methodName(self: *const Request) []const u8 {
@@ -216,7 +216,7 @@ const Connection = struct {
 
     fn freeStream(self: *Connection, entry: *Stream) void {
         if (entry.request) |request| {
-            self.engine.buffered_bytes -= request.response.len;
+            self.engine.setResponse(request, &.{});
             request.deinit(self.engine.allocator);
             self.engine.allocator.destroy(request);
         }
@@ -484,10 +484,9 @@ fn submitResponse(conn: *Connection, entry: *Stream) bool {
 fn submitStatus(conn: *Connection, entry: *Stream, comptime status: []const u8) bool {
     const allocator = conn.engine.allocator;
     const request = entry.request orelse return false;
-    allocator.free(request.response);
-    request.response = &.{};
-    request.response = allocator.dupe(u8, "HTTP/1.1 " ++ status ++
+    const response = allocator.dupe(u8, "HTTP/1.1 " ++ status ++
         "\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n" ++ status ++ "\n") catch return false;
+    conn.engine.setResponse(request, response);
     return submitResponse(conn, entry);
 }
 
@@ -526,8 +525,7 @@ fn runRequest(conn: *Connection, entry: *Stream) void {
         engine.stats.request_errors += 1;
         return resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
     };
-    request.response = response;
-    engine.buffered_bytes += response.len;
+    engine.setResponse(request, response);
     if (!submitResponse(conn, entry)) {
         engine.stats.request_errors += 1;
         if (!submitStatus(conn, entry, "502 Bad Gateway")) resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
@@ -732,7 +730,8 @@ const Engine = struct {
     listener: *c.SSL,
     connections: std.ArrayList(*Connection) = .empty,
     stats: Stats = .{},
-    /// Responses clients have not taken yet.
+    /// The lengths of all `Request.response`, which clients have not taken
+    /// yet. Only `setResponse` changes either.
     buffered_bytes: usize = 0,
     /// Holds the certificate and key since the last reload.
     reloaded: ?*c.SSL_CTX = null,
@@ -808,6 +807,14 @@ const Engine = struct {
         };
         c.SSL_CTX_set_cert_cb(context, chooseIdentity, engine);
         return engine;
+    }
+
+    /// Frees the response of `request` and puts `response` in its place.
+    fn setResponse(self: *Engine, request: *Request, response: []u8) void {
+        self.buffered_bytes -= request.response.len;
+        self.allocator.free(request.response);
+        request.response = response;
+        self.buffered_bytes += response.len;
     }
 
     fn listenerFd(self: *Engine) ?std.posix.fd_t {
