@@ -172,7 +172,7 @@ big-endian space id:
 | `00 00 'b'` | Number of the last accounting batch |
 | `space ++ 00 ++ pk` | A row |
 | `space ++ (i+1) ++ index fields [++ pk]` | Secondary index `i`; the value is the encoded primary key |
-| `00 32 ++ user ++ torrent ++ tag ++ rest of pk` | A row of the tables that share space 50, see below |
+| `00 32 00 ++ user ++ torrent ++ tag ++ rest of pk` | A row of the tables that share space 50, see below |
 | `00 00 's' ++ space` | Auto-id sequence for the table |
 
 Space ids are fixed in [`src/storage/model.zig`](../src/storage/model.zig).
@@ -229,8 +229,7 @@ and covered by tests.
   disabled rather than deleted, as before, so the old `ON DELETE CASCADE`
   rules had no live path. The hard deletes that do have dependants handle
   them in the same transaction. For example, pruning an anomaly also removes
-  its score contribution. Creating a user also creates its totals row
-  (`model.createUser`).
+  its score contribution.
 - **Reconciliation.** `reconcileAccounting` compares the totals of every user with
   the sum over the user's torrents, adjustments and bonus entries, and the number
   of completions with the completion records. All of them are sorted by user, so
