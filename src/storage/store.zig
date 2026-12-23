@@ -157,8 +157,10 @@ pub const Store = struct {
     /// libmdbx writes to a file as soon as it opens it for writing. One of an
     /// older format must stay as it is.
     fn leaveOlderAlone(allocator: std.mem.Allocator, path: []const u8) !void {
-        // The open that follows reports any other problem.
-        var store = openAnyFormat(allocator, path) catch return;
+        var store = openAnyFormat(allocator, path) catch |err| {
+            // The open that follows lowers a bound that is too high to map.
+            return if (mdbx.lastWasAddressSpace()) {} else err;
+        };
         defer store.close();
         store.checkFormat() catch |err| if (err == error.SchemaUpgradeRequired) return err;
     }
