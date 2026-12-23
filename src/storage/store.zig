@@ -458,10 +458,16 @@ pub const Store = struct {
     }
 
     /// Consistent online copy (compacted) to a path that must not exist.
-    pub fn backupTo(self: *Store, allocator: std.mem.Allocator, destination: []const u8) !void {
-        _ = allocator;
+    pub fn backupTo(self: *Store, destination: []const u8) !void {
+        var tx = try self.read();
+        defer tx.deinit();
+        try copyTo(&tx, destination);
+    }
+
+    /// What the read transaction `tx` sees.
+    pub fn copyTo(tx: *Tx, destination: []const u8) !void {
         if (destination.len == 0) return error.InvalidBackupPath;
-        self.shared.env.copyTo(destination, true) catch |err| switch (err) {
+        tx.txn.copyTo(destination) catch |err| switch (err) {
             error.FileExists => return error.BackupAlreadyExists,
             else => return err,
         };
@@ -682,11 +688,11 @@ test "backup is a verified compact copy and never overwrites" {
     }
     const backup_path = try fixture.sibling(std.testing.allocator, "backup.db");
     defer std.testing.allocator.free(backup_path);
-    try fixture.store.backupTo(std.testing.allocator, backup_path);
+    try fixture.store.backupTo(backup_path);
     try Store.verifyBackup(std.testing.allocator, backup_path);
     try std.testing.expectError(
         error.BackupAlreadyExists,
-        fixture.store.backupTo(std.testing.allocator, backup_path),
+        fixture.store.backupTo(backup_path),
     );
     var backup = try Store.open(std.testing.allocator, backup_path, true);
     defer backup.close();

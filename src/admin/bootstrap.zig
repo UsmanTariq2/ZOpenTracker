@@ -1,6 +1,7 @@
 const std = @import("std");
 const policy = @import("../core/policy.zig");
 const control_store = @import("../storage/control_store.zig");
+const partitions = control_store.partitions;
 
 pub const Options = struct {
     data_dir: []const u8,
@@ -99,6 +100,7 @@ pub fn initialize(
 }
 
 pub fn check(
+    io: std.Io,
     allocator: std.mem.Allocator,
     data_dir: []const u8,
 ) !i64 {
@@ -114,6 +116,7 @@ pub fn check(
     );
     defer store.close();
     try store.integrityCheck(allocator);
+    try checkPartitions(io, allocator, database_path);
     return store.schemaVersion(allocator);
 }
 
@@ -137,6 +140,7 @@ pub fn migrate(
     );
     defer store.close();
     try store.integrityCheck(allocator);
+    try checkPartitions(io, allocator, database_path);
     return store.schemaVersion(allocator);
 }
 
@@ -151,56 +155,127 @@ pub fn backup(
 ) !void {
     var store = try control_store.ControlStore.open(allocator, database_path, true);
     defer store.close();
-    try backupStore(io, allocator, &store, output_path);
+    var set = try partitions.Set.open(io, allocator, &store, database_path, .{ .read_only = true });
+    defer set.close();
+    try backupStore(io, allocator, &store, &set, output_path);
 }
 
+/// The files of a split site, `set`, get the name `output_path` with their
+/// number. The one without a number comes last: without it there is no backup.
 pub fn backupStore(
     io: std.Io,
     allocator: std.mem.Allocator,
     store: *control_store.ControlStore,
+    set: *partitions.Set,
     output_path: []const u8,
 ) !void {
     if (output_path.len == 0) return error.InvalidBackupPath;
     const cwd = std.Io.Dir.cwd();
-    const partial = try std.mem.concat(allocator, u8, &.{ output_path, partial_suffix });
-    defer allocator.free(partial);
-    const lock_file = try std.mem.concat(allocator, u8, &.{ partial, "-lck" });
-    defer allocator.free(lock_file);
-    for ([_][]const u8{ output_path, partial, lock_file }) |path| {
-        if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
-            return if (path.ptr != output_path.ptr) error.BackupIncomplete else error.BackupAlreadyExists;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const File = struct { source: *control_store.Store, name: []const u8, partial: []const u8, lock: []const u8 };
+    const files = try arena.alloc(File, set.files.len + 1);
+    for (files, 0..) |*file, number| {
+        const main = number == set.files.len;
+        const suffix = partitions.suffix(if (main) 0 else @intCast(number));
+        const end: []const u8 = if (main) "" else &suffix;
+        file.* = .{
+            .source = if (main) store else &set.files[number],
+            .name = try std.mem.concat(arena, u8, &.{ output_path, end }),
+            .partial = try std.mem.concat(arena, u8, &.{ output_path, partial_suffix, end }),
+            .lock = try std.mem.concat(arena, u8, &.{ output_path, partial_suffix, end, "-lck" }),
+        };
+    }
+    const main = files[files.len - 1];
+    if (try isTaken(io, main.name)) return error.BackupAlreadyExists;
+    for (files) |file| for ([_][]const u8{ file.name, file.partial, file.lock }) |name|
+        if (try isTaken(io, name)) return error.BackupIncomplete;
+
+    var copied: usize = 0;
+    var named: usize = 0;
+    errdefer {
+        for (files[named..copied]) |file| cwd.deleteFile(io, file.partial) catch {};
+        for (files[0..named]) |file| cwd.deleteFile(io, file.name) catch {};
     }
     {
+        const states = try arena.alloc(control_store.Tx, files.len);
+        try startTogether(io, store, set, states);
+        defer for (states) |*state| state.deinit();
         // libmdbx creates copies that the group can read.
         const old_mask = if (is_windows) {} else std.c.umask(0o077);
         defer if (!is_windows) {
             _ = std.c.umask(old_mask);
         };
-        store.backupTo(allocator, partial) catch |err|
-            return if (err == error.BackupAlreadyExists) error.BackupIncomplete else err;
+        for (files, states) |file, *state| {
+            control_store.Store.copyTo(state, file.partial) catch |err|
+                return if (err == error.BackupAlreadyExists) error.BackupIncomplete else err;
+            copied += 1;
+        }
     }
-    errdefer cwd.deleteFile(io, partial) catch {};
     {
-        defer cwd.deleteFile(io, lock_file) catch {};
-        control_store.ControlStore.verifyBackup(allocator, partial) catch |err| switch (err) {
-            error.Corrupted, error.IntegrityCheckFailed, error.SchemaNotInitialized => return error.BackupDamaged,
+        defer for (files) |file| cwd.deleteFile(io, file.lock) catch {};
+        verifyBackup(io, allocator, main.partial) catch |err| switch (err) {
+            error.Corrupted,
+            error.IntegrityCheckFailed,
+            error.SchemaNotInitialized,
+            error.PartitionMissing,
+            error.PartitionForeign,
+            error.PartitionNewer,
+            error.PartitionListDamaged,
+            => return error.BackupDamaged,
             else => return err,
         };
     }
-    // Take the name first: renaming alone could replace a file that somebody
-    // created meanwhile, and not every file system can rename without that.
-    const reserved = cwd.createFile(io, output_path, .{ .exclusive = true, .permissions = privateKeyPermissions() }) catch |err|
-        return if (err == error.PathAlreadyExists) error.BackupAlreadyExists else err;
-    reserved.close(io);
-    cwd.rename(partial, cwd, output_path, io) catch |err| {
-        cwd.deleteFile(io, output_path) catch {};
-        return err;
-    };
-    syncDirectory(io, output_path);
+    for (files) |file| {
+        // Take the name first: renaming alone could replace a file that somebody
+        // created meanwhile, and not every file system can rename without that.
+        const reserved = cwd.createFile(io, file.name, .{ .exclusive = true, .permissions = privateKeyPermissions() }) catch |err|
+            return if (err == error.PathAlreadyExists) error.BackupAlreadyExists else err;
+        reserved.close(io);
+        cwd.rename(file.partial, cwd, file.name, io) catch |err| {
+            cwd.deleteFile(io, file.name) catch {};
+            return err;
+        };
+        named += 1;
+        // All the others are there for good before the last one appears.
+        if (named + 1 >= files.len) syncDirectory(io, output_path);
+    }
+}
+
+fn isTaken(io: std.Io, path: []const u8) !bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+        return if (err == error.FileNotFound) false else err;
+    return true;
+}
+
+/// Read transactions on all files, the main one last, that belong together. The
+/// tracker goes on writing: only a change to the main file while they start
+/// means another try. A partition may be ahead of the main file, as after a
+/// crash, but it never knows a user or a torrent that the main file does not.
+fn startTogether(io: std.Io, store: *control_store.Store, set: *partitions.Set, states: []control_store.Tx) !void {
+    for (0..1000) |_| {
+        const last = states.len - 1;
+        states[last] = try store.read();
+        var started: usize = 0;
+        errdefer {
+            for (states[0..started]) |*state| state.deinit();
+            states[last].deinit();
+        }
+        for (set.files, states[0..last]) |*file, *state| {
+            state.* = try file.read();
+            started += 1;
+        }
+        if (last == 0) return;
+        {
+            var now = try store.read();
+            defer now.deinit();
+            if (now.txn.number() == states[last].txn.number()) return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+        for (states) |*state| state.deinit();
+    }
+    return error.Busy;
 }
 
 pub const partial_suffix = ".incomplete";
@@ -215,11 +290,17 @@ pub fn syncDirectory(io: std.Io, path: []const u8) void {
     directory.sync(io) catch {};
 }
 
-pub fn verifyBackup(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-) !void {
+pub fn verifyBackup(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
     try control_store.ControlStore.verifyBackup(allocator, path);
+    try checkPartitions(io, allocator, path);
+}
+
+fn checkPartitions(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
+    var store = try control_store.Store.open(allocator, path, true);
+    defer store.close();
+    var set = try partitions.Set.open(io, allocator, &store, path, .{ .read_only = true });
+    defer set.close();
+    try set.check(&store);
 }
 
 const tls_config =
@@ -333,6 +414,7 @@ test "initialization creates TLS-default database and rejects reuse" {
     );
     try std.testing.expectEqual(@as(i64, 1), result.admin_id);
     try std.testing.expectEqual(@as(i64, control_store.current_format), try check(
+        std.testing.io,
         std.testing.allocator,
         path,
     ));
@@ -466,7 +548,31 @@ test "bootstrap backup is verified and never overwrites" {
         const stat = try std.Io.Dir.cwd().statFile(io, output, .{});
         try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
     }
-    try verifyBackup(std.testing.allocator, output);
+    try verifyBackup(io, std.testing.allocator, output);
+
+    // The same for a site with many files.
+    try control_store.split.run(io, std.testing.allocator, database, .{});
+    const second = try std.mem.concat(std.testing.allocator, u8, &.{ output, "2" });
+    defer std.testing.allocator.free(second);
+    try temporary.dir.writeFile(io, .{ .sub_path = "control.backup2.p07", .data = "left" });
+    try std.testing.expectError(error.BackupIncomplete, backup(io, std.testing.allocator, database, second));
+    try temporary.dir.deleteFile(io, "control.backup2.p07");
+    try backup(io, std.testing.allocator, database, second);
+    try std.testing.expectError(error.BackupAlreadyExists, backup(io, std.testing.allocator, database, second));
+    try verifyBackup(io, std.testing.allocator, second);
+    var folder = try temporary.dir.openDir(io, ".", .{ .iterate = true });
+    defer folder.close(io);
+    var entries = folder.iterate();
+    var found: usize = 0;
+    while (try entries.next(io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "control.backup2")) continue;
+        try std.testing.expect(std.mem.find(u8, entry.name, partial_suffix) == null);
+        // The check above made lock files.
+        if (!std.mem.endsWith(u8, entry.name, "-lck")) found += 1;
+    }
+    try std.testing.expectEqual(partitions.count + 1, found);
+    try temporary.dir.deleteFile(io, "control.backup2.p07");
+    try std.testing.expectError(error.PartitionMissing, verifyBackup(io, std.testing.allocator, second));
 }
 
 fn formatCertificateTime(seconds: u64) ![15:0]u8 {
