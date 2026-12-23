@@ -48,6 +48,11 @@ pub fn isLocal(network: u64) bool {
     return network >> 56 & 1 == 1;
 }
 
+/// What a client may send before its handshake is finished: one or two
+/// ClientHellos of about 2 KB with post-quantum keys, and little more. OpenSSL
+/// alone would collect 128 KB. Client certificates would need a higher limit.
+const max_handshake_bytes = 32 * 1024;
+
 pub const Phase = enum { handshake, request, response };
 
 pub const Connection = struct {
@@ -61,6 +66,8 @@ pub const Connection = struct {
     deadline: i64,
     phase: Phase,
     session: ?tls.Session = null,
+    /// Bytes of the TLS handshake.
+    received: usize = 0,
     tls_error: [tls.error_buffer_length]u8 = @splat(0),
     /// The first part of a request. Whole ones are never copied here.
     input: std.ArrayList(u8) = .empty,
@@ -86,7 +93,7 @@ pub const Connection = struct {
     /// Kilobytes beyond what every connection has. A TLS session was measured,
     /// with both libraries.
     fn holds(self: *const Connection) u32 {
-        const session: usize = if (self.session == null) 0 else if (self.phase == .handshake) 56 else 36;
+        const session: usize = if (self.session == null) 0 else if (self.phase == .handshake) 56 + (self.received + 1023) / 1024 else 36;
         return @intCast(session + (self.input.capacity + self.output.capacity) / 1024);
     }
 
@@ -130,8 +137,12 @@ pub const Connection = struct {
 
     fn receive(context: ?*anyopaque, buffer: [*c]u8, length: usize) callconv(.c) isize {
         const self: *Connection = @ptrCast(@alignCast(context.?));
-        const amount = self.stream.read(buffer[0..length]) catch |err|
+        const handshake = self.phase == .handshake;
+        const wanted = if (handshake) @min(length, max_handshake_bytes - self.received) else length;
+        if (wanted == 0) return -1;
+        const amount = self.stream.read(buffer[0..wanted]) catch |err|
             return if (err == error.WouldBlock) tls.would_block else -1;
+        if (handshake) self.received += amount;
         return @intCast(amount);
     }
 
