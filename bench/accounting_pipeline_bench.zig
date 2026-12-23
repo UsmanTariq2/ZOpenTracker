@@ -7,7 +7,8 @@
 //! interval. `--merging` waits the usual five seconds instead, in which the same
 //! sessions announce many times. That shows the cost of the code, not the speed
 //! of a real tracker. `--rate N` sends N announces a second and commits every five
-//! seconds, as a tracker does. `--split` does the same on a split site.
+//! seconds, as a tracker does. `--split` does the same on a split site, where a
+//! batch stays smaller than the sessions of the smallest file.
 const std = @import("std");
 const zt = @import("zopentracker");
 
@@ -47,21 +48,24 @@ pub fn main(init: std.process.Init) !void {
     if (options.split) try zt.control_store.split.run(init.io, allocator, database_path, .{});
 
     const limit = (zt.accounting_pipeline.Options{}).pending_limit;
+    const separate = !options.merging and options.rate == 0;
+    const pairs = if (separate) try countPairs(allocator, options) else limit;
+    // A batch exceeds the limit by what one round takes, which is much for a
+    // small file.
+    const round = if (separate and options.split) std.math.clamp(pairs / 4, 1, 4096) else 4096;
     var pipeline = try zt.accounting_pipeline.Pipeline.init(
         init.io,
         allocator,
         database_path,
         .{
             .queue_capacity = 16_384,
-            .maximum_batch = 4096,
+            .maximum_batch = round,
             .commit_interval_milliseconds = 5000,
-            .pending_limit = if (options.merging or options.rate != 0)
-                limit
-            else if (options.split)
-                // Each file has a 32nd of the limit and a 64th of the pairs.
-                @min(limit, try countPairs(allocator, options) / 2)
+            .pending_limit = if (separate and options.split)
+                // Each file has a 32nd of the limit.
+                @min(limit, (pairs - round) * 32)
             else
-                @min(limit, try countPairs(allocator, options)),
+                @min(limit, pairs),
             .database_busy_timeout_milliseconds = 100,
             .wal_checkpoint_bytes = 16 * 1024 * 1024,
             .wal_checkpoint_interval_seconds = 60,
@@ -235,15 +239,21 @@ const Settler = struct {
     }
 };
 
-/// How many different users and torrents one round has.
+/// How many different users and torrents one round has, on a split site in the
+/// file with the fewest.
 fn countPairs(allocator: std.mem.Allocator, options: Options) !usize {
     var pairs: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
     defer pairs.deinit(allocator);
+    var files: [zt.control_store.partitions.count]usize = @splat(0);
     for (0..options.sessions) |index| {
         const item = makeObservation(@splat(0), index, options, 0);
-        try pairs.put(allocator, .{ item.principal_id, item.torrent_id }, {});
+        const entry = try pairs.getOrPut(allocator, .{ item.principal_id, item.torrent_id });
+        if (!entry.found_existing) files[zt.control_store.partitions.numberOf(@intCast(item.principal_id))] += 1;
     }
-    return pairs.count();
+    if (!options.split) return pairs.count();
+    const fewest = std.mem.min(usize, &files);
+    // Too few to keep the announces of a session apart.
+    return if (fewest < 2) error.InvalidArguments else fewest;
 }
 
 /// Zero where the system does not tell.
