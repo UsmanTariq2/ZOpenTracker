@@ -69,6 +69,7 @@ pub fn serveWith(
 
     var tokens = try loadConnectionTokens(io, allocator, config);
     defer tokens.deinit();
+    try @import("database_upgrade.zig").run(io, allocator, config.data.database_file);
     var control_store = zt.control_store.ControlStore.openWithLimit(
         allocator,
         config.data.database_file,

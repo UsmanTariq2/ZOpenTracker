@@ -56,6 +56,7 @@ pub const tls = @import("tls/mbedtls.zig");
 test {
     _ = embedded;
     _ = commands;
+    _ = @import("runtime/database_upgrade.zig");
     _ = @import("core/maintenance.zig");
     _ = @import("runtime/connection_queue.zig");
     _ = @import("core/tag_index.zig");

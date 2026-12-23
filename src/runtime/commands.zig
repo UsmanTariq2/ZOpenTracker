@@ -108,14 +108,25 @@ pub fn check(io: std.Io, arena: std.mem.Allocator, path: []const u8, argv: []con
 fn checkDatabase(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) bool {
     openAndCheck(io, arena, site.database, now) catch |err| {
         const path = site.shown(site.config.data.database_file);
-        if (err == error.SchemaUpgradeRequired) {
-            log.warn("The database {s} is from an older version. The next start converts it, so make a backup with the older version first.", .{path});
-            return true;
-        }
+        if (err == error.SchemaUpgradeRequired) return checkUpgrade(io, site.database, path);
         explainDatabase(path, err);
         return false;
     };
     return true;
+}
+
+/// Whether the next start can convert the database of an older version.
+fn checkUpgrade(io: std.Io, database: []const u8, path: []const u8) bool {
+    const space = zt.control_store.upgrade.requirement(io, std.heap.smp_allocator, database) catch |err| {
+        explainDatabase(path, err);
+        return false;
+    } orelse return true;
+    log.warn("The database {s} is from an older version. The next start converts it and keeps the old file.", .{path});
+    const free = space.free orelse return true;
+    log.field("Space", "The new file needs up to {Bi:.1}, and {Bi:.1} are free.", .{ space.needed, free });
+    if (free >= space.needed) return true;
+    log.err("There is not enough space to convert the database. Free another {Bi:.1}.", .{space.needed - free});
+    return false;
 }
 
 fn openAndCheck(io: std.Io, arena: std.mem.Allocator, path: []const u8, now: i64) !void {
@@ -371,7 +382,7 @@ fn explainDatabase(path: []const u8, err: anyerror) void {
     } });
 }
 
-fn reasonFor(err: anyerror) []const u8 {
+pub fn reasonFor(err: anyerror) []const u8 {
     return switch (err) {
         error.AccessDenied, error.PermissionDenied, error.ReadOnly => "permission denied. Run this as the user that runs the tracker, and use a folder where that user may write",
         error.ReadOnlyFileSystem => "this file system is read-only",
