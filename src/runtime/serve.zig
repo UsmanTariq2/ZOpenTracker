@@ -1,6 +1,7 @@
 //! Shared runtime startup for the standalone server and integration harness.
 const std = @import("std");
 const zt = @import("../root.zig");
+const database_split = @import("database_split.zig");
 const embedded = @import("features").embedded;
 const log = zt.logging;
 
@@ -69,6 +70,7 @@ pub fn serveWith(
 
     var tokens = try loadConnectionTokens(io, allocator, config);
     defer tokens.deinit();
+    try database_split.finish(io, allocator, config.data.database_file);
     try @import("database_upgrade.zig").run(io, allocator, config.data.database_file);
     var control_store = zt.control_store.ControlStore.openWithLimit(
         allocator,
@@ -77,6 +79,10 @@ pub fn serveWith(
         config.data.maximum_size_gib,
     ) catch |err| return fileError("database", config.data.database_file, err);
     defer control_store.close();
+    var partitions = try database_split.open(io, allocator, &control_store, config.data.database_file, config.data.database_file, .{
+        .maximum_size_gib = config.data.maximum_size_gib,
+    });
+    defer partitions.close();
     var snapshot = try zt.control_cache.Snapshot.build(
         allocator,
         &control_store,
@@ -139,6 +145,7 @@ pub fn serveWith(
         .io = io,
         .allocator = allocator,
         .store = &control_store,
+        .partitions = &partitions,
     };
     const wall_now = zt.server.realNowSeconds(io);
     if (try management_service.adminAccessEnds(wall_now)) |end| {
