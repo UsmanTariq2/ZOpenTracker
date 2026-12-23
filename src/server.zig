@@ -83,9 +83,9 @@ const Http3Listener = struct {
 /// Every store shard is cleaned once in this time, so a peer is removed at
 /// most this long after its timeout, plus the time the clean-up itself takes.
 const expiry_rotation_seconds = 30;
-/// One of a rate limiter's 64 shards is cleaned this often, so an idle entry
-/// stays at most about four minutes longer than `rate_limit_idle_seconds`.
-const prune_interval_seconds = 4;
+/// Every shard of a rate limiter is cleaned once in this time, so an idle entry
+/// stays at most this much longer than `rate_limit_idle_seconds`.
+const prune_rotation_seconds = 256;
 const rate_limit_idle_seconds = 600;
 /// How often the certificate files are compared with the ones in use.
 const certificate_check_seconds = 15;
@@ -2043,23 +2043,22 @@ pub const Server = struct {
         const shards_per_second = std.math.divCeil(usize, shards, expiry_rotation_seconds) catch unreachable;
         var shard: usize = 0;
         var next = std.Io.Clock.awake.now(self.io).addDuration(second);
-        var tick: usize = 0;
-        while (true) : (tick +%= 1) {
+        while (true) {
             const started = std.Io.Clock.awake.now(self.io);
             if (started.nanoseconds < next.nanoseconds) {
                 try self.io.sleep(started.durationTo(next), .awake);
             } else next = started; // Behind: continue without a pause.
             next = next.addDuration(second);
-            if (tick % prune_interval_seconds == 0) {
-                const cutoff = nowSeconds(self.io) -| rate_limit_idle_seconds;
-                for ([_]?*RateLimiter{
-                    self.rate_limiter,
-                    self.handshake_rate_limiter,
-                    self.management_rate_limiter,
-                    self.management_principal_rate_limiter,
-                }) |limiter| {
-                    if (limiter) |value| _ = value.pruneNextShard(cutoff);
-                }
+            const cutoff = nowSeconds(self.io) -| rate_limit_idle_seconds;
+            for ([_]?*RateLimiter{
+                self.rate_limiter,
+                self.handshake_rate_limiter,
+                self.management_rate_limiter,
+                self.management_principal_rate_limiter,
+            }) |limiter| {
+                if (limiter) |value| for (0..std.math.divCeil(usize, value.shards().len, prune_rotation_seconds) catch unreachable) |_| {
+                    _ = value.pruneNextShard(cutoff);
+                };
             }
             for (0..shards_per_second) |_| {
                 while (true) {

@@ -95,6 +95,7 @@ pub fn serveWith(
         config.rate_limits.max_prefixes,
     );
     defer rate_limiter.deinit();
+    try rate_limiter.reserveShards(@as(usize, config.network.tcp_workers) + config.udp.workers);
     var connect_limiter = try zt.rate_limit.ConnectLimiter.init(
         io,
         allocator,
