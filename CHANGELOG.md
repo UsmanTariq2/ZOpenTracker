@@ -46,6 +46,10 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   - `zopentracker reset-admin NAME` gives an administrator a new token when no
     other works. The tracker must be stopped. The older tokens of that
     administrator stop working.
+  - `zopentracker database split` divides the database of a very large site into 65
+    files, so that accounting can write to several at a time. Most sites never need
+    it. It cannot be undone, and keeps the old file. The tracker must be stopped. See
+    [the guide](docs/administrator-guide.md#split-a-very-large-database).
   - `--help` and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
     write to its folder, and is shown what to run instead.

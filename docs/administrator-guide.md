@@ -36,6 +36,7 @@ contains:
 |---|---|---|
 | `zopentracker.json` | Static runtime configuration (format version 2) | Required |
 | `zopentracker.db` | Durable control and accounting state | Required |
+| `zopentracker.db.p00` to `.p63` | Accounts of a [split database](#split-a-very-large-database) | Required, all of them |
 | `accounting-history.key` | Stable protected accounting-history identity | Required |
 | `tls/tracker-chain.pem` | Tracker certificate chain | Required or reproducible |
 | `tls/tracker-key.pem` | Tracker private key | Required and secret |
@@ -723,11 +724,17 @@ while the tracker runs.
 night and delete old ones. Copy the result to another machine: a backup on the
 same drive doesn't survive the drive.
 
+A [split database](#split-a-very-large-database) becomes 65 files, here
+`2026-12-22.db` and `2026-12-22.db.p00` to `.p63`. They are one backup. It is
+complete if the file without a number is there. Keep, move and delete them together.
+
 ### Restore
 
 1. Stop the tracker. Keep the failed `tracker-data/` under another name.
 2. Create `tracker-data/` again, with mode 0700, from the files that you copied with
-   the backup, and put the backup there as `zopentracker.db`.
+   the backup, and put the backup there as `zopentracker.db`. For a split database put
+   all 65 files there, as `zopentracker.db` and `zopentracker.db.p00` to `.p63`. Never
+   replace only some of them.
 3. Give everything to the user that runs the tracker, as in
    [Change the owner](#change-the-owner), with mode 0600 for the database and
    the keys.
@@ -740,7 +747,7 @@ much of their later traffic is counted at their next announce.
 
 `zopentracker check` reads the settings, certificates, keys and every record in
 the database, and names each problem. It changes nothing (libmdbx creates its
-lock file, `zopentracker.db-lck`, if that is missing), opens no port and works
+lock files, such as `zopentracker.db-lck`, if they are missing), opens no port and works
 while the tracker runs. The exit status is 0 if the tracker can start and 1 if
 there is a problem, so scripts can use it, for example after an edit of the
 settings and before a restart:
@@ -784,6 +791,35 @@ shows the progress and the time left every 5 seconds.
   damaged, nothing is converted: restore your backup.
 - Clients that are seeding lose the seeding time between their last announce
   before the stop and the first one after it, as at every restart.
+
+### Split a very large database
+
+`zopentracker database split` divides the database into one file for each 64th of the
+users and one for the rest. Most sites never need it. The log suggests it when saving
+the accounts takes more than half of the time between two saves for a minute. First try a longer
+`accounting.commit_interval_milliseconds`, which has the same effect at that point
+and can be undone.
+
+```sh
+systemctl stop zopentracker
+cd /var/lib/zopentracker
+runuser -u zopentracker -- zopentracker backup /mnt/backup/zopentracker/before-split.db
+runuser -u zopentracker -- zopentracker database split
+systemctl start zopentracker
+```
+
+- It needs about as much free space as the database has, and says how much before it
+  begins.
+- You can stop it at any time, also with `kill -9` or a power cut. The tracker then
+  starts with the old database, or completes the last step itself.
+- The old database stays as `zopentracker.db.unsplit`. Delete it when the tracker
+  runs well.
+- **It cannot be undone**, except with that old file, without anything that
+  happened since.
+- Afterwards the tracker starts only with all 65 files and names one that is missing.
+- A tracker with a database from 0.3.x converts it at its first start. Split it after that.
+
+[Technical details](storage-partitions.md)
 
 ### When no administrator can sign in
 
@@ -977,6 +1013,8 @@ an explicit architectural decision.
 2. Confirm configured ports are free.
 3. Confirm the bind address exists and dual-stack uses `::`.
 4. Check filesystem access to `tracker-data/`, the history key, and TLS key.
+5. If a file such as `zopentracker.db.p05` is named: the database is split and needs
+   all of its files. Put it back, or restore all of them from one backup.
 
 ### HTTPS tracker fails but UDP works
 
