@@ -993,3 +993,114 @@ test "response field filter drops connection-specific HTTP/1.1 fields" {
     try std.testing.expect(droppedResponseField("alt-svc"));
     try std.testing.expect(!droppedResponseField("content-type"));
 }
+
+/// A connection without a network, for requests given to nghttp3 directly.
+/// Its SSL objects are plain TLS ones: every QUIC call on them just fails.
+const TestConnection = struct {
+    handler: Handler = .{ .context = undefined, .admit = admit, .handle = handle },
+    engine: Engine,
+    conn: *Connection,
+    next_stream: i64 = 0,
+    /// What the handler answers with.
+    response: ?[]const u8 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody",
+
+    fn create() !*TestConnection {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(TestConnection);
+        errdefer allocator.destroy(self);
+        const context = c.SSL_CTX_new(c.TLS_method()) orelse return error.OutOfMemory;
+        errdefer c.SSL_CTX_free(context);
+        const conn = try allocator.create(Connection);
+        errdefer allocator.destroy(conn);
+        self.* = .{
+            .engine = .{
+                .allocator = allocator,
+                .options = .{
+                    .allocator = allocator,
+                    .io = std.testing.io,
+                    .bind = "::1",
+                    .port = 0,
+                    .ipv6_only = true,
+                    .certificate_chain_file = "",
+                    .private_key_file = "",
+                    .max_connections = 1,
+                    .max_request_bytes = 4,
+                },
+                .handler = &self.handler,
+                .context = context,
+                .listener = undefined,
+            },
+            .conn = conn,
+        };
+        self.handler.context = self;
+        conn.* = .{
+            .engine = &self.engine,
+            .ssl = c.SSL_new(context) orelse return error.OutOfMemory,
+            .network = 0,
+            .active_ns = 0,
+        };
+        // Opening the server's own streams needs QUIC; the rest is ready.
+        try std.testing.expect(!startH3(conn));
+        return self;
+    }
+
+    fn destroy(self: *TestConnection) void {
+        self.conn.destroy();
+        c.SSL_CTX_free(self.engine.context);
+        std.testing.allocator.destroy(self);
+    }
+
+    fn admit(_: *anyopaque, _: std.Io.net.IpAddress) bool {
+        return true;
+    }
+
+    fn handle(context: *anyopaque, _: std.Io.net.IpAddress, _: []const u8) ?[]u8 {
+        const self: *TestConnection = @ptrCast(@alignCast(context));
+        return std.testing.allocator.dupe(u8, self.response orelse return null) catch null;
+    }
+
+    /// Runs `GET /` with `body` and returns its stream, not yet collected.
+    fn request(self: *TestConnection, body: []const u8) !*Stream {
+        const ssl = c.SSL_new(self.engine.context) orelse return error.OutOfMemory;
+        self.conn.streams.append(std.testing.allocator, .{ .id = self.next_stream, .ssl = ssl }) catch |err| {
+            c.SSL_free(ssl);
+            return err;
+        };
+        self.next_stream += 4;
+        const entry = &self.conn.streams.items[self.conn.streams.items.len - 1];
+        // HEADERS: GET, "/", https and the authority "a", from QPACK's static
+        // table. Then DATA.
+        const headers = [_]u8{ 0x01, 0x08, 0x00, 0x00, 0xd1, 0xc1, 0xd7, 0x50, 0x01, 'a' };
+        var bytes: [64]u8 = undefined;
+        const message = try std.fmt.bufPrint(&bytes, "{s}\x00{c}{s}", .{ headers, @as(u8, @intCast(body.len)), body });
+        try std.testing.expect(ng.nghttp3_conn_read_stream(self.conn.h3, entry.id, message.ptr, message.len, 1) >= 0);
+        entry.flags.read_done = true;
+        try std.testing.expect(entry.flags.request_ready);
+        runRequest(self.conn, entry);
+        return entry;
+    }
+
+    fn expectAnswer(self: *TestConnection, entry: *Stream, status: []const u8) !void {
+        const response = entry.request.?.response;
+        try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 ") and std.mem.startsWith(u8, response[9..], status));
+        try std.testing.expectEqual(response.len, self.engine.buffered_bytes);
+    }
+
+    fn expectFreed(self: *TestConnection, entry: *Stream) !void {
+        entry.flags.write_done = true;
+        collectStreams(self.conn);
+        try std.testing.expectEqual(0, self.conn.streams.items.len);
+        try std.testing.expectEqual(0, self.engine.buffered_bytes);
+    }
+};
+
+test "a request that is too large leaves the count of buffered bytes correct" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    for ([_][]const u8{ "", "12345", "1234" }, [_][]const u8{ "200 OK", "413 ", "200 OK" }) |body, status| {
+        const entry = try t.request(body);
+        try t.expectAnswer(entry, status);
+        try t.expectFreed(entry);
+    }
+}
