@@ -1,4 +1,5 @@
 const std = @import("std");
+const RateLimiter = @import("rate_limit.zig").RateLimiter;
 const types = @import("types.zig");
 
 pub const Target = struct {
@@ -151,7 +152,7 @@ pub const PrefixGate = struct {
         source: types.IpAddress,
         now_seconds: u64,
     ) bool {
-        const key = prefixKey(source);
+        const key = RateLimiter.prefixKey(source);
         const hash = std.hash.Wyhash.hash(self.seed, &key);
         const shard = &self.shards[
             @as(usize, @truncate(hash)) & (prefix_shards - 1)
@@ -296,21 +297,6 @@ pub const Manager = struct {
         return total;
     }
 };
-
-fn prefixKey(source: types.IpAddress) PrefixKey {
-    var key: PrefixKey = @splat(0);
-    switch (source) {
-        .v4 => |bytes| {
-            key[0] = 4;
-            @memcpy(key[1..4], bytes[0..3]);
-        },
-        .v6 => |bytes| {
-            key[0] = 6;
-            @memcpy(key[1..9], bytes[0..8]);
-        },
-    }
-    return key;
-}
 
 test "probe target accepts only publishable observed source and valid identity" {
     const global: types.IpAddress = .{ .v6 = .{

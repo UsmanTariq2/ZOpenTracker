@@ -83,6 +83,9 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Fixed
 
+- IPv4 clients that reach an IPv6 tracker through NAT64 or SIIT
+  (`64:ff9b::/96`, `64:ff9b:1::/48`) no longer share one rate limit. They count by
+  their IPv4 network.
 - Started as root on Linux, the tracker no longer follows a link in the place of
   the database's lock file, `zopentracker.db-lck`. Whoever could write to the
   data folder could make root empty any file that way. It now refuses to start.

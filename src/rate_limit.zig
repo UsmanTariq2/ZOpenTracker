@@ -217,7 +217,7 @@ pub const RateLimiter = struct {
 
     pub fn prefixKey(source: types.IpAddress) Key {
         var key: Key = @splat(0);
-        switch (source) {
+        switch (source.forLimits()) {
             .v4 => |bytes| {
                 key[0] = 4;
                 // Canonical IPv4 /24, matching the IPv6 /64 aggregation
@@ -605,6 +605,28 @@ test "a flooding network leaves its neighbours room in a full table" {
     const site: u64 = 0x2a00_0001_0005 << 16;
     for (0..5200) |_| _ = limiter.allow(v6Network(site), 100);
     for (1..200) |i| try std.testing.expect(limiter.allow(v6Network(site + i), 100));
+}
+
+test "IPv4 clients behind NAT64 are limited like other IPv4 clients" {
+    const Case = struct { [16]u8, types.IpAddress };
+    const well_known = [_]u8{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const local_use = [_]u8{ 0, 0x64, 0xff, 0x9b, 0, 1, 0xff, 0xfe, 0, 0, 0, 0 };
+    for ([_]Case{
+        .{ well_known ++ .{ 198, 51, 100, 7 }, .{ .v4 = .{ 198, 51, 100, 200 } } },
+        .{ local_use ++ .{ 198, 51, 100, 7 }, .{ .v4 = .{ 198, 51, 100, 200 } } },
+    }) |case| {
+        const key = RateLimiter.prefixKey(.{ .v6 = case[0] });
+        try std.testing.expectEqual(RateLimiter.prefixKey(case[1]), key);
+        var other = case[0];
+        other[14] += 1;
+        try std.testing.expect(!std.meta.eql(key, RateLimiter.prefixKey(.{ .v6 = other })));
+        // Only the exact form. Anything near it stays an IPv6 /64.
+        for ([_]usize{ 0, 4, 8, 11 }) |i| {
+            var near = case[0];
+            near[i] ^= 0x20;
+            try std.testing.expectEqual(6, RateLimiter.prefixKey(.{ .v6 = near })[0]);
+        }
+    }
 }
 
 test "small prune budgets eventually reclaim all stale prefixes" {
