@@ -4,6 +4,7 @@
 //! first), both Zig over translate-c'd headers; see
 //! `-Dtls-backend` in build.zig and docs/transport.md.
 const std = @import("std");
+const heap = @import("../heap.zig");
 const c = @import("tls_backend");
 
 /// True when the linked backend is OpenSSL (post-quantum hybrid capable).
@@ -11,6 +12,13 @@ pub const is_openssl = @import("transport_options").tls_openssl;
 
 /// False for Mbed TLS builds made with `-Dtls12=false` (TLS 1.3 only).
 pub const tls12_available = c.tls12_available;
+
+/// Lets Mbed TLS take its memory from the program's own allocator. Call it
+/// before anything else here. OpenSSL keeps using libc, where it is no
+/// problem: only the libc of static musl builds never finds all free memory.
+pub fn useOwnMemory() void {
+    if (comptime !is_openssl) c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free);
+}
 
 var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);
 

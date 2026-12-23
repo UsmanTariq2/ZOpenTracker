@@ -39,7 +39,17 @@ pub const zot_tls_session = struct {
     send: *const fn (?*anyopaque, [*c]const u8, usize) callconv(.c) isize,
 };
 
-const allocator = std.heap.c_allocator;
+var allocator = std.heap.c_allocator;
+
+/// Takes memory from elsewhere than libc. Only before anything else here is
+/// used, as what one allocator gave cannot go back to another.
+pub fn zot_tls_use_memory(own: std.mem.Allocator, calloc: *const Calloc, free: *const Free) void {
+    allocator = own;
+    _ = c.mbedtls_platform_set_calloc_free(calloc, free);
+}
+
+pub const Calloc = fn (usize, usize) callconv(.c) ?*anyopaque;
+pub const Free = fn (?*anyopaque) callconv(.c) void;
 
 // Mbed TLS keeps these pointers, so they need static storage.
 const tracker_ciphersuites = [_]c_int{

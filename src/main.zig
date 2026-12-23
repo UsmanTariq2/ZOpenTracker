@@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) u8 {
     const serving = parsed == .command and parsed.command == .serve;
     configureLogging(init, serving);
     if (!serving) return command(init, parsed, args);
+    zt.tls.useOwnMemory();
     run(init) catch |err| {
         switch (err) {
             error.InvalidDataDirectory => zt.logging.err("tracker-data must be a directory, but something else has that name here. Rename or move it.", .{}),

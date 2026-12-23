@@ -620,6 +620,7 @@ fn addMbedTls(
         \\#include "mbedtls/net_sockets.h"
         \\#include "mbedtls/oid.h"
         \\#include "mbedtls/pk.h"
+        \\#include "mbedtls/platform.h"
         \\#include "mbedtls/ssl.h"
         \\#include "mbedtls/ssl_ciphersuites.h"
         \\#include "mbedtls/version.h"
