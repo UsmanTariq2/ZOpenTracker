@@ -333,7 +333,7 @@ Run the complete examples with `zig build example-host` and
 
 ## Status and limits
 
-- The current version is 0.3.1. Until 1.0, minor versions may contain breaking
+- The current version is 0.3.2. Until 1.0, minor versions may contain breaking
   changes. See the [changelog](CHANGELOG.md).
 - Databases from older SQLite builds are refused and cannot be imported. Start
   with a new data directory.

@@ -26,8 +26,8 @@ extern "C" {
  * these macros differ from build.zig.zon. */
 #define ZT_VERSION_MAJOR 0
 #define ZT_VERSION_MINOR 3
-#define ZT_VERSION_PATCH 1
-#define ZT_VERSION_STRING "0.3.1"
+#define ZT_VERSION_PATCH 2
+#define ZT_VERSION_STRING "0.3.2"
 
 typedef struct zt_host zt_host;
 

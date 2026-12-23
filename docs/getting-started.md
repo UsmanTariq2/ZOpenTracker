@@ -30,20 +30,20 @@ keep its data. On Linux:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf zopentracker-0.3.1-x86_64-linux-musl-standard.tar.gz
+tar xzf zopentracker-0.3.2-x86_64-linux-musl-standard.tar.gz
 mkdir tracker && cd tracker
-../zopentracker-0.3.1-x86_64-linux-musl-standard/bin/zopentracker
+../zopentracker-0.3.2-x86_64-linux-musl-standard/bin/zopentracker
 ```
 
 The check must print `OK` after the file name. On Windows, in PowerShell,
 compare the hash with the line for your file in `SHA256SUMS`:
 
 ```powershell
-Get-FileHash zopentracker-0.3.1-x86_64-windows-gnu-standard.zip -Algorithm SHA256
-Expand-Archive zopentracker-0.3.1-x86_64-windows-gnu-standard.zip -DestinationPath .
+Get-FileHash zopentracker-0.3.2-x86_64-windows-gnu-standard.zip -Algorithm SHA256
+Expand-Archive zopentracker-0.3.2-x86_64-windows-gnu-standard.zip -DestinationPath .
 mkdir tracker
 cd tracker
-..\zopentracker-0.3.1-x86_64-windows-gnu-standard\bin\zopentracker.exe
+..\zopentracker-0.3.2-x86_64-windows-gnu-standard\bin\zopentracker.exe
 ```
 
 The archive also contains an example configuration,
@@ -171,7 +171,7 @@ start of a new installation, with a native Linux build on a machine with at
 least 8 CPUs:
 
 ```text
-•  Starting ZOpenTracker 0.3.1
+•  Starting ZOpenTracker 0.3.2
 •  Configuration loaded from tracker-data/zopentracker.json
 ⚠  Warning  using an ephemeral UDP connection secret; tokens reset on restart
 •  HTTP/3 tracker ready on UDP [::1]:6970 (QUIC, TLS 1.3, groups X25519MLKEM768,X25519,secp256r1,secp384r1, nghttp3 1.19.0)
@@ -196,7 +196,7 @@ JSON, one object per line:
 ```
 
 Builds from an untagged checkout report a longer version, such as
-`0.3.1-dev.N+gHASH`. Builds without HTTP/3 omit its line. The first start also
+`0.3.2-dev.N+gHASH`. Builds without HTTP/3 omit its line. The first start also
 logs that local setup is complete.
 
 The generated configuration opens these listeners:

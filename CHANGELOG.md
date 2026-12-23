@@ -12,8 +12,74 @@ release version.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-23
+
+This release only fixes faults, some of them serious. **Private trackers should
+update soon:** in 0.3.0 and 0.3.1, one member's client can stop accounting
+for everyone until the tracker is restarted, and some clients are credited more
+than they transferred.
+
+| You run | What 0.3.2 fixes for you |
+| --- | --- |
+| A private tracker | Accounting that one client could stop, and upload and download counted more than once. Update soon |
+| A tracker with HTTP, HTTPS or HTTP/3 open to the internet, or remote management | A few clients could keep all others from being served. Update soon |
+| A public tracker with many clients | Peers that had left stayed listed for hours, the tracker became slower over time, and new networks could be refused |
+| A program with the embedded library | The faults above that apply to the parts you use, and a stop request that could be lost |
+
+To update, stop the tracker, replace the program and start it again with the same
+data directory. The configuration and the storage format have not changed, and
+you can go back to 0.3.1 in the same way. [Which file to
+download](https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.3.1) is
+the same as for 0.3.1.
+
+### Before you update
+
+- **Totals are not corrected.** What earlier versions counted more than once stays
+  in the users' totals. Administrators can correct accounts by hand.
+- **Connections per network are limited** while rate limits are on, which is the
+  default. One network (IPv4 /24 or IPv6 /48) can use a quarter of the workers
+  and keep 64 connections open, or `rate_limits.burst` if that is more.
+  Loopback, private and other local addresses and `100.64.0.0/10` are exempt,
+  because a proxy or router there can stand for all clients. A proxy or NAT with
+  a public address counts as one network.
+- **At most 768 TCP connections are open at a time**, even if
+  `network.max_connections` is higher. More wait in the system's queue.
+- **Monitoring:** `GET /admin/v1/health` can now answer `"healthy":false`, and
+  `zopentracker_http_failures_total` also counts malformed requests.
+
+### Security
+
+- Private trackers: an announce that cannot be recorded no longer stops
+  accounting and private announces for everyone. It is left out by itself, and
+  the log and the audit log say so. The log reports damaged data in the database
+  as an error. Stopping the tracker no longer loses the credit of others.
+- Private trackers: what a client transferred is credited and charged once,
+  however often it is reported.
+- HTTP, HTTPS and remote management: slow or numerous connections from one network
+  no longer keep others from being served. Requests and TLS handshakes have a
+  fixed time to arrive. This does not protect against several networks together.
+- HTTP/3: idle connections make way for new ones, and full scrapes no longer add
+  up in memory.
+- When the rate limiter tracks as many networks as it can hold, new ones are still
+  served, with a limit of their own. Before, they were refused.
+- A slow reader of a full scrape no longer delays policy changes and announces.
+- Expired bans and passkeys stop working on time even if one of the periodic
+  evaluations fails.
+- An administrator token that expires no longer counts as the last way in. The
+  last token without expiry cannot be revoked, nor its administrator disabled,
+  and the tracker warns at start if every token expires.
+
 ### Fixed
 
+- Slow clients can no longer delay a stop beyond `shutdown_grace_seconds`.
+- The tracker could fail to exit when it was asked to stop while another process
+  held its database. A start that fails halfway, for example because the system
+  allows no more threads, now also exits with its error.
+- HTTP/3 kept the old certificate after `tls-reload` when the new one had another
+  type of key, for example RSA instead of ECDSA.
+- Embedded library: `zt_host_stop` works before the service has started, and a
+  response that did not fit the buffer, which may hold a new passkey, can be
+  fetched by repeating the call.
 - Clients that vanish without a `stopped` event are now removed about 30 seconds
   after `peer_timeout_seconds`, however many peers, swarms and shards there are.
   Before, large swarms could keep them for hours or days.
@@ -23,9 +89,32 @@ release version.
 - Memory of expired peers can be used by other swarms.
 - The rate limiter drops idle source networks within minutes at any table size,
   instead of checking 128 per second, and now also for remote management.
+- Clients that finished only the files they wanted stay in the swarm. libtorrent,
+  which qBittorrent and Deluge use, reports this as `event=paused` (BEP 21, UDP
+  event 4), which the tracker refused. Any other unknown event now also counts
+  as a regular announce.
+- Startup errors say what to fix: the configuration field and its line, the file,
+  or the address and port. A machine without IPv6 gets a message about that.
+- A relative `udp.connection_secret_file` is found next to the configuration
+  file, like every other path. A file that is only in the working directory still
+  works, with a warning.
+- `GET /admin/v1/health` reports `"healthy":false` when policy cannot be published
+  or accounting cannot write. Before, it always said `true`.
+- `zopentracker_http_failures_total` counts malformed tracker requests, as its
+  description says.
+- A certificate and a key that do not belong together are refused at start and on
+  reload by builds with Mbed TLS too. Before, they were accepted and every TLS
+  connection failed.
+- The private tracker guide leads to a working torrent: it left out the group
+  that every private torrent needs. Other documents no longer promise console
+  pages, a backup command and `.torrent` import that do not exist.
 
 ### Changed
 
+- The log says when private accounting starts to fail and when it recovers.
+- A warning at start tells you if private tracking is in use while
+  `private.enabled` is false, which does not turn it off. It also says if
+  passkeys then travel unencrypted.
 - Clean-up runs on its own thread. Its work follows the number of announces,
   and it holds no lock for long.
 - Swarms with thousands of peers need about 15 percent less memory.
@@ -274,7 +363,8 @@ covers the rest.
 
 - Public BEP 41 UDP announces using the canonical `/announce` URLData.
 
-[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.3.0
 [0.2.0]: https://github.com/UsmanTariq2/ZOpenTracker/compare/88772c3...d9ff63d
