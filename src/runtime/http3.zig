@@ -646,9 +646,18 @@ fn writeStreams(conn: *Connection) bool {
             if (part.len == 0) continue;
             const flags: u64 = if (fin != 0 and index + 1 == parts.len) c.SSL_WRITE_FLAG_CONCLUDE else 0;
             var written: usize = 0;
-            if (c.SSL_write_ex2(entry.ssl, part.base, part.len, flags, &written) != 1) c.ERR_clear_error();
+            if (c.SSL_write_ex2(entry.ssl, part.base, part.len, flags, &written) != 1) {
+                c.ERR_clear_error();
+                // Its client no longer wants the answer, or the connection
+                // is gone: this stream will never take more.
+                if (c.SSL_get_stream_write_state(entry.ssl) != c.SSL_STREAM_STATE_OK) entry.flags.write_done = true;
+            }
             accepted += written;
             if (written < part.len) break;
+        }
+        if (entry.flags.write_done) {
+            ng.nghttp3_conn_shutdown_stream_write(conn.h3, stream_id);
+            continue;
         }
         if (fin != 0 and total == 0) _ = c.SSL_stream_conclude(entry.ssl, 0);
         if (ng.nghttp3_conn_add_write_offset(conn.h3, stream_id, accepted) != 0 or
@@ -1222,4 +1231,173 @@ test "header fields over the limit reset the stream and are freed" {
     const next = try t.request("");
     try t.expectAnswer(next, "200 OK");
     try t.expectFreed(next);
+}
+
+/// A server and one real QUIC client, both driven by the test's thread.
+const LiveTest = struct {
+    const allocator = std.testing.allocator;
+
+    tmp: std.testing.TmpDir,
+    handler: Handler = .{ .context = undefined, .admit = admit, .handle = handle },
+    server: Server,
+    context: *c.SSL_CTX,
+    client: *c.SSL,
+    socket: listener.UdpSocket,
+    /// The length of every answer.
+    answer: usize = 0,
+
+    fn create(idle_timeout_milliseconds: u32) !*LiveTest {
+        const self = try allocator.create(LiveTest);
+        errdefer allocator.destroy(self);
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .server = undefined, .context = undefined, .client = undefined, .socket = undefined };
+        errdefer self.tmp.cleanup();
+        self.handler.context = self;
+        const folder = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+        defer allocator.free(folder);
+        const certificate = try std.fmt.allocPrintSentinel(allocator, "{s}/cert.pem", .{folder}, 0);
+        defer allocator.free(certificate);
+        const key = try std.fmt.allocPrintSentinel(allocator, "{s}/key.pem", .{folder}, 0);
+        defer allocator.free(key);
+        try writeIdentity(certificate, key);
+        var error_buffer: [error_buffer_length]u8 = undefined;
+        self.server = try .create(.{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .bind = "::1",
+            .port = 0,
+            .ipv6_only = true,
+            .certificate_chain_file = certificate,
+            .private_key_file = key,
+            .max_connections = 4,
+            .idle_timeout_milliseconds = idle_timeout_milliseconds,
+            .max_request_bytes = 1024,
+        }, &self.handler, &error_buffer);
+        errdefer self.server.deinit();
+
+        self.context = c.SSL_CTX_new(c.OSSL_QUIC_client_method()) orelse return error.OutOfMemory;
+        errdefer c.SSL_CTX_free(self.context);
+        self.client = c.SSL_new(self.context) orelse return error.OutOfMemory;
+        errdefer c.SSL_free(self.client);
+        const io = std.testing.io;
+        const any = try std.Io.net.IpAddress.parse("::1", 0);
+        self.socket = try listener.bindUdp(io, any, true);
+        errdefer self.socket.close(io);
+        const bio = c.BIO_new_dgram(self.socket.handle.standard.handle, c.BIO_NOCLOSE) orelse return error.OutOfMemory;
+        _ = c.BIO_ctrl(bio, c.BIO_C_SET_NBIO, 1, null);
+        c.SSL_set_bio(self.client, bio, bio);
+        const peer = c.BIO_ADDR_new() orelse return error.OutOfMemory;
+        defer c.BIO_ADDR_free(peer);
+        const loopback: [16]u8 = @bitCast(@as(u128, std.mem.nativeToBig(u128, 1)));
+        const port = try listener.boundPort(.{ .handle = .{ .standard = .{ .handle = self.server.engine.listenerFd().?, .address = undefined } } });
+        try std.testing.expectEqual(1, c.BIO_ADDR_rawmake(peer, c.AF_INET6, &loopback, loopback.len, std.mem.nativeToBig(u16, port)));
+        try std.testing.expectEqual(1, c.SSL_set1_initial_peer_addr(self.client, peer));
+        try std.testing.expectEqual(0, c.SSL_set_alpn_protos(self.client, "\x02h3", 3));
+        _ = c.SSL_set_blocking_mode(self.client, 0);
+        _ = c.SSL_set_default_stream_mode(self.client, c.SSL_DEFAULT_STREAM_MODE_NONE);
+        for (0..1000) |_| {
+            if (c.SSL_connect(self.client) == 1) break;
+            try self.turn();
+        } else return error.HandshakeFailed;
+        // The control stream with empty settings.
+        try self.send(c.SSL_STREAM_FLAG_UNI, "\x00\x04\x00", 0, null);
+        return self;
+    }
+
+    fn destroy(self: *LiveTest) void {
+        c.SSL_free(self.client);
+        c.SSL_CTX_free(self.context);
+        self.socket.close(std.testing.io);
+        self.server.deinit();
+        self.tmp.cleanup();
+        allocator.destroy(self);
+    }
+
+    fn turn(self: *LiveTest) !void {
+        try self.server.poll(2);
+        _ = c.SSL_handle_events(self.client);
+        c.ERR_clear_error();
+    }
+
+    fn send(self: *LiveTest, stream_flags: u64, bytes: []const u8, flags: u64, stream: ?**c.SSL) !void {
+        const opened = c.SSL_new_stream(self.client, stream_flags) orelse return error.NoStream;
+        var written: usize = 0;
+        const sent = c.SSL_write_ex2(opened, bytes.ptr, bytes.len, flags, &written);
+        if (stream) |out| out.* = opened else c.SSL_free(opened);
+        if (sent != 1 or written != bytes.len) return error.WriteFailed;
+    }
+
+    /// Sends `GET /` and reads up to `limit` bytes of the answer.
+    fn get(self: *LiveTest, limit: usize) !*c.SSL {
+        var stream: *c.SSL = undefined;
+        try self.send(0, "\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a", c.SSL_WRITE_FLAG_CONCLUDE, &stream);
+        errdefer c.SSL_free(stream);
+        var total: usize = 0;
+        for (0..5000) |_| {
+            try self.turn();
+            var buffer: [4096]u8 = undefined;
+            var amount: usize = 0;
+            while (total < limit and c.SSL_read_ex(stream, &buffer, buffer.len, &amount) == 1) total += amount;
+            if (total >= limit) return stream;
+        }
+        return error.NoAnswer;
+    }
+
+    fn admit(_: *anyopaque, _: std.Io.net.IpAddress) bool {
+        return true;
+    }
+
+    fn handle(context: *anyopaque, _: std.Io.net.IpAddress, _: []const u8) ?[]u8 {
+        const self: *LiveTest = @ptrCast(@alignCast(context));
+        const head = "HTTP/1.1 200 OK\r\n\r\n";
+        const answer = allocator.alloc(u8, head.len + self.answer) catch return null;
+        @memcpy(answer[0..head.len], head);
+        @memset(answer[head.len..], 'a');
+        return answer;
+    }
+
+    fn writeIdentity(certificate_path: [:0]const u8, key_path: [:0]const u8) !void {
+        const key = c.EVP_PKEY_Q_keygen(null, null, "EC", "P-256") orelse return error.NoKey;
+        defer c.EVP_PKEY_free(key);
+        const certificate = c.X509_new() orelse return error.OutOfMemory;
+        defer c.X509_free(certificate);
+        const name = c.X509_NAME_new() orelse return error.OutOfMemory;
+        defer c.X509_NAME_free(name);
+        _ = c.X509_NAME_add_entry_by_txt(name, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0);
+        _ = c.X509_set_version(certificate, 2);
+        _ = c.X509_set_subject_name(certificate, name);
+        _ = c.X509_set_issuer_name(certificate, name);
+        _ = c.X509_gmtime_adj(c.X509_getm_notBefore(certificate), 0);
+        _ = c.X509_gmtime_adj(c.X509_getm_notAfter(certificate), 3600);
+        _ = c.X509_set_pubkey(certificate, key);
+        if (c.X509_sign(certificate, key, c.EVP_sha256()) == 0) return error.NotSigned;
+        const files = [_][:0]const u8{ certificate_path, key_path };
+        for (files, 0..) |path, index| {
+            const file = c.BIO_new_file(path, "w") orelse return error.NotWritten;
+            defer _ = c.BIO_free(file);
+            const written = if (index == 0)
+                c.PEM_write_bio_X509(file, certificate)
+            else
+                c.PEM_write_bio_PrivateKey(file, key, null, null, 0, null, null);
+            if (written != 1) return error.NotWritten;
+        }
+    }
+};
+
+test "a cancelled answer is dropped at once" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(30_000);
+    defer t.destroy();
+    t.answer = 4 * 1024 * 1024;
+    const stream = try t.get(100_000);
+    try std.testing.expect(t.server.bufferedBytes() > t.answer);
+    // Freeing a stream before its end tells the server to stop.
+    c.SSL_free(stream);
+    for (0..500) |_| {
+        try t.turn();
+        if (t.server.bufferedBytes() == 0) break;
+    } else return error.AnswerKept;
+    // The connection goes on.
+    t.answer = 1000;
+    c.SSL_free(try t.get(1000));
+    try std.testing.expectEqual(1, t.server.stats().connections_accepted);
 }
