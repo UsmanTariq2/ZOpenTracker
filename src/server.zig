@@ -450,7 +450,10 @@ pub const Server = struct {
         self.dropQueued(&self.handshake_queue, destroyConnection);
         self.dropQueued(&self.management_handshake_queue, destroyManagementConnection);
         if (self.accounting) |pipeline| {
-            pipeline.requestStop();
+            // Credit is worth most of the time, and some even after slow clients.
+            const grace = @as(i64, self.config.network.shutdown_grace_seconds) * 1000;
+            const left = drain_deadline.toMilliseconds() - std.Io.Clock.awake.now(self.io).toMilliseconds() - @divTrunc(grace, 10);
+            pipeline.requestStopWithin(std.math.lossyCast(u32, @max(left, 2000)));
             try self.accounting_tasks.await(self.io);
             if (pipeline.state() == .failed)
                 return error.AccountingDrainFailed;
