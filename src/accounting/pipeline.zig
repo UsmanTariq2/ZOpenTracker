@@ -1313,25 +1313,59 @@ test "at a stop, a file that cannot be written does not cost the others anything
         try tx.commit();
     }
     try storage.split.run(io, allocator, path, .{});
-    var pipeline = try Pipeline.init(io, allocator, path, .{ .database_busy_timeout_milliseconds = 10 });
+    var pipeline = try Pipeline.init(io, allocator, path, .{
+        .database_busy_timeout_milliseconds = 10,
+        // Every announce is a full batch.
+        .pending_limit = 1,
+    });
     defer pipeline.deinit();
-    for (1..storage.partitions.count + 1) |user| {
-        var place = (try pipeline.reserve(user)).?;
-        var item = fixture(place.observation_id);
-        item.principal_id = user;
-        place.publish(item);
-    }
+    const Announce = struct {
+        fn publish(to: *Pipeline, user: u64, client: u8) !void {
+            var place = (try to.reserve(user)).?;
+            var item = fixture(place.observation_id);
+            item.principal_id = user;
+            item.session_tag = @splat(client);
+            item.peer_fingerprint = @splat(client);
+            place.publish(item);
+        }
+    };
+    // Another thread is still busy with file 40 when the one of file 5 gives up.
+    const slow = &pipeline.shards[40];
+    slow.store.busy_timeout.?.milliseconds = 60_000;
+    var tasks: std.Io.Group = .init;
     {
         var held = try pipeline.partitions.files[5].write();
         defer held.deinit();
-        pipeline.requestStop();
-        try pipeline.run();
+        {
+            var busy = try pipeline.partitions.files[40].write();
+            defer busy.deinit();
+            for (1..storage.partitions.count + 1) |user| {
+                if (user != 5) try Announce.publish(&pipeline, user, 1);
+            }
+            try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+            while (slow.phase.load(.acquire) != .writing) try io.sleep(.fromMilliseconds(1), .awake);
+            // Waits behind the batch that is being written.
+            try Announce.publish(&pipeline, 40, 2);
+            try Announce.publish(&pipeline, 5, 1);
+            pipeline.requestStop();
+            // With fewer than four processors, one thread does all, and does not give
+            // up before file 40 is free.
+            for (0..5000) |_| {
+                if (pipeline.gave_up.load(.acquire)) break;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+        try tasks.await(io);
     }
     try std.testing.expectEqual(State.failed, pipeline.state());
     for (pipeline.partitions.files, 0..) |*file, number| {
         var tx = try file.read();
         defer tx.deinit();
-        try std.testing.expectEqual(@as(usize, if (number == 5) 0 else 1), try model.Clients.count(&tx));
+        try std.testing.expectEqual(@as(usize, switch (number) {
+            5 => 0,
+            40 => 2,
+            else => 1,
+        }), try model.Clients.count(&tx));
     }
 }
 
