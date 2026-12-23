@@ -98,7 +98,20 @@ None of the names may be taken.
 
 ## What it is good for
 
-On one drive a split buys little. In a prototype with 8 files it was about three
-times as fast at 100,000 sessions, twice at 500,000, and no faster at 2 million, where
-the drive is the limit. Its other use is that a long commit in one file blocks nobody
-who works with another.
+More announces than one file can save. Median of five runs with the range, in announces
+per second. Every session announces once per batch, so no two announces share a write,
+and every commit is synced (`zopentracker-accounting-pipeline-bench`, with `--split`,
+ReleaseSafe, Ryzen 7 9700X, WD Blue SN5000 NVMe drive, btrfs with zstd compression,
+2026-12-24). Other programs used the computer at the same time, which slowed some runs:
+
+| Sessions | One file | Split |
+| ---: | ---: | ---: |
+| 100,000 | 393,000 (364,000 – 433,000) | 1,018,000 (610,000 – 1,113,000) |
+| 500,000 | 206,000 (143,000 – 287,000) | 1,254,000 (740,000 – 1,401,000) |
+| 2,000,000 | 104,000 (80,000 – 124,000) | 554,000 (268,000 – 601,000) |
+
+- Four files are written at a time, and each commit changes pages of a small file.
+- The files together may hold back twice as many announces as one file.
+- Few sites need this. With 2 million sessions and one announce every 30 minutes, a
+  tracker gets 1,111 announces per second.
+- A long commit in one file blocks nobody who works with another.
