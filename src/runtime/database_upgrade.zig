@@ -70,6 +70,7 @@ fn explain(path: []const u8, err: anyerror) void {
             const free = space.free orelse 0;
             log.err("This version must convert the database {s}, and the new file needs up to {Bi:.1} in the same folder. Only {Bi:.1} are free. Free another {Bi:.1} and start again. Nothing was changed.", .{ path, space.needed, free, space.needed -| free });
         },
+        error.UpgradeDriveFull => log.err("The drive became full while the database {s} was converted. The unfinished new file was deleted, and the old one was not changed. Free some space and start again.", .{path}),
         error.Busy => log.err("This version must convert the database {s}, but another program has it open. If an older tracker still runs, stop it and start again. Nothing was changed.", .{path}),
         error.UpgradeKeptFileExists => log.err("This version must convert the database {s} and keep the old one as {s}{s}, but that file exists already. It is never replaced. Move it to another folder, or delete it if you do not need it, and start again.", .{ path, path, upgrade.kept_suffix }),
         error.UpgradeFileInTheWay => log.err("This version must convert the database {s} and needs the name {s}{s} for the new file, but another database has it. Move that one away and start again. Nothing was changed.", .{ path, path, upgrade.unfinished_suffix }),

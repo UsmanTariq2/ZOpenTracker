@@ -85,6 +85,7 @@ pub threadlocal var last_space: Space = .{ .needed = 0, .free = null };
 ///
 /// error.Busy: another program uses the old file.
 /// error.NoSpaceForUpgrade: see `last_space`. Nothing was changed.
+/// error.UpgradeDriveFull: something else took the space meanwhile.
 /// error.UpgradeKeptFileExists: an old file is already in the way.
 /// error.UpgradeFileInTheWay: a database that no upgrade made has the name of
 /// the new file.
@@ -144,7 +145,11 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener:
                 remove(io, names.new) catch {};
                 remove(io, names.new_lock) catch {};
             }
-            const damage = try build(io, allocator, &source, names, state, work, listener, null);
+            const damage = build(io, allocator, &source, names, state, work, listener, null) catch |err| {
+                // libmdbx calls this an input/output error at times.
+                const free = freeSpace(arena.allocator(), std.fs.path.dirname(names.database) orelse ".");
+                return if (err == error.StorageFailure and free != null and free.? < 8 << 20) error.UpgradeDriveFull else err;
+            };
             finish.left_out = damage.left_out;
             finish.restored = damage.restored;
         }
