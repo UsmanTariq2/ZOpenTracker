@@ -55,6 +55,12 @@ the batch. The main file stores the number of the last batch of each partition w
 them. A batch that is tried again is thus recognised in both files. A crash between the
 two loses the evidence of that batch, never credit.
 
+**At a stop**, the accounts of all files come first and evidence second. If something
+is locked or cannot be written, the tracker tries again until 90 % of
+`network.shutdown_grace_seconds` is over, and for at least two seconds. A partition
+that fails until then loses its own last announces and costs the others nothing. A
+main file that fails until then costs only evidence. The log says how much was lost.
+
 ## Changes by administrators
 
 A change to the accounts of a user is two transactions:

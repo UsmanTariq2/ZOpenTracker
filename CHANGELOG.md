@@ -120,6 +120,9 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 
 ### Fixed
 
+- A stop could lose the last private announces when another program, such as a
+  backup tool, kept the database locked for more than about two seconds. The tracker
+  now tries for most of `shutdown_grace_seconds`, and says how many were lost.
 - A client that cancels a full scrape over HTTP/3 no longer keeps others from
   getting one.
 - An HTTP/3 request that is refused for its headers is dropped at once, not

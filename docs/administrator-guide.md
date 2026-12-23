@@ -88,7 +88,7 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 | `max_connections` | `50000` | Bounded simultaneous tracker TCP connections |
 | `header_timeout_seconds` | `10` | Complete-request-header deadline |
 | `write_timeout_seconds` | `10` | Response write deadline |
-| `shutdown_grace_seconds` | `20` | Maximum graceful drain interval |
+| `shutdown_grace_seconds` | `20` | Maximum graceful drain interval. Private accounting that cannot be saved at a stop is tried again for 90 % of it |
 
 Each connection occupies a worker while its request arrives. With rate limits
 on, one network (IPv4 `/24` or IPv6 `/48`) may occupy a quarter of the workers,
@@ -1013,8 +1013,9 @@ an explicit architectural decision.
 2. Confirm configured ports are free.
 3. Confirm the bind address exists and dual-stack uses `::`.
 4. Check filesystem access to `tracker-data/`, the history key, and TLS key.
-5. If a file such as `zopentracker.db.p05` is named: the database is split and needs
-   all of its files. Put it back, or restore all of them from one backup.
+5. If a file such as `zopentracker.db.p05` is named as missing, older or newer: the
+   database is split and needs all of its files. Put it back, or restore all of them
+   from one backup.
 
 ### HTTPS tracker fails but UDP works
 
