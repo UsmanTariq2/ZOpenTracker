@@ -172,7 +172,7 @@ pub fn serveWith(
             null;
     defer if (accounting_pipeline) |*pipeline| pipeline.deinit();
     if (accounting_pipeline != null and config.accounting.commit_interval_milliseconds < 1000)
-        log.info("private accounting is saved every {d} ms. Setting accounting.commit_interval_milliseconds to 5000 makes the drive write far less and lets the tracker account for many more announces; a crash or power cut then loses up to 5 seconds of traffic instead", .{config.accounting.commit_interval_milliseconds});
+        log.info("Private accounting is saved every {d} ms. With accounting.commit_interval_milliseconds at 5000 the drive writes far less, and the tracker can account for many more announces. A crash or power cut then loses up to 5 seconds.", .{config.accounting.commit_interval_milliseconds});
     const announce_worker_count = config.announceWorkerCount();
     if (config.reachability.enabled)
         config.reachability.workers = @intCast(@min(

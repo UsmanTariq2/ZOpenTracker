@@ -253,9 +253,9 @@ only while the table is full.
 |---|---:|---|
 | `enabled` | `true` | Durable private accounting pipeline |
 | `history_key_file` | `accounting-history.key` | Protected stable history key |
-| `queue_capacity` | `4096` | Power-of-two observation capacity |
+| `queue_capacity` | `16384` | Announces that can wait in each of a few shared queues, a power of two |
 | `maximum_batch` | `4096` | Maximum reduction batch per store transaction |
-| `commit_interval_milliseconds` | `100` | Maximum normal batching delay |
+| `commit_interval_milliseconds` | `5000` | How often announces are saved, up to 300000. A crash or power cut loses that much. Stops and completions are saved within about a second |
 | `database_busy_timeout_milliseconds` | `100` | Longest wait for the store's writer slot before a batch fails |
 | `seed_grace_seconds` | `120` | Grace used for seed-presence evaluation |
 | `wal_checkpoint_bytes` | `67108864` | Unsynced-bytes trigger for a durable sync (legacy name) |
@@ -534,7 +534,23 @@ Use:
 GET /admin/v1/accounting/reconcile
 ```
 
-to check derived accounting consistency without changing data.
+to compare each user's totals with the sum over the torrents. It changes nothing.
+An error that is in both numbers cannot be found.
+
+**What is decided when.** Announces are saved every few seconds
+(`accounting.commit_interval_milliseconds`), and every rule looks at what is saved:
+
+- A ratio restriction, and the end of one, can come later by up to that interval.
+- Whether an obligation is met or missed is decided for the time up to which
+  announces are saved. A client that seeds until its deadline is not marked early.
+- Points for seeding time come after about one announce interval, and then up to
+  30 minutes later. They are calculated for half hours, so that a late announce
+  can still count. The bonus history has one entry per user and day for them.
+
+**What is deleted.** The record of a client goes 30 days after its last announce,
+but never while it has an open or missed obligation. If it returns later, it starts
+from its new counters. This time is fixed. Totals, completions, adjustments and
+held credits are never deleted.
 
 ## 10. Access and abuse policy
 
@@ -743,10 +759,30 @@ error.
 1. Make a backup as above with the version that is still installed, and copy the
    other files.
 2. Replace the program, and run `zopentracker check` with the new one, as the
-   user that runs the tracker.
+   user that runs the tracker. If the database must be converted, it says how much
+   free space that needs and whether there is enough.
 3. Start it. It validates the settings and the database before opening
    listeners. If something is wrong, it says so and leaves the data untouched.
 4. Verify health, readiness, status, and a test announce.
+
+**From 0.3 to 0.4** the first start converts the database before it opens any
+port. 2 million rows of history took about 10 seconds on an NVMe drive. The log
+shows the progress and the time left every 5 seconds.
+
+- The new file is built beside the old one as `zopentracker.db.upgrade`. It is
+  usually much smaller. The space is checked first: if there is too little, the
+  tracker says how much is missing and changes nothing.
+- The old file is never changed. When the new one is complete and all totals
+  match, the old one is renamed to `zopentracker.db.format1`. Delete it yourself
+  when you are sure that you will not go back.
+- You can stop or kill it at any time. The next start begins again, or finishes.
+- If there is already a `zopentracker.db.format1`, the tracker does not start and
+  asks you to move it, because it never replaces that file.
+- Records that are damaged are left out, and damaged totals are worked out again
+  from the history. The log says how many. If the file itself or an account is
+  damaged, nothing is converted: restore your backup.
+- Clients that are seeding lose the seeding time between their last announce
+  before the stop and the first one after it, as at every restart.
 
 ### When no administrator can sign in
 
@@ -775,17 +811,45 @@ open, it refuses to work.
 
 ### Going back to 0.3.1 or 0.3.2
 
-The storage format is the same, so the older program can use the same
-`tracker-data/`. It refuses settings it does not know. Stop the tracker, then
-remove these from `zopentracker.json`:
+Older versions cannot read the new database and refuse to start with it. You can
+only go back to the file as it was before the upgrade. **This loses everything
+that happened since:**
 
-- the whole `local_network` block, which `ZOPENTRACKER_SETUP=lan` also writes;
-- `auto_reload`, in `tracker_tcp.tls` and in `management.tls`.
+- credit, seeding time, completions, obligations and points;
+- new users, passkeys, groups, torrents and administrators, and every change to
+  them. A passkey that was replaced since then works again, and the new one does
+  not;
+- bans, and also their removal, client rules, policies and adjustments;
+- the audit log since then.
+
+Clients that are still running report totals since their start, so most of their
+traffic since the upgrade is counted at their next announce. That of clients
+that were stopped meanwhile is lost.
+
+1. Stop the tracker.
+2. Keep the new database under another name and put the old one back:
+
+   ```sh
+   cd /var/lib/zopentracker/tracker-data
+   mv zopentracker.db zopentracker.db.new
+   rm -f zopentracker.db-lck
+   mv zopentracker.db.format1 zopentracker.db
+   ```
+3. Older versions refuse settings they do not know. Remove these from
+   `zopentracker.json`:
+   - the whole `local_network` block, which `ZOPENTRACKER_SETUP=lan` also writes;
+   - `auto_reload`, in `tracker_tcp.tls` and in `management.tls`;
+   - `maximum_size_gib` in `data`.
+
+   A `commit_interval_milliseconds` above 5000 must be lowered to 5000.
+4. Start the older version.
+
+If you update again later, the old database is converted anew. What is in
+`zopentracker.db.new` cannot be merged with it.
 
 Older versions do not accept passkeys of 32 characters. Users whose passkeys
-were [imported](#moving-users-from-another-tracker) cannot announce until they
-get a new announce URL, or until you update again: the passkeys stay in the
-database. Older versions also do not notice renewed certificates by themselves,
+were [imported](#moving-users-from-another-tracker) need a new announce URL there.
+Older versions also do not notice renewed certificates by themselves,
 and SIGHUP stops them.
 
 ## 13. Graceful shutdown and service supervision
