@@ -1519,13 +1519,12 @@ pub const Server = struct {
         self: *Server,
         address: std.Io.net.IpAddress,
         ipv6_only: bool,
-        reuse_port: bool,
     ) !listener.UdpSocket {
         const budget: u64 = if (comptime @import("builtin").os.tag == .linux)
             listener.udp_bind_retry_milliseconds
         else
             0;
-        const bound = listener.bindUdpRetry(self.io, address, ipv6_only, reuse_port, budget) catch |err| {
+        const bound = listener.bindUdpRetry(self.io, address, ipv6_only, budget) catch |err| {
             return err;
         };
         if (bound.waited_milliseconds >= 5)
@@ -1551,12 +1550,10 @@ pub const Server = struct {
         }
         if (plan.sockets > 1 and listener.udp_reuse_port_supported) {
             try sockets.ensureTotalCapacity(self.allocator, plan.sockets);
-            for (0..plan.sockets) |index| {
-                const bound = if (index == 0)
-                    self.bindFirstUdpSocket(address, ipv6_only, true)
-                else
-                    listener.bindUdpReusePort(self.io, address, ipv6_only);
-                const socket = bound catch |err| {
+            // Alone first: a group would share the port with another tracker.
+            (try self.bindFirstUdpSocket(address, ipv6_only)).close(self.io);
+            for (0..plan.sockets) |_| {
+                const socket = listener.bindUdpReusePort(self.io, address, ipv6_only) catch |err| {
                     if (self.config.udp.socket_mode == .reuseport or sockets.items.len == 0) return err;
                     log.warn("The system refused more than one UDP socket ({s}). The workers share one; the tracker works normally.", .{@errorName(err)});
                     for (sockets.items) |open_socket| open_socket.close(self.io);
@@ -1568,7 +1565,7 @@ pub const Server = struct {
         }
         if (sockets.items.len == 0) {
             plan.sockets = 1;
-            try sockets.append(self.allocator, try self.bindFirstUdpSocket(address, ipv6_only, false));
+            try sockets.append(self.allocator, try self.bindFirstUdpSocket(address, ipv6_only));
         }
         for (sockets.items, 0..) |*socket, index| {
             try socket.setBufferSizes(

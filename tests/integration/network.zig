@@ -422,6 +422,16 @@ test "hundreds of workers share the ports" {
     const metrics = try f.api().get("metrics");
     const announces = t.metric(metrics, "zopentracker_udp_announces_total") orelse 0;
     try t.check(announces == 200, "{d} of 200 UDP announces were counted", .{announces});
+    // Although many sockets share it, the UDP port is not free for another tracker.
+    const ports = try h.freePorts(2);
+    h.setJson(&config, "network.tracker_tcp_port", ports[0]);
+    h.setJson(&config, "admin.port", ports[1]);
+    h.setJson(&config, "data.database_file", h.path("second.db"));
+    h.setJson(&config, "accounting.history_key_file", h.path("second.key"));
+    try h.writeJsonValue(h.path("second.json"), config);
+    const second = try h.startTracker("second", h.path("second.json"));
+    const term = second.waitFor(5000) orelse return t.fail("two trackers share a UDP port", .{});
+    try t.check(!term.success() and t.contains(second.log(), "UDP"), "the second tracker did not report the UDP port", .{});
     try t.stopGraceful(f.api(), p);
     // Workers may serve before the last one has started and the log says so.
     if (t.is_linux and h.udpOverride(.socket_mode) == null)

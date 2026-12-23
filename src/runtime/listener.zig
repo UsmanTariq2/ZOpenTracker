@@ -720,15 +720,11 @@ pub fn bindUdpRetry(
     io: std.Io,
     address: std.Io.net.IpAddress,
     ipv6_only: bool,
-    reuse_port: bool,
     budget_milliseconds: u64,
 ) !UdpBind {
     const started = std.Io.Clock.awake.now(io).nanoseconds;
     while (true) {
-        const result = if (reuse_port)
-            bindUdpReusePort(io, address, ipv6_only)
-        else
-            bindUdp(io, address, ipv6_only);
+        const result = bindUdp(io, address, ipv6_only);
         const waited: u64 = @intCast(@divTrunc(
             std.Io.Clock.awake.now(io).nanoseconds - started,
             std.time.ns_per_ms,
@@ -1507,12 +1503,10 @@ test "UDP bind retry waits for a released port but not for a held one" {
     const io = std.testing.io;
     const holder = try bindUdp(io, .{ .ip6 = .loopback(0) }, true);
     const address: std.Io.net.IpAddress = .{ .ip6 = .loopback(try boundPort(holder.raw())) };
-    // Held throughout: refused once the budget is spent, in both modes.
-    for ([_]bool{ false, true }) |reuse_port| {
-        const started = std.Io.Clock.awake.now(io).nanoseconds;
-        try std.testing.expectError(error.AddressInUse, bindUdpRetry(io, address, true, reuse_port, 30));
-        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - started >= 30 * std.time.ns_per_ms);
-    }
+    // Held throughout: refused once the budget is spent.
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.AddressInUse, bindUdpRetry(io, address, true, 30));
+    try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - started >= 30 * std.time.ns_per_ms);
     const Release = struct {
         fn run(socket: UdpSocket, socket_io: std.Io) void {
             socket_io.sleep(.fromMilliseconds(40), .awake) catch {};
@@ -1521,7 +1515,7 @@ test "UDP bind retry waits for a released port but not for a held one" {
     };
     const thread = try std.Thread.spawn(.{}, Release.run, .{ holder, io });
     defer thread.join();
-    const bound = try bindUdpRetry(io, address, true, false, 5000);
+    const bound = try bindUdpRetry(io, address, true, 5000);
     defer bound.socket.close(io);
     try std.testing.expect(bound.waited_milliseconds >= 20);
 }
