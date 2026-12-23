@@ -533,7 +533,7 @@ fn addTls(
     }
 }
 
-/// System OpenSSL (3.5+, dynamically linked) behind the same zot_tls_* shim
+/// System OpenSSL (4.0+, dynamically linked) behind the same zot_tls_* shim
 /// API as Mbed TLS. Gives TCP TLS the X25519MLKEM768 hybrid group.
 fn addOpenSslTls(
     b: *std.Build,
