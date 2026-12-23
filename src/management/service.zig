@@ -2910,6 +2910,11 @@ pub const Service = struct {
         const stores = self.recordStores();
         var result: ObligationEvaluation = .{ .examined = 0, .transitions = 0 };
         for (0..stores.len) |_| {
+            // A file that is busy or damaged does not hold up the others.
+            errdefer if (stores.len > 1) {
+                self.obligation_scan_cursor = .{};
+                self.obligation_scan_file = (self.obligation_scan_file + 1) % stores.len;
+            };
             try self.evaluateObligationsIn(&stores[self.obligation_scan_file], maximum_snatches - result.examined, now, &result);
             // The place where it goes on is the beginning again after the end.
             if (!std.meta.eql(self.obligation_scan_cursor, ObligationCursor{})) break;
@@ -2967,6 +2972,8 @@ pub const Service = struct {
         var result: accounting_bonus.Settlement = .{};
         for (0..stores.len) |_| {
             const store = &stores[self.bonus_scan_file];
+            // A file that is busy or damaged does not hold up the others.
+            errdefer self.bonus_scan_file = (self.bonus_scan_file + 1) % stores.len;
             const due = due: {
                 var tx = try store.read();
                 defer tx.deinit();
@@ -7391,10 +7398,36 @@ test "a split site is managed like any other" {
         try std.testing.expectEqual(0, expected);
     }
 
-    // All deadlines are over, except where it was waived.
-    var missed: usize = 0;
-    for (0..64) |_| missed += (try service.evaluateSeedObligations(16, 300)).transitions;
-    try std.testing.expectEqual(users - 1, missed);
+    // All deadlines are over, except where it was waived. One file is busy at
+    // first, which stops only that one.
+    const missed = struct {
+        fn f(files: *partitions.Set) !usize {
+            var total: usize = 0;
+            for (files.files) |*file| {
+                var tx = try file.read();
+                defer tx.deinit();
+                for (try model.Snatches.collect(&tx, .{})) |row| total += @intFromBool(row.obligation_state == .missed);
+            }
+            return total;
+        }
+    }.f;
+    {
+        var busy = try set.files[3].write();
+        defer busy.deinit();
+        service.background_write_timeout_milliseconds = 1;
+        var failures: usize = 0;
+        for (0..200) |_| {
+            if (service.evaluateSeedObligations(16, 300)) |_| {} else |err| {
+                try std.testing.expectEqual(error.DatabaseBusy, err);
+                failures += 1;
+            }
+        }
+        try std.testing.expect(failures != 0);
+        // Users 3, 67 and 131 are in that file.
+        try std.testing.expectEqual(users - 1 - 3, try missed(&set));
+    }
+    for (0..64) |_| _ = try service.evaluateSeedObligations(16, 300);
+    try std.testing.expectEqual(users - 1, try missed(&set));
     var restricted: usize = 0;
     var ratio = try service.setRatioPolicy(principal, "ratio", @splat(5), null, 0, 0, 0, 0, 1000, true, 300);
     defer ratio.deinit();
