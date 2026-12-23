@@ -245,7 +245,7 @@ const Connection = struct {
                 return false;
             }
         }
-        return now - self.busy_ns >= @as(u64, self.engine.options.idle_timeout_milliseconds) * std.time.ns_per_ms;
+        return now - @max(self.busy_ns, self.active_ns) >= @as(u64, self.engine.options.idle_timeout_milliseconds) * std.time.ns_per_ms;
     }
 
     fn beginClose(self: *Connection, code: u64, reason: [*:0]const u8) void {
@@ -734,9 +734,9 @@ fn processConnection(conn: *Connection) void {
             conn.dead = true;
         return;
     }
-    if (conn.idleTooLong()) return conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
     if (conn.h3 == null) {
         if (c.SSL_is_init_finished(conn.ssl) != 1) {
+            if (conn.idleTooLong()) return conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
             _ = c.SSL_handle_events(conn.ssl);
             c.ERR_clear_error();
             return;
@@ -754,6 +754,8 @@ fn processConnection(conn: *Connection) void {
     }
     if (!writeStreams(conn)) return;
     collectStreams(conn);
+    // Last, so that a request that has arrived counts.
+    if (conn.idleTooLong()) conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
 }
 
 const Engine = struct {
@@ -1268,6 +1270,9 @@ test "header fields over the limit reset the stream and are freed" {
     try t.expectFreed(next);
 }
 
+/// HEADERS with `GET /` for the authority "a".
+const get_request = "\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a";
+
 /// A server and one real QUIC client, both driven by the test's thread.
 const LiveTest = struct {
     const allocator = std.testing.allocator;
@@ -1364,7 +1369,7 @@ const LiveTest = struct {
     /// Sends `GET /` and reads up to `limit` bytes of the answer.
     fn get(self: *LiveTest, limit: usize) !*c.SSL {
         var stream: *c.SSL = undefined;
-        try self.send(0, "\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a", c.SSL_WRITE_FLAG_CONCLUDE, &stream);
+        try self.send(0, get_request, c.SSL_WRITE_FLAG_CONCLUDE, &stream);
         errdefer c.SSL_free(stream);
         var total: usize = 0;
         for (0..5000) |_| {
@@ -1478,4 +1483,18 @@ test "a refused request is dropped before its client has sent it all" {
     // The client was told to stop: its OpenSSL has reset its side by itself.
     try std.testing.expectEqual(c.SSL_STREAM_STATE_RESET_LOCAL, c.SSL_get_stream_write_state(stream));
     c.SSL_free(try t.get(1));
+}
+
+test "small requests keep a connection from being idle" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(300);
+    defer t.destroy();
+    t.answer = 100;
+    const started = monotonicNanoseconds();
+    while (monotonicNanoseconds() - started < 900 * std.time.ns_per_ms) {
+        c.SSL_free(try t.get(100));
+        const pause = monotonicNanoseconds();
+        while (monotonicNanoseconds() - pause < 50 * std.time.ns_per_ms) try t.turn();
+    }
+    try std.testing.expectEqual(1, t.server.stats().active_connections);
 }
