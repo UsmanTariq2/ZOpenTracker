@@ -108,39 +108,46 @@ Binary size, stripped, `-Doptimize=small -Dtls-backend=mbedtls
 | aarch64-linux | 1,730,096 | 1,323,840 | 406,256 (23.5%) |
 | x86_64-windows | 2,241,024 | 1,854,464 | 386,560 (17.2%) |
 
-Accounting throughput, `zig build bench-accounting` (ReleaseFast, a durable
-commit per batch of up to 4,096 announces). Ryzen 7 9700X, WD Blue SN5000 NVMe
-drive, btrfs with zstd compression, 2026-12-22, lowest and highest of three
-alternating runs. Other work used the drive at the same time, so compare within
-a row:
+Accounting throughput, `zig build bench-accounting` (ReleaseFast). Every session
+announces once per commit, so no two announces share a write, and every commit is
+synced. Ryzen 7 9700X, WD Blue SN5000 NVMe drive, btrfs with zstd compression,
+2026-12-22 and 23. Other work used the drive at the same time. Where there is a
+range, it is the lowest and highest of several runs:
 
-| Workload | 0.3.1, updates/s | Now, updates/s | File, 0.3.1 | File, now |
-| --- | ---: | ---: | ---: | ---: |
-| 100,000 sessions, 5,000 users, 10,000 torrents | 9,100 – 10,300 | 14,000 – 17,300 | 480 MiB | 304 MiB |
-| The same with a bonus policy on | 7,300 – 10,100 | 8,800 – 12,700 | 480 MiB | 400 MiB |
-| 500,000 sessions, 25,000 users, 50,000 torrents | 4,000 – 4,800 | 4,900 – 5,000 | 1,200 MiB | 1,056 MiB |
-| Best case: 1,024 sessions, one user, one torrent | 88,000 – 130,000 | 110,000 – 217,000 | 48 MiB | 16 MiB |
+| Workload | 0.3.1, announces/s | Now, announces/s |
+| --- | ---: | ---: |
+| 100,000 sessions, 5,000 users, 10,000 torrents | 9,100 – 10,300 | 309,000 – 338,000 |
+| The same with a bonus policy on | 7,300 – 10,100 | 256,000 – 262,000 |
+| 500,000 sessions, 25,000 users, 50,000 torrents | 4,000 – 4,800 | 298,000 |
+| 2,000,000 sessions | Not measured | 78,000 |
 
-- The best case rewrites the same few pages. It shows the cost of the code, not
-  the speed of a tracker. Earlier versions of this page gave only that workload,
-  as 173,000 – 175,500 updates/s.
-- The rate falls as the database grows, because each announce changes several
-  pages in different places.
-- With memory limited to 600 MB and a 2.4 GB file, the rate fell to between 360
-  and 1,900 updates/s.
+- These are upper limits. With 2 million sessions and one announce every 30 minutes,
+  a tracker gets 1,111 announces per second.
 - The benchmark covers the queue, reducer, database writes and the final drain.
   It excludes networking and TLS.
 
-When libmdbx replaced SQLite 3.55, SQLite managed 37,039 – 37,136 updates/s in
-the best case, against 173,108 – 175,522 with libmdbx.
+**Memory.** Sessions that announce every 30 minutes, for 40 seconds, with the
+memory of the process limited (Linux cgroup, no swap) once all sessions exist. The
+last column is the median time of a commit, as the upper bound of its bucket:
+
+| Sessions | Announces/s | Limit | File | Result | Commit |
+| ---: | ---: | ---: | ---: | --- | ---: |
+| 1,000,000 | 556 | None | 687 MB | Keeps up | 0.26 s |
+| 1,000,000 | 556 | 800 MB | 687 MB | Keeps up | 0.26 s |
+| 1,000,000 | 556 | 400 MB | 687 MB | Keeps up | 0.26 s |
+| 1,000,000 | 556 | 250 MB | 687 MB | Killed by the system | |
+| 1,000,000 | 2,800 | 400 MB | 687 MB | Killed by the system | |
+| 2,000,000 | 1,111 | None | 1,526 MB | Keeps up | 0.52 s |
+| 2,000,000 | 1,111 | 600 MB | 1,526 MB | Keeps up | 2.1 s |
+
+The process itself held about 300 MB here, from filling the database at full speed.
+The rest of the limit is what remains for the file. The peer store is not part of
+this test. The [administrator guide](administrator-guide.md#14-performance-and-capacity)
+turns these numbers into a rule.
 
 **Read-ahead** is left to libmdbx, which turns it off when the file is larger
-than the free memory. Turning it off always was tested with that 2.4 GB file and
-rejected: after a cold start, the first 40,000 updates ran at 1,500 – 2,200/s
-instead of 2,600 – 3,800/s, and a cold reconciliation took 12 seconds instead of
-1.5. Loading the accounts took the same time. It did help under the 600 MB
-limit, by a factor of about two to three, because libmdbx does not see the
-memory limit of a container.
+than the free memory. libmdbx does not see the memory limit of a container, so
+there it can stay on although the file does not fit.
 
 ## Layout
 
