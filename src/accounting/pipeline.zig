@@ -69,6 +69,8 @@ const Shard = struct {
     /// `writer.runningSeconds` at the start.
     ran_before: i64,
     started: i96,
+    /// Not only the urgent part of what waited.
+    frozen_whole: bool = false,
     /// The frozen batch is a full one that was complete until then.
     frozen_complete_until: ?i64 = null,
     /// Every announce received until this wall time is in the file.
@@ -95,6 +97,8 @@ const Lane = struct {
     /// This committer also does the work that is there once.
     first: bool,
     reduced: std.atomic.Value(bool) = .init(false),
+    /// At a stop, when one of its files cannot be written. The others go on.
+    gave_up: std.atomic.Value(bool) = .init(false),
 };
 
 pub const Pipeline = struct {
@@ -429,7 +433,7 @@ pub const Pipeline = struct {
         defer committer.cancel(self.io);
         const separate = if (committer.concurrent(self.io, commitTask, .{ self, lane })) true else |_| false;
         var attempts: u8 = 0;
-        while (!self.gave_up.load(.acquire)) {
+        while (!lane.gave_up.load(.acquire)) {
             const stopping = self.stop_requested.load(.acquire);
             var busy = false;
             var done = true;
@@ -440,7 +444,7 @@ pub const Pipeline = struct {
                 } else |err| {
                     self.fail(&shard.read_failing, err);
                     if (stopping) attempts +|= 1;
-                    if (attempts >= max_drain_commit_attempts) self.gave_up.store(true, .release);
+                    if (attempts >= max_drain_commit_attempts) self.giveUp(lane);
                 }
                 done = done and shard.active.isEmpty() and shard.waiting.items.len == 0 and
                     shard.phase.load(.acquire) == .idle and queuedIn(shard) == 0;
@@ -539,11 +543,13 @@ pub const Pipeline = struct {
         if (stopping or now >= shard.full_due or shard.active.size() >= self.pending_limit) {
             shard.frozen = shard.active;
             shard.active = .{ .allocator = self.allocator };
+            shard.frozen_whole = true;
             shard.frozen_complete_until = received_until;
             shard.full_due = now + intervalNanoseconds(self.options);
             shard.urgent_due = now + urgent_interval_ns;
         } else if (shard.active.urgent.items.len != 0 and now >= shard.urgent_due) {
             shard.frozen = try shard.active.takeUrgent();
+            shard.frozen_whole = false;
             shard.frozen_complete_until = null;
             shard.urgent_due = now + urgent_interval_ns;
         } else return;
@@ -561,7 +567,7 @@ pub const Pipeline = struct {
         while (true) {
             const stopping = self.stop_requested.load(.acquire);
             const worked = self.commitPass(lane, stopping, &attempts);
-            if (self.gave_up.load(.acquire)) break;
+            if (lane.gave_up.load(.acquire)) break;
             if (lane.reduced.load(.acquire) and !worked and !(lane.first and self.incident_failing.load(.acquire))) break;
             if (!worked) try self.io.sleep(.fromMilliseconds(if (attempts == 0) 2 else 100), .awake);
         }
@@ -585,10 +591,10 @@ pub const Pipeline = struct {
                 self.fail(&shard.write_failing, err);
                 _ = self.commit_failure_total.fetchAdd(1, .monotonic);
                 if (stopping) attempts.* +|= 1;
-                if (attempts.* >= max_drain_commit_attempts) self.gave_up.store(true, .release);
+                if (attempts.* >= max_drain_commit_attempts) self.giveUp(lane);
             }
         }
-        if (lane.first) self.reportCleanupLoss(stopping, attempts);
+        if (lane.first) self.reportCleanupLoss(lane, stopping, attempts);
         if (!worked and attempts.* == 0) self.maintain(lane, stopping);
         if (lane.first) self.reportRejections(stopping);
         return worked;
@@ -620,7 +626,7 @@ pub const Pipeline = struct {
         self.last_batch_size.store(size, .monotonic);
         self.last_commit_nanoseconds.store(took, .monotonic);
         self.recordCommitLatency(took);
-        if (self.shards.len == 1) self.adviseIfSlow(took);
+        if (self.shards.len == 1 and shard.frozen_whole) self.adviseIfSlow(took);
         self.last_commit_wall_seconds.store(committed_at, .release);
         _ = shard.unwritten.fetchSub(size, .acq_rel);
         advance(shard, shard.frozen_complete_until);
@@ -628,6 +634,11 @@ pub const Pipeline = struct {
         self.recover(&shard.write_failing);
         // From here on the reducer may free the batch.
         shard.phase.store(.idle, .release);
+    }
+
+    fn giveUp(self: *Pipeline, lane: *Lane) void {
+        lane.gave_up.store(true, .release);
+        self.gave_up.store(true, .release);
     }
 
     fn fail(self: *Pipeline, failing: *std.atomic.Value(bool), err: anyerror) void {
@@ -671,7 +682,7 @@ pub const Pipeline = struct {
 
     /// Stops that found their queue full are counted by the workers. The
     /// administrators must hear of them.
-    fn reportCleanupLoss(self: *Pipeline, stopping: bool, attempts: *u8) void {
+    fn reportCleanupLoss(self: *Pipeline, lane: *Lane, stopping: bool, attempts: *u8) void {
         const total = self.unpersisted_stops_total.load(.acquire);
         if (total <= self.reported_unpersisted_stops) return;
         if (writer.recordStoppedCleanupLoss(
@@ -685,7 +696,7 @@ pub const Pipeline = struct {
             _ = self.incident_persist_failure_total.fetchAdd(1, .monotonic);
             self.fail(&self.incident_failing, err);
             if (stopping) attempts.* +|= 1;
-            if (attempts.* >= max_drain_commit_attempts) self.gave_up.store(true, .release);
+            if (attempts.* >= max_drain_commit_attempts) self.giveUp(lane);
         }
     }
 
@@ -1263,6 +1274,65 @@ test "what an urgent write leaves behind is written at a clean stop" {
     defer tx.deinit();
     try std.testing.expectEqual(1, try model.SourceAddresses.count(&tx));
     try std.testing.expectEqual(1, try model.Anomalies.count(&tx));
+}
+
+test "the advice to split comes only after many slow saves of everything" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    var pipeline = try Pipeline.init(std.testing.io, std.testing.allocator, database.path, .{ .commit_interval_milliseconds = 1000 });
+    defer pipeline.deinit();
+    const slow = 501 * std.time.ns_per_ms;
+    for (0..Pipeline.slow_batches) |_| pipeline.adviseIfSlow(slow);
+    pipeline.adviseIfSlow(499 * std.time.ns_per_ms);
+    try std.testing.expectEqual(0, pipeline.slow_in_a_row);
+    for (0..Pipeline.slow_batches + 1) |_| pipeline.adviseIfSlow(slow);
+    try std.testing.expect(pipeline.slow_in_a_row > Pipeline.slow_batches);
+    // It was said, and is not said again.
+    pipeline.adviseIfSlow(0);
+    try std.testing.expect(pipeline.slow_in_a_row > Pipeline.slow_batches);
+}
+
+test "at a stop, a file that cannot be written does not cost the others anything" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const model = storage.model;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/t.db", .{&temporary.sub_path});
+    {
+        var store = try storage.ControlStore.initialize(allocator, path, 1);
+        defer store.close();
+        try seedTestIdentity(&store, "u0", true);
+        var tx = try store.write();
+        defer tx.deinit();
+        for (1..storage.partitions.count) |i| {
+            var name: [8]u8 = undefined;
+            _ = try model.createUser(&tx, .{ .name = try std.fmt.bufPrint(&name, "u{d}", .{i}), .created_at = 1 });
+        }
+        try tx.commit();
+    }
+    try storage.split.run(io, allocator, path, .{});
+    var pipeline = try Pipeline.init(io, allocator, path, .{ .database_busy_timeout_milliseconds = 10 });
+    defer pipeline.deinit();
+    for (1..storage.partitions.count + 1) |user| {
+        var place = (try pipeline.reserve(user)).?;
+        var item = fixture(place.observation_id);
+        item.principal_id = user;
+        place.publish(item);
+    }
+    {
+        var held = try pipeline.partitions.files[5].write();
+        defer held.deinit();
+        pipeline.requestStop();
+        try pipeline.run();
+    }
+    try std.testing.expectEqual(State.failed, pipeline.state());
+    for (pipeline.partitions.files, 0..) |*file, number| {
+        var tx = try file.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(usize, if (number == 5) 0 else 1), try model.Clients.count(&tx));
+    }
 }
 
 test "announces wait in the queues while the store cannot be read" {
