@@ -474,25 +474,28 @@ pub const TcpStream = struct {
         _ = try waitReady(self.raw(), readiness, timeout_milliseconds);
     }
 
-    pub fn setNoDelay(self: TcpStream) !void {
-        var enabled: c_int = 1;
+    /// Without it answers are only slower. It fails if the client has left, and
+    /// reading tells that too.
+    fn setNoDelay(self: TcpStream) void {
+        const enabled: c_int = 1;
         switch (self.handle) {
             .standard => |stream| if (comptime !native_windows) {
-                try std.posix.setsockopt(
+                _ = std.posix.system.setsockopt(
                     stream.socket.handle,
                     std.posix.IPPROTO.TCP,
                     std.posix.TCP.NODELAY,
-                    std.mem.asBytes(&enabled),
+                    @ptrCast(&enabled),
+                    @sizeOf(c_int),
                 );
             } else unreachable,
             .windows => |socket| if (comptime native_windows) {
-                if (WinSock.setsockopt(
+                _ = WinSock.setsockopt(
                     socket,
                     WinSock.ipproto_tcp,
                     WinSock.tcp_nodelay,
                     @ptrCast(&enabled),
                     @sizeOf(c_int),
-                ) == WinSock.socket_error) return error.WinSockSetOptionFailed;
+                );
             } else unreachable,
         }
     }
@@ -525,7 +528,7 @@ pub const TcpServer = struct {
     },
 
     /// The next connection, or `error.WouldBlock`.
-    pub fn accept(self: *TcpServer, io: std.Io) !TcpStream {
+    pub fn accept(self: *TcpServer) !TcpStream {
         var stream: TcpStream = switch (self.handle) {
             .standard => |server| blk: {
                 var source: std.posix.sockaddr.in6 = undefined;
@@ -579,8 +582,7 @@ pub const TcpServer = struct {
                 };
             } else unreachable,
         };
-        errdefer stream.close(io);
-        try stream.setNoDelay();
+        stream.setNoDelay();
         return stream;
     }
 
@@ -1389,12 +1391,12 @@ test "accepting and reading never wait" {
     const io = std.testing.io;
     var server = try listenTcp(io, .{ .ip6 = .loopback(0) }, true, 8);
     defer server.deinit(io);
-    try std.testing.expectError(error.WouldBlock, server.accept(io));
+    try std.testing.expectError(error.WouldBlock, server.accept());
     const target: std.Io.net.IpAddress = .{ .ip6 = .loopback(try boundPort(server.raw())) };
     const client = try target.connect(io, .{ .mode = .stream });
     defer client.close(io);
     const accepted = while (true) {
-        break server.accept(io) catch |err| if (err == error.WouldBlock) continue else return err;
+        break server.accept() catch |err| if (err == error.WouldBlock) continue else return err;
     };
     defer accepted.close(io);
     var buffer: [64 * 1024]u8 = @splat(0);

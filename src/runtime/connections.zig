@@ -510,7 +510,7 @@ const Fixture = struct {
         self.clients[self.connected] = try address.connect(io, .{ .mode = .stream });
         self.connected += 1;
         const stream = while (true) {
-            break self.server.accept(io) catch |err| {
+            break self.server.accept() catch |err| {
                 if (err != error.WouldBlock) return err;
                 continue;
             };

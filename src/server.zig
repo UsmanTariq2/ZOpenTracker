@@ -750,7 +750,7 @@ pub const Server = struct {
 
     fn acceptConnection(self: *Server, from: *connections.Listener, worker_index: usize) void {
         if (self.stopping.load(.acquire)) return;
-        const accepted = from.server.accept(self.io);
+        const accepted = from.server.accept();
         if (accepted) |_| {} else |err| if (err != error.WouldBlock) {
             // Mostly the limit on open files. The connection stays in the
             // system's queue meanwhile.
