@@ -231,34 +231,36 @@ and covered by tests.
   them in the same transaction. For example, pruning an anomaly also removes
   its score contribution. Creating a user also creates its totals row
   (`model.createUser`).
-- **Reconciliation.** `reconcileAccounting` recomputes user and per-torrent
-  totals from the ledger, manual adjustments and the bonus ledger inside one
-  read transaction and reports any difference.
+- **Reconciliation.** `reconcileAccounting` compares the totals of every user with
+  the sum over the user's torrents, adjustments and bonus entries, and the number
+  of completions with the completion records. All of them are sorted by user, so
+  it reads the file once, keeps one user in memory, and refuses no announces
+  meanwhile. It cannot find an error that is in both numbers.
 - **Integrity check.** `Store.integrityCheck` (used by `database check`)
   verifies the format record, that every index entry points at a row whose
   re-encoded index key matches, and that no key belongs to an unknown space.
 
-### What the ledger keeps
+### What is kept, and for how long
 
-The ledger does not hold a row for every announce:
+There is no record of each announce.
 
-| Row | When | Kept |
+| Data | Deleted | Why then |
 | --- | --- | --- |
-| `completion` | A download finishes | For good |
-| Any announce with seeding time | Only while a bonus policy is on, because accrual reads these rows | Until credited and 24 hours old |
-| `rollup` | One per user and torrent: the sum of all other announces and of removed rows | For good |
+| Totals, completions, adjustments, held credits, bonus entries | Never | They are the accounts |
+| Clients | 30 days after the last announce, unless the seeding obligation of the client's completion is open or missed | The next announce is credited against this row, and seeding time goes to the completion it names. The key-change check looks back 7 days at most |
+| Announce keys of a client | When a tenth key appears, the one seen longest ago | The rules look at the newest key and eight others |
+| Current seeding intervals in the totals | When they ended more than twice the announce interval plus grace ago, or belong to an earlier start of the tracker | A new interval is never longer than one announce interval plus grace, so it cannot overlap them |
+| Seeding intervals for the bonus | When their points are settled. They exist only while a bonus policy is on | Settling reads them |
+| Network addresses | After the retention time of the anomaly policy | The anomaly checks look no further back |
 
-- Rollup rows have a negative id and no time, so no scan for new or overlapping
-  seeding rows sees them. With them, reconciliation still adds up exactly.
-- Manual adjustments, held credits and bonus entries are separate tables, and
-  every row of them is kept.
-- Up to 0.3.1 each announce left a row for good. The accounting writer removes
-  those rows in the background once they are 24 hours old and adds them to the
-  rollups. Each step is one transaction of 64 to 4,096 rows, sized to take about
-  25 ms, and the steps take at most half of the writer's time.
+- A client that returns after more than 30 days with the same counters starts from
+  the new values, so what it moved in between is not credited. It must have run
+  for 30 days without reaching the tracker.
+- The accounting writer deletes in short steps.
   `zopentracker_accounting_history_pruned_total` counts the removed rows.
+- Automatic bonus points of one user and day share one entry.
 - The file does not get smaller unless free space is at its end. New data
-  reuses the space. A `backup create` copy is compact.
+  reuses the space. A `zopentracker backup` copy is compact.
 
 Errors keep their old HTTP mapping. Unique, duplicate and check violations
 surface as `DatabaseConstraintOrWriteFailed` (409).
