@@ -120,18 +120,18 @@ The same rules apply to `max_concurrent_handshakes` and to
 remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
 first, not `max_connections`. A handshake needs about 50 KB of memory.
 
-Waiting connections together may hold a quarter of the memory that the system or
+Waiting tracker connections together may hold a quarter of the memory that the system or
 the container (cgroup v2, `MemoryMax` in systemd) allows, at least 16 MB and at most
 1 GB. If they hold more, the network that holds most of it gives some back: its
 oldest connection that holds any is closed.
 
-A proxy that passes TCP on stands for all its clients, because the tracker sees only
-the address of the proxy. With a public address it is one network, with a private one a single address. In a
-flood, its slow or half-finished requests are the first to be closed. Let the proxy
-collect whole requests, or keep the flood away from it.
+A proxy that passes TCP on stands for all its clients, because the tracker sees
+only the address of the proxy. In a flood, its slow or half-finished requests are
+the first to be closed. Let the proxy collect whole requests, or keep the flood
+away from it.
 
-`zopentracker_connection_rejected_total` counts every
-connection closed for lack of room.
+`zopentracker_connection_rejected_total` counts every connection closed for lack of
+room or memory.
 
 Every connection is an open file. At start, ZOpenTracker raises its own limit as
 far as the system allows. If that is not enough for `max_connections`, it says
@@ -1020,15 +1020,12 @@ Measured with the standard Linux build on a machine with 8 cores and 16 threads:
 
   | TCP + UDP workers | `accounting.enabled` is `true` (default) | `false` |
   |---|---:|---:|
-  | 8 + 8 | 16 MB | 3 MB |
-  | 512 + 512 | 805 MB | 35 MB |
-  | 1,024 + 1,024 | 1,606 MB | 68 MB |
+  | 8 + 8 | 17 MB | 3 MB |
+  | 512 + 512 | 49 MB | 36 MB |
+  | 1,024 + 1,024 | 82 MB | 68 MB |
 
-  Accounting has a queue of 0.8 MB for each worker. A smaller
-  `accounting.queue_capacity` makes it smaller.
-- 1,024 + 1,024 workers started 120 times without an error: in 0.3 seconds, or up
-  to 4.3 seconds while other programs kept all CPUs busy. Idle, they used 6 percent
-  of one CPU.
+- 1,024 + 1,024 workers started 60 times without an error, in 0.1 seconds, the
+  slowest in 0.3. Idle, they used 7 percent of one CPU.
 - With `udp.io_backend = "uring"`, each UDP worker needs 2.5 MB more: 2.5 GB for 1,024.
 - The lock for the access rules, which every announce takes, gets faster with
   more threads, up to all 16.
