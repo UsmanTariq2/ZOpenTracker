@@ -443,3 +443,31 @@ test "startup errors name the field, the file or the address" {
     const expected = if (t.is_windows) "local management (admin) on [::1]" else h.fmt("local management (admin) on [::1]:{d}: another program", .{f.admin_port});
     try t.expectContains(p.log(), expected);
 }
+
+test "root refuses a link in place of the lock file" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("lock-link");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    // Root of a user namespace; some systems do not allow one.
+    const unshare = try h.requireTool("unshare");
+    if (!(try h.run(&.{ unshare, "-Ur", "true" }, 5000)).ok()) return error.SkipZigTest;
+    const f = try Fixture.init(h, .dual_stack);
+    const command = [_][]const u8{ unshare, "-Ur", h.driver, "--config", f.config };
+    const lock = h.path("data/zopentracker.db-lck");
+    const other = h.path("other");
+    try h.writeFile(other, "0123456789");
+    if (h.exists(lock)) try h.deleteFile(lock);
+    try std.Io.Dir.cwd().symLink(h.io, other, lock, .{});
+    var p = try h.spawn("linked", &command, .{});
+    const term = p.waitFor(5000);
+    if (term == null) p.stop(5000);
+    try std.testing.expectEqualStrings("0123456789", try h.readFile(other));
+    try t.check(term != null and !term.?.success(), "the tracker started with a linked lock file", .{});
+    try t.expectContains(p.log(), "is a link");
+
+    try h.deleteFile(lock);
+    p = try h.spawn("not-linked", &command, .{});
+    try h.waitHealthy(p, f.api());
+    try t.stopGraceful(f.api(), p);
+}

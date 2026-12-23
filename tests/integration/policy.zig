@@ -156,6 +156,9 @@ test "bans and passkeys expire although an evaluation keeps failing" {
 }
 
 test "a stop while an evaluation waits for the database writer" {
+    // Without signals only the management API can stop it, and that request
+    // needs the database writer itself. The store has a unit test for the wait.
+    if (comptime t.is_windows) return error.SkipZigTest;
     const h = try Harness.create("stop-while-waiting");
     defer h.destroy();
     errdefer h.dumpLogs();

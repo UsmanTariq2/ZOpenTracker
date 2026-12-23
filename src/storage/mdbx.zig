@@ -114,9 +114,22 @@ pub const Env = struct {
             wide[n] = 0;
             try check(c.mdbx_env_openW(env, @ptrCast(&wide), flags, 0o600));
         } else {
+            // libmdbx empties the lock file. Root must not do that to whatever
+            // file of the system the owner of the folder made a link to.
+            if (builtin.os.tag == .linux and std.os.linux.geteuid() == 0 and lockFileIsLink(path))
+                return error.LockFileIsLink;
             try check(c.mdbx_env_open(env, @ptrCast(&path_buffer), flags, 0o600));
         }
         return .{ .handle = env };
+    }
+
+    fn lockFileIsLink(path: []const u8) bool {
+        const linux = std.os.linux;
+        var buffer: [std.fs.max_path_bytes + 5]u8 = undefined;
+        const lock_path = std.fmt.bufPrintSentinel(&buffer, "{s}-lck", .{path}, 0) catch return false;
+        var stat: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, lock_path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &stat);
+        return linux.errno(rc) == .SUCCESS and linux.S.ISLNK(stat.mode);
     }
 
     pub fn close(self: *Env) void {
@@ -339,4 +352,20 @@ pub const Cursor = struct {
 
 pub fn version() []const u8 {
     return std.mem.span(c.mdbx_version.git.describe);
+}
+
+test "a link in place of the lock file is recognized" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/a.db", .{tmp.sub_path});
+    try std.testing.expect(!Env.lockFileIsLink(path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.db-lck", .data = "" });
+    try std.testing.expect(!Env.lockFileIsLink(path));
+    try tmp.dir.deleteFile(io, "a.db-lck");
+    // Also one that leads nowhere: opening it would create the file.
+    try tmp.dir.symLink(io, "missing", "a.db-lck", .{});
+    try std.testing.expect(Env.lockFileIsLink(path));
 }
