@@ -96,12 +96,7 @@ pub fn sequenceKey(space: u16) [5]u8 {
 
 pub fn nextSequence(tx: *Tx, space: u16, at_least: i64) !i64 {
     const key = sequenceKey(space);
-    var current: i64 = 0;
-    if (try tx.getRaw(&key)) |raw| {
-        if (raw.len != 8) return error.CorruptRecord;
-        current = std.mem.readInt(i64, raw[0..8], .little);
-    }
-    const from = @max(current + 1, at_least);
+    const from = @max(try lastNumber(tx, space) + 1, at_least);
     const next = from + @mod(tx.numbering.offset - from, tx.numbering.step);
     var out: [8]u8 = undefined;
     std.mem.writeInt(i64, &out, next, .little);
@@ -109,15 +104,17 @@ pub fn nextSequence(tx: *Tx, space: u16, at_least: i64) !i64 {
     return next;
 }
 
+/// The highest number given to a row of this table so far.
+pub fn lastNumber(tx: *Tx, space: u16) !i64 {
+    const raw = try tx.getRaw(&sequenceKey(space)) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return std.mem.readInt(i64, raw[0..8], .little);
+}
+
 /// Makes sure that `value` and everything below it is never given to a new row.
 pub fn bumpSequence(tx: *Tx, space: u16, value: i64) !void {
     const key = sequenceKey(space);
-    var current: i64 = 0;
-    if (try tx.getRaw(&key)) |raw| {
-        if (raw.len != 8) return error.CorruptRecord;
-        current = std.mem.readInt(i64, raw[0..8], .little);
-    }
-    if (value <= current) return;
+    if (value <= try lastNumber(tx, space)) return;
     var out: [8]u8 = undefined;
     std.mem.writeInt(i64, &out, value, .little);
     try tx.putRaw(&key, &out);

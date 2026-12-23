@@ -68,6 +68,18 @@ fn unlockRegistry() void {
     registry_lock.store(false, .release);
 }
 
+/// The bounds of a file. Those that are not given stay as they are in it.
+const Geometry = struct {
+    maximum_size_gib: ?u32 = null,
+    growth_step: isize = 16 << 20,
+
+    /// For one of many files that share the space of the site. They grow in
+    /// small steps, as each step counts so many times.
+    fn partition(site_maximum_gib: u32) Geometry {
+        return .{ .maximum_size_gib = @max(site_maximum_gib / 16, 1), .growth_step = 1 << 20 };
+    }
+};
+
 pub const Store = struct {
     allocator: std.mem.Allocator,
     shared: *Shared,
@@ -85,7 +97,7 @@ pub const Store = struct {
     };
 
     pub fn initialize(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
-        var store = try acquire(allocator, path, .create, null);
+        var store = try acquire(allocator, path, .create, .{});
         errdefer store.close();
         var tx = try store.write();
         defer tx.deinit();
@@ -102,7 +114,7 @@ pub const Store = struct {
     /// writes the whole initialization transaction and exits the process
     /// with `exit_code` before committing, as a crash would.
     pub fn crashDuringInitialization(allocator: std.mem.Allocator, path: []const u8, exit_code: u8) !noreturn {
-        var store = try acquire(allocator, path, .create, null);
+        var store = try acquire(allocator, path, .create, .{});
         var tx = try store.write();
         try writeInitialFormat(&tx, 0);
         std.process.exit(exit_code);
@@ -114,7 +126,7 @@ pub const Store = struct {
     /// administrator, matching the state an interrupted SQLite migration
     /// used to leave). Any other store without the magic is refused.
     pub fn migrate(allocator: std.mem.Allocator, path: []const u8, now: i64) !Store {
-        var store = try acquire(allocator, path, .existing, null);
+        var store = try acquire(allocator, path, .existing, .{});
         errdefer store.close();
         {
             var tx = try store.write();
@@ -148,7 +160,7 @@ pub const Store = struct {
         maximum_size_gib: ?u32,
     ) !Store {
         if (!read_only) try leaveOlderAlone(allocator, path);
-        var store = try acquire(allocator, path, if (read_only) .read_only else .existing, maximum_size_gib);
+        var store = try acquire(allocator, path, if (read_only) .read_only else .existing, .{ .maximum_size_gib = maximum_size_gib });
         errdefer store.close();
         try store.checkFormat();
         return store;
@@ -169,7 +181,7 @@ pub const Store = struct {
     /// out. error.Busy when one, such as a running tracker, has it open.
     pub fn openExclusive(allocator: std.mem.Allocator, path: []const u8) !Store {
         try leaveOlderAlone(allocator, path);
-        var store = try acquire(allocator, path, .exclusive, null);
+        var store = try acquire(allocator, path, .exclusive, .{});
         errdefer store.close();
         try store.checkFormat();
         return store;
@@ -179,23 +191,41 @@ pub const Store = struct {
     /// the file meanwhile, and nothing changes it. error.Busy when another
     /// process has it open.
     pub fn openSource(allocator: std.mem.Allocator, path: []const u8) !Store {
-        return acquire(allocator, path, .exclusive_read_only, null);
+        return acquire(allocator, path, .exclusive_read_only, .{});
     }
 
     /// Read-only, also beside a running tracker, in whatever format it is.
     pub fn openAnyFormat(allocator: std.mem.Allocator, path: []const u8) !Store {
-        return acquire(allocator, path, .read_only, null);
+        return acquire(allocator, path, .read_only, .{});
     }
 
     /// To prepare an older file.
     pub fn openForTest(allocator: std.mem.Allocator, path: []const u8) !Store {
         if (!@import("builtin").is_test) @compileError("only for tests");
-        return acquire(allocator, path, .existing, null);
+        return acquire(allocator, path, .existing, .{});
     }
 
     /// An empty file without a format, for an upgrade.
     pub fn createForUpgrade(allocator: std.mem.Allocator, path: []const u8) !Store {
-        return acquire(allocator, path, .build, null);
+        return acquire(allocator, path, .build, .{});
+    }
+
+    /// One of the files with the records of users, see partitions.zig.
+    pub fn openPartition(allocator: std.mem.Allocator, path: []const u8, read_only: bool, site_maximum_gib: ?u32) !Store {
+        var store = try acquire(
+            allocator,
+            path,
+            if (read_only) .read_only else .existing,
+            if (site_maximum_gib) |gib| .partition(gib) else .{},
+        );
+        errdefer store.close();
+        try store.checkFormat();
+        return store;
+    }
+
+    /// Like `createForUpgrade`.
+    pub fn createPartition(allocator: std.mem.Allocator, path: []const u8) !Store {
+        return acquire(allocator, path, .build, .partition(1024));
     }
 
     pub fn close(self: *Store) void {
@@ -221,7 +251,7 @@ pub const Store = struct {
         allocator: std.mem.Allocator,
         path: []const u8,
         mode: OpenMode,
-        maximum_size_gib: ?u32,
+        geometry: Geometry,
     ) !Store {
         if (path.len == 0) return error.InvalidDatabasePath;
         lockRegistry();
@@ -261,10 +291,12 @@ pub const Store = struct {
             .next = registry,
         };
         errdefer std.heap.page_allocator.free(shared.path);
-        const size_upper: ?isize = if (mode.creates() or @bitSizeOf(usize) < 64)
+        const size_upper: ?isize = if (@bitSizeOf(usize) < 64)
             mdbx.default_size_upper
-        else if (maximum_size_gib) |gib|
+        else if (geometry.maximum_size_gib) |gib|
             @intCast(@as(i64, gib) << 30)
+        else if (mode.creates())
+            mdbx.default_size_upper
         else
             null;
         shared.env = mdbx.Env.open(path, .{
@@ -273,6 +305,8 @@ pub const Store = struct {
             .durability = if (mode == .build) .safe_nosync else .durable,
             .exclusive = mode == .exclusive or mode == .exclusive_read_only,
             .size_upper = size_upper,
+            .growth_step = geometry.growth_step,
+            .shrink_threshold = 4 * geometry.growth_step,
         }) catch |err| switch (err) {
             error.FileNotFound => return if (mode.creates()) err else error.DatabaseNotFound,
             else => return err,
@@ -426,7 +460,7 @@ pub const Store = struct {
     }
 
     pub fn verifyBackup(allocator: std.mem.Allocator, path: []const u8) !void {
-        var backup = try acquire(allocator, path, .exclusive_read_only, null);
+        var backup = try acquire(allocator, path, .exclusive_read_only, .{});
         defer backup.close();
         try backup.checkFormat();
         try backup.integrityCheck(allocator);
@@ -690,7 +724,7 @@ test "explicit migrate completes an interrupted initialization only" {
     {
         // The environment exists but the initialization transaction never
         // committed, as after a crash inside `initialize`.
-        var bare = try Store.acquire(std.testing.allocator, path, .create, null);
+        var bare = try Store.acquire(std.testing.allocator, path, .create, .{});
         bare.close();
     }
     try std.testing.expectError(error.SchemaNotInitialized, Store.open(std.testing.allocator, path, false));

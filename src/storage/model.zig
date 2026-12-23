@@ -751,6 +751,20 @@ pub const HeldCredit = struct {
     }
 };
 
+/// The files that a split site keeps the records of its users in. Without any,
+/// the main file has them.
+pub const Partition = struct {
+    pub const space: u16 = 54;
+    pub const primary_key = .{"number"};
+    number: i64,
+    generation: i64,
+    /// Empty for the folder of the main file. Nothing else is supported yet.
+    location: []const u8 = "",
+    pub fn validate(row: Partition) !void {
+        if (row.number < 0 or row.generation <= 0) return error.ConstraintViolation;
+    }
+};
+
 // ---------------------------------------------------------------- enforcement
 
 pub const Ban = struct {
@@ -980,6 +994,7 @@ pub const ScoreContributions = Table(ScoreContribution);
 pub const UserScores = Table(UserAnomalyScore);
 pub const HeuristicResponses = Table(HeuristicResponse);
 pub const HeldCredits = Table(HeldCredit);
+pub const Partitions = Table(Partition);
 
 pub const all_tables = .{
     Settings,           Admins,          AdminTokens,            Users,
@@ -991,7 +1006,7 @@ pub const all_tables = .{
     SeedingLists,       Audit,           Idempotency,            Incidents,
     BonusPolicies,      LimitPolicies,   AnomalyPolicies,        EvidenceEvents,
     ResponsePolicies,   KindPolicies,    ScoreContributions,     UserScores,
-    HeuristicResponses, HeldCredits,
+    HeuristicResponses, HeldCredits,     Partitions,
 };
 
 comptime {
