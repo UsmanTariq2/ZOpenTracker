@@ -118,7 +118,8 @@ attack before it reaches the tracker.
 
 The same rules apply to `max_concurrent_handshakes` and to
 remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
-first, not `max_connections`. A handshake needs about 50 KB of memory.
+first, not `max_connections`. A handshake needs about 50 KB of memory. One in which
+the client sends more than 32 KB is ended; honest ones need about 2 KB.
 
 Waiting tracker connections together may hold a quarter of the memory that the system or
 the container (cgroup v2, `MemoryMax` in systemd) allows, at least 16 MB and at most
