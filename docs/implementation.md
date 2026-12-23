@@ -248,9 +248,9 @@ load. Compare socket throughput separately from store microbenchmarks.
 
 ## Data compatibility, rehearsal and rollback
 
-The tracker accepts configuration version 2 and store format 1 (libmdbx).
-Writable opens upgrade older formats through the hook in
-`src/storage/store.zig`, and a newer format stops startup; see
+The tracker accepts configuration version 2 and store format 2 (libmdbx).
+At start it converts format 1 into a new file (`src/storage/upgrade.zig`) and keeps
+the old one. A newer format stops startup; see
 [Storage](storage.md#format-versions-and-migration). Databases from the
 SQLite builds cannot be imported before 1.0: re-initialise the data directory
 and recreate state through the management API. Version 1 configuration
