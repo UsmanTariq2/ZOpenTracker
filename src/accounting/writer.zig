@@ -193,17 +193,31 @@ pub fn lastBatch(tx: *Tx) !u64 {
     return std.mem.readInt(u64, raw[0..8], .little);
 }
 
+const running_key = [_]u8{ 0, 0, 't' };
+
+/// How many seconds the tracker has run with this file, over all starts. Only
+/// the monotonic clock advances it, and time in which the tracker was off does
+/// not count. A crash loses what passed since the last batch.
+pub fn runningSeconds(tx: *Tx) !i64 {
+    const raw = try tx.getRaw(&running_key) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return @max(0, std.mem.readInt(i64, raw[0..8], .little));
+}
+
+/// `now` is the wall clock. `running` counts on from `runningSeconds`.
+pub const Time = struct { now: i64, running: i64 };
+
 /// Writes a batch in one durable transaction. Its number is stored with it, so
 /// a batch that did reach the file, although its commit reported an error, is
 /// not applied again. An error means that the batch must be kept and tried again
 /// with the same number: it is about the store, never about one record.
-pub fn write(target: Target, batch: *const Batch, number: u64, now: i64) !Result {
-    if (now < 0) return error.InvalidCommitTime;
+pub fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Result {
+    if (time.now < 0) return error.InvalidCommitTime;
     const pairs = try batch.sorted(batch.allocator);
     defer batch.allocator.free(pairs);
     // Bad records are rare, so savepoints are used only after one was found.
-    const result = try writeAll(target, batch, pairs, number, now, false) orelse
-        (try writeAll(target, batch, pairs, number, now, true)).?;
+    const result = try writeAll(target, batch, pairs, number, time, false) orelse
+        (try writeAll(target, batch, pairs, number, time, true)).?;
     if (target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0)) {
         // The accounts are safe already. Evidence may be lost, never credit.
         var tx = try target.main.write();
@@ -217,7 +231,7 @@ pub fn write(target: Target, batch: *const Batch, number: u64, now: i64) !Result
 }
 
 /// Null when a record failed and `isolate` is false.
-fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u64, now: i64, isolate: bool) !?Result {
+fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u64, time: Time, isolate: bool) !?Result {
     var tx = try target.records.write();
     defer tx.deinit();
     var result: Result = .{ .committed = batch.evidence.items.len };
@@ -226,6 +240,10 @@ fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u
     var raw_number: [8]u8 = undefined;
     std.mem.writeInt(u64, &raw_number, number, .little);
     try tx.putRaw(&number_key, &raw_number);
+    const running = @max(time.running, try runningSeconds(&tx));
+    var raw_running: [8]u8 = undefined;
+    std.mem.writeInt(i64, &raw_running, running, .little);
+    try tx.putRaw(&running_key, &raw_running);
 
     var separate: ?Tx = if (target.split()) try target.main.read() else null;
     defer if (separate) |*open| open.deinit();
@@ -243,7 +261,8 @@ fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u
             .tx = &tx,
             .main = if (separate) |*open| open else null,
             .generation = generation,
-            .now = now,
+            .now = time.now,
+            .running = running,
             .isolate = isolate,
             .result = &result,
         };
@@ -298,6 +317,7 @@ const UserWriter = struct {
     /// Of the bonus policy, or null when it is off.
     generation: ?i64,
     now: i64,
+    running: i64,
     isolate: bool,
     result: *Result,
 
@@ -369,6 +389,7 @@ const UserWriter = struct {
                 .completion = client.completion,
                 .keys = client.keys.items,
                 .former_keys = client.former_keys.items,
+                .seen_running = self.running,
             };
             if (old) |existing| {
                 row.id = existing.id;
@@ -610,7 +631,8 @@ pub fn isDamage(err: RecordError) bool {
 pub const Sweep = struct {
     /// A client's next announce is credited against its record, and its seeding
     /// counts for the completion the record names. After this time both start
-    /// afresh. The key-change check looks back 7 days at most.
+    /// afresh. The key-change check looks back 7 days at most. It is time that
+    /// the tracker has run, so a wrong clock deletes nothing.
     pub const client_retention_seconds: i64 = 30 * 86_400;
 
     clients_from: ?struct { i64, i64, [16]u8 } = null,
@@ -619,22 +641,22 @@ pub const Sweep = struct {
 
     pub const Step = struct { removed: usize = 0, finished: bool = false };
 
-    pub fn step(self: *Sweep, target: Target, now: i64, maximum_rows: usize) !Step {
-        if (now < 0) return error.InvalidPruneTime;
+    pub fn step(self: *Sweep, target: Target, time: Time, maximum_rows: usize) !Step {
+        if (time.now < 0) return error.InvalidPruneTime;
         if (maximum_rows == 0 or maximum_rows > maximum_prune_rows) return error.InvalidPruneBatch;
         if (!self.clients_done) {
             const Expired = struct {
                 records: *Tx,
                 cutoff: i64,
                 pub fn check(context: @This(), row: model.Client) !bool {
-                    if (row.latest().last_seen_at >= context.cutoff) return false;
+                    if (row.seen_running >= context.cutoff) return false;
                     if (row.completion == 0) return true;
                     const completion = try model.Snatches.get(context.records, .{ row.user_id, row.torrent_id, row.completion }) orelse
                         return true;
                     return completion.obligation_state != .open and completion.obligation_state != .missed;
                 }
             };
-            const part = try sweepTable(model.Clients, Expired, target.records, &self.clients_from, now -| client_retention_seconds, maximum_rows);
+            const part = try sweepTable(model.Clients, Expired, target.records, &self.clients_from, time.running -| client_retention_seconds, maximum_rows);
             self.clients_done = part.finished;
             return .{ .removed = part.removed };
         }
@@ -651,7 +673,7 @@ pub const Sweep = struct {
                 return row.last_seen_at < context.cutoff;
             }
         };
-        const part = try sweepTable(model.SourceAddresses, Expired, target.records, &self.addresses_from, now -| retention, maximum_rows);
+        const part = try sweepTable(model.SourceAddresses, Expired, target.records, &self.addresses_from, time.now -| retention, maximum_rows);
         if (part.finished) self.* = .{};
         return part;
     }
@@ -716,15 +738,17 @@ pub fn applyBatch(
     defer batch.deinit();
     var rejections: Rejections = .{};
     var number: u64 = undefined;
+    var running: i64 = undefined;
     {
         var tx = try store.read();
         defer tx.deinit();
         number = try lastBatch(&tx) + 1;
+        running = try runningSeconds(&tx);
         const policy = try batch_mod.Policy.load(&tx);
         for (observations) |observation|
             _ = try reduce(&batch, .{ .records = &tx, .main = &tx }, policy, options, observation, &rejections);
     }
-    var result = try write(.{ .records = store, .main = store }, &batch, number, now);
+    var result = try write(.{ .records = store, .main = store }, &batch, number, .{ .now = now, .running = running });
     if (rejections.last) |last|
         result.rejections.add(.{ .user_id = last.user_id, .torrent_id = last.torrent_id }, rejections.count, last.reason, last.damaged);
     return result;
@@ -1500,10 +1524,10 @@ test "a batch reads what the batch before has not written yet" {
         for (items[0..4]) |item| _ = try earlier.apply(.{ .records = &tx, .main = &tx }, policy, testing_options, item);
         for (items[4..]) |item| _ = try later.apply(.{ .earlier = &earlier, .records = &tx, .main = &tx }, policy, testing_options, item);
     }
-    _ = try write(target, &earlier, 1, 1100);
-    _ = try write(target, &later, 2, 1200);
+    _ = try write(target, &earlier, 1, .{ .now = 1100, .running = 0 });
+    _ = try write(target, &later, 2, .{ .now = 1200, .running = 0 });
     // The same batch again, as after a commit with an unknown outcome.
-    _ = try write(target, &later, 2, 1300);
+    _ = try write(target, &later, 2, .{ .now = 1300, .running = 0 });
 
     var together = try storage.TestStore.init(std.testing.allocator);
     defer together.deinit(std.testing.allocator);
@@ -1555,30 +1579,33 @@ test "a client keeps its nine most recent keys and its place among many" {
     try std.testing.expectEqual(@as(i64, 1300), (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.raw_uploaded);
 }
 
-test "client records go after 30 days, but never while an obligation is undecided" {
+test "client records go after 30 days of running, but never while an obligation is undecided" {
     var fixture_store = try storage.TestStore.init(std.testing.allocator);
     defer fixture_store.deinit(std.testing.allocator);
     const store = &fixture_store.store;
     try seedIdentity(store, "sweep");
     const target: Target = .{ .records = store, .main = store };
-    const now: i64 = 100 * 86_400;
+    const day: i64 = 86_400;
+    const now: i64 = 100 * day;
     const cases = [_]struct { age: i64, state: ?model.ObligationState, kept: bool }{
-        .{ .age = 29 * 86_400, .state = null, .kept = true },
-        .{ .age = 31 * 86_400, .state = null, .kept = false },
-        .{ .age = 31 * 86_400, .state = .open, .kept = true },
-        .{ .age = 31 * 86_400, .state = .missed, .kept = true },
-        .{ .age = 31 * 86_400, .state = .satisfied, .kept = false },
-        .{ .age = 31 * 86_400, .state = .none, .kept = false },
+        .{ .age = 31 * day, .state = null, .kept = false },
+        .{ .age = 31 * day, .state = .open, .kept = true },
+        .{ .age = 31 * day, .state = .missed, .kept = true },
+        .{ .age = 31 * day, .state = .satisfied, .kept = false },
+        .{ .age = 31 * day, .state = .none, .kept = false },
+        .{ .age = 29 * day, .state = null, .kept = true },
     };
     for (cases, 1..) |case, i| {
         var item = fixture(i, 1);
         item.peer_fingerprint = @splat(@intCast(i));
         item.source_fingerprint = @splat(@intCast(i));
-        item.observed_wall_seconds = now - case.age;
+        // What the clock said makes no difference to a client.
+        item.observed_wall_seconds = if (i % 2 == 0) 1 else now - day;
         if (case.state != null) {
             item.left = 0;
             item.flags.completion_transition = true;
         }
+        try setRunning(store, now - case.age);
         _ = try applyBatch(store, &.{item}, testing_options, now);
         const state = case.state orelse continue;
         var tx = try store.write();
@@ -1594,29 +1621,63 @@ test "client records go after 30 days, but never while an obligation is undecide
         var tx = try store.write();
         defer tx.deinit();
         var policy = (try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)})).?;
-        policy.retention_seconds = 30 * 86_400;
+        policy.retention_seconds = 30 * day;
         try model.AnomalyPolicies.update(&tx, policy);
         try tx.commit();
     }
+    // A clock that is years ahead removes addresses, which only checks need.
+    try std.testing.expectEqual(@as(usize, 6), try sweepAll(target, .{ .now = 100 * now, .running = now - 2 * day }));
     // In steps of two, so it has to find its place again.
-    var sweep: Sweep = .{};
-    var removed: usize = 0;
-    var steps: usize = 0;
-    while (true) {
-        const step = try sweep.step(target, now, 2);
-        removed += step.removed;
-        steps += 1;
-        if (step.finished) break;
-        try std.testing.expect(steps < 20);
-    }
-    // Three clients and five addresses.
-    try std.testing.expectEqual(@as(usize, 8), removed);
+    try std.testing.expectEqual(@as(usize, 3), try sweepAll(target, .{ .now = now, .running = now }));
     var tx = try store.read();
     defer tx.deinit();
     for (cases, 1..) |case, i|
         try std.testing.expectEqual(case.kept, try model.Clients.exists(&tx, .{ 1, 1, @as([16]u8, @splat(@intCast(i))) }));
     try std.testing.expectEqual(@as(u64, 4), try model.Snatches.count(&tx));
-    try std.testing.expectEqual(@as(u64, 1), try model.SourceAddresses.count(&tx));
+}
+
+test "the time the tracker has run goes on after a start and never back" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "running");
+    const target: Target = .{ .records = store, .main = store };
+    // A start that could not read more than 300 must not take time back.
+    for ([_]i64{ 500, 300, 700 }, [_]i64{ 500, 500, 700 }, 1..) |running, expected, number| {
+        var batch: Batch = .{ .allocator = std.testing.allocator };
+        defer batch.deinit();
+        {
+            var tx = try store.read();
+            defer tx.deinit();
+            const policy = try batch_mod.Policy.load(&tx);
+            _ = try batch.apply(.{ .records = &tx, .main = &tx }, policy, testing_options, fixture(number, number));
+        }
+        _ = try write(target, &batch, number, .{ .now = 1000, .running = running });
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(expected, try runningSeconds(&tx));
+        try std.testing.expectEqual(expected, (try model.Clients.collect(&tx, .{}))[0].seen_running);
+    }
+}
+
+fn setRunning(store: *storage.Store, seconds: i64) !void {
+    var tx = try store.write();
+    defer tx.deinit();
+    var raw: [8]u8 = undefined;
+    std.mem.writeInt(i64, &raw, seconds, .little);
+    try tx.putRaw(&running_key, &raw);
+    try tx.commit();
+}
+
+fn sweepAll(target: Target, time: Time) !usize {
+    var sweep: Sweep = .{};
+    var removed: usize = 0;
+    for (0..20) |_| {
+        const step = try sweep.step(target, time, 2);
+        removed += step.removed;
+        if (step.finished) return removed;
+    }
+    return error.SweepNotFinished;
 }
 
 test "a user whose record cannot be written does not hold up the others" {

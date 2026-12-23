@@ -60,6 +60,9 @@ const Shard = struct {
     frozen: Batch,
     phase: std.atomic.Value(Phase) = .init(.idle),
     number: u64,
+    /// `writer.runningSeconds` at the start.
+    ran_before: i64,
+    started: i96,
     /// The frozen batch is a full one that was complete until then.
     frozen_complete_until: ?i64 = null,
     /// Every announce received until this wall time is in the file.
@@ -211,6 +214,8 @@ pub const Pipeline = struct {
                 .active = .{ .allocator = allocator },
                 .frozen = .{ .allocator = allocator },
                 .number = try writer.lastBatch(&tx),
+                .ran_before = try writer.runningSeconds(&tx),
+                .started = now,
                 .complete_until = .init(wall),
                 // Many files take turns.
                 .full_due = now + @divTrunc(intervalNanoseconds(options) * @as(i96, @intCast(index + 1)), @as(i96, @intCast(shards.len))),
@@ -525,6 +530,11 @@ pub const Pipeline = struct {
         return worked;
     }
 
+    fn timeOf(self: *Pipeline, shard: *const Shard, wall: i64) writer.Time {
+        const passed = std.Io.Clock.awake.now(self.io).nanoseconds - shard.started;
+        return .{ .now = wall, .running = shard.ran_before +| @as(i64, @intCast(@max(0, @divTrunc(passed, std.time.ns_per_s)))) };
+    }
+
     fn commit(self: *Pipeline, shard: *Shard) !void {
         const started = std.Io.Clock.awake.now(self.io).nanoseconds;
         const committed_at = std.Io.Clock.real.now(self.io).toSeconds();
@@ -532,7 +542,7 @@ pub const Pipeline = struct {
             .{ .records = &shard.store, .main = &self.store },
             &shard.frozen,
             shard.number,
-            committed_at,
+            self.timeOf(shard, committed_at),
         );
         const took: u64 = @intCast(@max(std.Io.Clock.awake.now(self.io).nanoseconds - started, 0));
         const size = result.committed + result.rejections.count;
@@ -681,7 +691,7 @@ pub const Pipeline = struct {
             if (started < shard.sweep_due) continue;
             const step = shard.sweep.step(
                 .{ .records = &shard.store, .main = &self.store },
-                wall_now,
+                self.timeOf(shard, wall_now),
                 sweep_rows,
             ) catch {
                 // Nothing was removed. Accounting itself is unaffected.
@@ -785,7 +795,6 @@ fn fixture(id: observation.ObservationId) observation.Observation {
         .downloaded = 0,
         .left = 1,
         .observed_monotonic_seconds = 1,
-        // Clients that were not seen for 30 days are deleted.
         .observed_wall_seconds = std.Io.Clock.real.now(std.testing.io).toSeconds(),
         .policy_generation = 1,
         .announce_key = 1,
@@ -1166,6 +1175,30 @@ test "a held writer slot keeps accounting degraded until a commit succeeds" {
     try std.testing.expectEqual(@as(u64, 1), pipeline.committed_total.load(.monotonic));
     pipeline.requestStop();
     try tasks.await(io);
+}
+
+test "a wrong clock never makes the clean-up delete a client" {
+    var database: storage.TestStore = try .init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    try seedTestIdentity(&database.store, "clock", true);
+    var pipeline: Pipeline = try .init(std.testing.io, std.testing.allocator, database.path, .{ .queue_capacity = 64 });
+    defer pipeline.deinit();
+    // The clock said 1970 when the client announced, and says today now.
+    var slot = (try pipeline.reserve(1)).?;
+    var item = fixture(slot.observation_id);
+    item.observed_wall_seconds = 1;
+    slot.publish(item);
+    const shard = &pipeline.shards[0];
+    _ = try pipeline.reduce(shard, true);
+    var attempts: u8 = 0;
+    try std.testing.expect(pipeline.commitPass(false, &attempts));
+    for (0..4) |_| {
+        shard.sweep_due = 0;
+        pipeline.maintain(false);
+    }
+    var tx = try database.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try storage.model.Clients.count(&tx));
 }
 
 test "a short wait for the writer slot refuses no announces" {

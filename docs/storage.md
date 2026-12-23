@@ -177,6 +177,7 @@ big-endian space id:
 | `00 00 'u'` | What the upgrade made this file from, and whether it is complete |
 | `00 00 'c'` | Creation time, i64 little-endian |
 | `00 00 'b'` | Number of the last accounting batch |
+| `00 00 't'` | Seconds the tracker has run with this file, over all starts |
 | `space ++ 00 ++ pk` | A row |
 | `space ++ (i+1) ++ index fields [++ pk]` | Secondary index `i`; the value is the encoded primary key |
 | `00 32 00 ++ user ++ torrent ++ tag ++ rest of pk` | A row of the tables that share space 50, see below |
@@ -253,7 +254,7 @@ There is no record of each announce.
 | Data | Deleted | Why then |
 | --- | --- | --- |
 | Totals, completions, adjustments, held credits, bonus entries | Never | They are the accounts |
-| Clients | 30 days after the last announce, unless the seeding obligation of the client's completion is open or missed | The next announce is credited against this row, and seeding time goes to the completion it names. The key-change check looks back 7 days at most |
+| Clients | After the tracker has run for 30 days since the last announce, unless the seeding obligation of the client's completion is open or missed | The next announce is credited against this row, and seeding time goes to the completion it names. The key-change check looks back 7 days at most |
 | Announce keys of a client | When a tenth key appears, the one seen longest ago | The rules look at the newest key and eight others |
 | Current seeding intervals in the totals | When they ended more than twice the announce interval plus grace ago, or belong to an earlier start of the tracker | A new interval is never longer than one announce interval plus grace, so it cannot overlap them |
 | Seeding intervals for the bonus | When their points are settled. They exist only while a bonus policy is on | Settling reads them |
@@ -261,7 +262,10 @@ There is no record of each announce.
 
 - A client that returns after more than 30 days with the same counters starts from
   the new values, so what it moved in between is not credited. It must have run
-  for 30 days without reaching the tracker.
+  for all that time without reaching the tracker.
+- The age of a client is measured in time that the tracker has run, with a clock that
+  cannot be set. A computer that starts with the date 1970, or whose clock is years
+  ahead for a moment, therefore deletes no client. If the tracker is off, no time passes.
 - The accounting writer deletes in short steps.
   `zopentracker_accounting_history_pruned_total` counts the removed rows.
 - Automatic bonus points of one user and day share one entry.

@@ -541,8 +541,11 @@ pub const Client = struct {
     completion: i64 = 0,
     keys: []const ClientKey,
     former_keys: []const FormerKey = &.{},
+    /// When it last announced, in seconds that the tracker has run (see
+    /// `accounting/writer.zig`). A wrong clock does not change its age.
+    seen_running: i64 = 0,
     pub fn validate(row: Client) !void {
-        if (row.keys.len == 0 or row.keys.len > maximum_keys or row.completion < 0)
+        if (row.keys.len == 0 or row.keys.len > maximum_keys or row.completion < 0 or row.seen_running < 0)
             return error.ConstraintViolation;
         for (row.keys) |key| {
             try nonNegative(.{ key.first_seen_at, key.last_seen_at });
