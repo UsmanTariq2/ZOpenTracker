@@ -119,8 +119,8 @@ recv (backend) -> parse in place -> connect?  -> connect sketch -> issue ID -> r
 - **Per-worker counters.** UDP counters (datagrams, connects, announces,
   scrapes, errors, rate-limited) sit in one cache-line-aligned block per
   worker (`metrics.UdpWorkerCounters`). `/metrics` reports totals. At
-  shutdown the server logs datagrams per worker, which shows how evenly
-  `SO_REUSEPORT` spread the flows.
+  shutdown the server logs the fewest and the most datagrams of a worker,
+  which shows how evenly they were spread.
 - **Policy lock.** Every announce reads the policy under a shared lock
   (`core/reader_lock.zig`). Each thread counts itself in a cache line of its
   own, and a change of the policy, which is rare, looks at all 512 of them

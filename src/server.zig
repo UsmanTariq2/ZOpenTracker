@@ -175,6 +175,12 @@ pub const Server = struct {
 
     pub fn run(self: *Server) !void {
         self.started_at_seconds = nowSeconds(self.io);
+        self.metrics.udp_workers = try self.allocator.alloc(metrics_mod.UdpWorkerCounters, @max(self.config.udp.workers, 1));
+        defer {
+            self.allocator.free(self.metrics.udp_workers);
+            self.metrics.udp_workers = &.{};
+        }
+        @memset(self.metrics.udp_workers, .{});
         defer self.tracker_certificate.install(self.io, null);
         defer self.management_certificate.install(self.io, null);
         if (self.config.tcpTransport() == .tls)
@@ -501,17 +507,17 @@ pub const Server = struct {
         );
     }
 
-    /// Datagrams handled by each UDP worker, to show how evenly the kernel
-    /// spread flows (SO_REUSEPORT hashes the 4-tuple).
+    /// Shows how evenly the datagrams were spread (SO_REUSEPORT hashes the
+    /// 4-tuple).
     fn logUdpWorkerSpread(self: *Server) void {
-        var text: [512]u8 = undefined;
-        var writer: std.Io.Writer = .fixed(&text);
-        const first = self.config.network.tcp_workers;
-        for (0..self.config.udp.workers) |i| {
-            const count = self.metrics.udpWorker(first + i).datagrams.load(.monotonic);
-            writer.print("{s}{d}", .{ if (i == 0) "" else " ", count }) catch break;
+        var fewest: u64 = std.math.maxInt(u64);
+        var most: u64 = 0;
+        for (self.metrics.udp_workers) |*worker| {
+            const count = worker.datagrams.load(.monotonic);
+            fewest = @min(fewest, count);
+            most = @max(most, count);
         }
-        log.record("UDP datagrams per worker: {s}", .{writer.buffered()});
+        log.record("UDP datagrams per worker: {d} to {d} ({d} workers)", .{ fewest, most, self.metrics.udp_workers.len });
     }
 
     fn startHttp3(self: *Server, kind: Http3Kind) ?*Http3Listener {
