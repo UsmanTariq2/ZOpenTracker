@@ -351,6 +351,15 @@ default mode.
 - **Crash during any write.** The transaction is lost and the previous
   commit is intact. No recovery runs at open. `zig build storage-fault` kills a
   helper inside a write and asserts the row is absent.
+- **Power cut during a commit.** Tested by replaying, not with a real one. All writes
+  and syncs of a tracker that saved 12 batches were recorded, and 400 states were
+  built from them that a drive may be left in: everything synced is there, and of the
+  rest any part, old or new. All 400 opened, passed the integrity check and
+  reconciled. 361 held the last batch that was reported as saved, and 39 already the
+  next one. As a control, 50 of 60 states were wrong when syncs were ignored. This
+  holds for a drive that keeps what it reports as synced. A drive that lies about it
+  can damage any database. The upgrade from format 1 was not replayed: it
+  syncs the new file before it renames, and never writes to the old one.
 - **Crash during initialisation.** The file exists with no keys. A normal open
   refuses it (`SchemaNotInitialized`). `database migrate` in the test driver
   (`zig build install-test-driver`) completes it with
