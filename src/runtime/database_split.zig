@@ -119,6 +119,22 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, main: *storage.Store, path
     };
 }
 
+/// Warns of files beside the database that look like a part of it. `path` and
+/// `shown` are as for `open`.
+pub fn warnOfExtra(io: std.Io, allocator: std.mem.Allocator, path: []const u8, shown: []const u8, own: usize) void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const extra = (partitions.findExtra(io, arena.allocator(), path, own) catch return) orelse return;
+    var buffer: [40]u8 = undefined;
+    const more = if (extra.count == 1) "" else std.fmt.bufPrint(&buffer, " and {d} more like it", .{extra.count - 1}) catch "";
+    if (own != 0)
+        log.warn("{s}{s}{s}: not a part of the database, which has the files .p00 to .p{d}. Nothing uses it. Move it to another folder.", .{ shown, extra.first, more, own - 1 })
+    else if (split.isUnfinished(io, arena.allocator(), path))
+        log.warn("{s}{s}{s}: left by a split that was interrupted. The database is still in one file and complete. The next zopentracker database split replaces these files.", .{ shown, extra.first, more })
+    else
+        log.warn("{s}{s}{s}: named like a part of a split database, but {s} is not split, so nothing uses it. If this site was split before, {s} is an old copy that was restored alone: stop the tracker and restore all files of one backup. Otherwise move it to another folder.", .{ shown, extra.first, more, shown, shown });
+}
+
 /// For the errors of `partitions.Set`.
 pub fn explainFiles(path: []const u8, err: anyerror) void {
     const number = partitions.problem orelse {

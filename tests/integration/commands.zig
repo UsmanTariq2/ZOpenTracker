@@ -274,6 +274,19 @@ test "commands: database split, and everything works with all of its files" {
     try expect(try command(h, &.{"check"}), 1, &.{ "zopentracker.db.p05 does not belong to", "another one" });
     try h.writeFile(one, content);
 
+    // One too many, and a main file from before the split.
+    const extra = h.fmt("{s}.p64", .{database});
+    try h.copyFile(other, extra);
+    try expect(try command(h, &.{"check"}), 0, &.{ "zopentracker.db.p64: not a part of the database", "The tracker can start" });
+    var warned = try site.start();
+    try t.expectContains(warned.log(), "zopentracker.db.p64: not a part of the database");
+    warned.stop(10_000);
+    try h.deleteFile(extra);
+    const whole = try h.readFile(database);
+    try h.copyFile(h.fmt("{s}.unsplit", .{database}), database);
+    try expect(try command(h, &.{"check"}), 0, &.{ "zopentracker.db.p00 and 63 more like it", "restored alone" });
+    try h.writeFile(database, whole);
+
     // The administrator is in the main file.
     try expect(try command(h, &.{ "reset-admin", "admin" }), 0, &.{"has a new token"});
     const fresh = site.with(try h.readFile(h.path(Site.token_file)));

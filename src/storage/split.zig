@@ -78,6 +78,12 @@ pub fn isWaiting(io: std.Io, allocator: std.mem.Allocator, path: []const u8) boo
     return (waiting(io, allocator, names) catch null) != null;
 }
 
+/// Whether an interrupted split left files that the next one replaces.
+pub fn isUnfinished(io: std.Io, arena: std.mem.Allocator, path: []const u8) bool {
+    const names = (Names.with(io, arena, path, unfinished_suffix, kept_suffix) catch return false) orelse return false;
+    return upgrade.exists(io, names.new);
+}
+
 fn waiting(io: std.Io, allocator: std.mem.Allocator, names: Names) !?State {
     if (upgrade.exists(io, names.database) or !upgrade.exists(io, names.kept) or !upgrade.exists(io, names.new)) return null;
     return switch (try upgrade.inspect(allocator, names.new, mark_key)) {
@@ -565,6 +571,25 @@ test "a new file that cannot grow is not taken for damage to the old one" {
     if (err) |_| return error.TestUnexpectedResult else |e| try std.testing.expect(e == error.SplitWriteFailed or e == error.UpgradeDriveFull);
     try std.testing.expect(!site.has("t.db.p00") and !site.has("t.db" ++ unfinished_suffix));
     try site.expect(0);
+}
+
+test "files that only look like partitions are found" {
+    var site: Site = try .init();
+    defer site.deinit();
+    var arena: std.heap.ArenaAllocator = .init(Site.gpa);
+    defer arena.deinit();
+    const dir = site.directory.dir;
+    for ([_][]const u8{ "t.db.p5", "t.db.p05.old", "t.db.p05-lck", "t.db.part", "u.db.p05" }) |name|
+        try dir.writeFile(Site.io, .{ .sub_path = name, .data = "" });
+    try std.testing.expectEqual(null, try partitions.findExtra(Site.io, arena.allocator(), site.path(), 0));
+    for ([_][]const u8{ "t.db.p64", "t.db.p05", "t.db.p100" }) |name|
+        try dir.writeFile(Site.io, .{ .sub_path = name, .data = "" });
+    const beside = (try partitions.findExtra(Site.io, arena.allocator(), site.path(), 0)).?;
+    try std.testing.expectEqual(3, beside.count);
+    try std.testing.expectEqualStrings(".p05", beside.first);
+    const above = (try partitions.findExtra(Site.io, arena.allocator(), site.path(), count)).?;
+    try std.testing.expectEqual(2, above.count);
+    try std.testing.expectEqualStrings(".p100", above.first);
 }
 
 test "a split that is complete but was not used is made again after a change" {

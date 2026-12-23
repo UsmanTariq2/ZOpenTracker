@@ -83,6 +83,7 @@ pub fn serveWith(
         .maximum_size_gib = config.data.maximum_size_gib,
     });
     defer partitions.close();
+    database_split.warnOfExtra(io, allocator, config.data.database_file, config.data.database_file, partitions.files.len);
     var snapshot = try zt.control_cache.Snapshot.build(
         allocator,
         &control_store,

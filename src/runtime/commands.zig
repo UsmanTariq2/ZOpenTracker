@@ -153,6 +153,7 @@ fn openAndCheck(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) !voi
         database_split.explainFiles(shown, err);
         return error.Explained;
     };
+    database_split.warnOfExtra(io, arena, site.database, shown, set.files.len);
     // The rows that every start loads.
     var snapshot = try zt.control_cache.Snapshot.build(std.heap.smp_allocator, &store, now);
     snapshot.deinit();

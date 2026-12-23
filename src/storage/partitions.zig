@@ -197,6 +197,31 @@ pub const Set = struct {
     }
 };
 
+/// Files that are named like a partition and are none.
+pub const Extra = struct { count: usize, first: []const u8 };
+
+/// Looks beside the database for `.pNN` files above its own, which are `count`
+/// or none. `path` is as for `Set.open`, and `first` is only the ending. Null
+/// also if the folder cannot be read.
+pub fn findExtra(io: std.Io, arena: std.mem.Allocator, path: []const u8, own: usize) !?Extra {
+    const names = try upgrade.Names.with(io, arena, path, "", "") orelse return null;
+    var folder = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(names.database) orelse ".", .{ .iterate = true }) catch return null;
+    defer folder.close(io);
+    const base = std.fs.path.basename(names.database);
+    var result: Extra = .{ .count = 0, .first = "" };
+    var entries = folder.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, base)) continue;
+        const end = entry.name[base.len..];
+        if (end.len < suffix_length or !std.mem.startsWith(u8, end, ".p")) continue;
+        if (std.mem.findNone(u8, end[2..], "0123456789") != null) continue;
+        if (end.len == suffix_length and (std.fmt.parseInt(usize, end[2..], 10) catch continue) < own) continue;
+        if (result.count == 0 or std.mem.lessThan(u8, end, result.first)) result.first = try arena.dupe(u8, end);
+        result.count += 1;
+    }
+    return if (result.count == 0) null else result;
+}
+
 /// Read transactions on the files that one piece of work needs. Each starts
 /// when it is first used.
 pub const Readers = struct {
