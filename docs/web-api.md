@@ -101,9 +101,17 @@ can return HTTP 503 with `ready: false`. Health returns 200 with
 include `torrents/{identifier}`, `anomalies/{id}`, `accounting/users/{user}`,
 `accounting/torrents/{torrent}`, `accounting/user-torrents/{user}/{torrent}`,
 `bonus/users/{user}`, `ratio-policy/users/{user}` and `user-limits/users/{user}`.
-Encode user identifiers as individual path segments. Avoid polling
-`accounting/reconcile` because it fences private admission while it takes a
-consistent cut of the accounting database.
+Encode user identifiers as individual path segments.
+
+`accounting/sessions` has one entry for each client of a user on a torrent. The
+counters are those of the announce key used last, and `announce_keys` is the
+number of keys the tracker knows of the client, at most nine.
+
+`accounting/reconcile` compares the totals of each user with the sum over the
+torrents, plus adjustments and points, and the number of completions with their
+records. It reads all accounts, so do not poll it, but it refuses no announces. An
+error that is in both numbers cannot be found. What is not saved yet is in
+`pending_observations`.
 
 ### Reading every list page
 

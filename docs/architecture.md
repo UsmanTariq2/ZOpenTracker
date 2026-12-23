@@ -37,7 +37,7 @@ management UI/API and the embedding API serve different callers.
 Standalone process
   tracker TCP/TLS + HTTP/3 (QUIC) + UDP → admission → protocol codecs → policy → swarm store
                                                           ↘ private reservation
-  store transition → one queue per worker → reducer and writer → control store (libmdbx)
+  store transition → a few shared queues → reducer → committer → control store (libmdbx)
   browser / HTTP client → management listener → API → control transaction → control store
   control store → control snapshot → policy publication → swarm registration updates
 
@@ -58,8 +58,8 @@ shared between independently created trackers.
 | Tracker wire contract | [protocol](../src/protocol/) consumes bounded inputs and formats responses | Parse and encode before changing state or sending bytes respectively |
 | Policy | [control/cache.zig](../src/control/cache.zig) builds a candidate. [core/policy.zig](../src/core/policy.zig) guards the published maps | Credential channels, groups, bans, limits and versioned decisions |
 | Peer state | [core/store.zig](../src/core/store.zig) owns shards, swarms and activity manager. [session_set.zig](../src/core/session_set.zig) owns records, optional index and overflow | Registration, announce, scrape, sampling, expiry |
-| Accounting | [pipeline.zig](../src/accounting/pipeline.zig) owns queues, batch buffer and accounting database connection | Admission, reconciliation, drain, commit failure and recovery |
-| Administration | [management](../src/management/) and server handlers serve browser and API operations. [storage](../src/storage/) owns the format record, migrate-on-open and transactions | Keep authority and validation at the server boundary |
+| Accounting | [pipeline.zig](../src/accounting/pipeline.zig) owns the queues, the reducer and the committer thread. [batch.zig](../src/accounting/batch.zig) holds what is not written yet, [writer.zig](../src/accounting/writer.zig) stores it | Admission, order of announces, drain, commit failure and recovery |
+| Administration | [management](../src/management/) and server handlers serve browser and API operations. [storage](../src/storage/) owns the format record, the upgrade and transactions | Keep authority and validation at the server boundary |
 | Local networks | [runtime/local_network.zig](../src/runtime/local_network.zig) owns the address poll, the site table ([core/locality.zig](../src/core/locality.zig)) and the mDNS responder ([runtime/mdns.zig](../src/runtime/mdns.zig)) as one background task, only with `local_network.enabled`. The table is replaced under the exclusive policy gate. See [local networks](local-networks.md) | Peer preference, sites, admission, names |
 | Embedded host | [embedded.zig](../src/embedded.zig) wraps a store, connection tokens, optional limiter and private resolver | No implicit files, listeners, worker threads or SQL |
 
@@ -140,7 +140,7 @@ Full design, library evaluation, configuration and measured sizes:
 | Expiry | One shard at a time → principal activity removal when needed. Removal callbacks run while records remain valid |
 | Registration replacement | Exclusive policy gate in standalone or registration mutex in embedded mode → all shard locks in ascending order, release in reverse. This is an administrative operation |
 | Scrape | A single hash locks one shard. Multi-scrape visits hashes separately. Public pages copy entries under one shard lock and can be empty before completion |
-| Durable writer | Reads published slots, reduces observations, commits batches. It must never wait for a producer to release a swarm lock before it can drain a queue |
+| Reducer and committer | The reducer reads published slots and adds announces up, the committer writes them. The reducer must never wait for a producer to release a swarm lock before it can drain a queue |
 
 **Latency risk.** Some standalone failure paths return a send operation
 from inside the shared policy scope. These replies are small and fit the
@@ -228,34 +228,30 @@ its oldest peer, and the work follows the announce rate.
 
 ## Accounting and cache behavior
 
-[The queue](../src/accounting/spsc_queue.zig) has exactly one producer per
-worker and one consumer. Power-of-two capacities span 2–65,536 slots. A
-reservation remains invisible until publication. The producer stores the
-observation then release-stores its write cursor. The consumer acquires that
-cursor before reading and release-stores the read cursor after copying.
-Each side refreshes its cached opposite cursor with acquire ordering only on
-apparent full or empty. The private cache is conservative. A stale bound
-can prompt a refresh and must never permit overwriting a live slot.
+[The queue](../src/accounting/queue.zig) is bounded and has many producers and one
+consumer. A site has four of them, and the user decides which one an announce goes
+to, so all announces of a user reach the reducer in one queue. A worker takes a
+place by moving the shared write cursor, before it changes the swarm. It fills
+the place afterwards and publishes it with a release-store. The reducer stops
+at a place that is not filled yet, and skips one that was given back. Memory is
+queues × capacity × observation size and does not depend on the number of workers.
 
-Producer and consumer state are independently aligned to
-`std.atomic.cache_line`. This aims to reduce cache-line ownership transfers.
-See the Linux guides on [circular buffers](https://www.kernel.org/doc/html/latest/core-api/circular-buffers.html)
-and [false sharing](https://docs.kernel.org/kernel-hacking/false-sharing.html).
-`countApprox` samples read then write, uses wrapping subtraction and clamps to
-capacity. A third party can observe different instants. Use the reconciliation
-barrier and writer acknowledgement for an exact accounting cut. Queue depth
-alone cannot prove durability. Size memory by worker count × capacity ×
-observation size, plus batch buffers, alignment, live store and the libmdbx map.
+Two workers can publish two announces of one client in the wrong order. The
+reducer sorts what it takes in one round by client and sequence. An announce that
+still comes too late is stale. Counters are running totals, so it costs no credit.
 
-The writer processes bounded batches. libmdbx gives wait-free MVCC readers
-and one writer slot, shared with management mutations and other processes.
-The pipeline waits at most `database_busy_timeout_milliseconds` for that slot
-and then fails the batch, which degrades admission instead of stalling. Track
-busy failures, commit latency, queue rejections and unpersisted stops
-together.
+The reducer never waits for the drive. It adds announces up in memory and hands
+the changes to the committer every few seconds, then goes on with an empty
+batch. libmdbx gives wait-free MVCC readers and one writer slot, shared with
+management mutations and other processes. The committer waits a bounded time for
+that slot. Only after about a second does accounting become `degraded` and refuse
+announces. Track busy failures, commit latency, queue rejections and unpersisted
+stops together. [Storage](storage.md#accounting-batches) describes the batches.
+
 Cleanup reservations can proceed while degraded. A stop with unavailable
 capacity may still remove live state and increment the unpersisted-stop
-counter. An active reconciliation barrier rejects private reservations.
+counter. Reconciliation reads a snapshot and stops nothing. It says how many
+announces are not in the store yet.
 Acknowledging an announce precedes durable commit. On graceful stop, readiness
 falls, workers drain or cancel within configured connection handling rules,
 then accounting receives its stop request. A failed drain is an error.
@@ -266,15 +262,15 @@ All control and accounting state lives in one libmdbx 0.14.4 file,
 `zopentracker.db`, through the typed table layer in
 [src/storage](../src/storage/). Uniqueness, partial indexes, CHECK-style
 validation, foreign-key checks and cascades are explicit Zig with tests.
-The file carries a format record. Writable opens migrate older formats in
-one transaction, and newer formats fail closed. Commits are durable, a crash
+The file carries a format record. The tracker converts an older format into a new
+file before it opens it, and newer formats fail closed. Commits are durable, a crash
 loses only uncommitted transactions, and no recovery runs at startup.
 `zopentracker backup` takes a compacted online copy and verifies it
 ([commands.zig](../src/runtime/commands.zig)). Stores from
 the SQLite builds are refused (`LegacySqliteDatabase`) and must be
 re-initialised; there is no import before 1.0. [Storage](storage.md) has
-the layout, invariants, recovery, migration rules, measurements and supply
-chain.
+the layout, what the ledger keeps, invariants, recovery, migration rules,
+measurements and supply chain.
 
 ## UDP sockets, I/O backends and batching
 

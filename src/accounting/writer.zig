@@ -1,53 +1,57 @@
+//! Writes reduced batches to the store, and clears away what no rule needs any
+//! more.
 const std = @import("std");
+const batch_mod = @import("batch.zig");
+const bonus = @import("bonus.zig");
 const observation_mod = @import("observation.zig");
 const reducer = @import("reducer.zig");
 const storage = @import("../storage/control_store.zig");
 const model = storage.model;
 const Tx = storage.Tx;
+const Batch = batch_mod.Batch;
+const Pair = batch_mod.Pair;
+const Amounts = batch_mod.Amounts;
 
-pub const max_batch_observations: usize = 4096;
-
-pub const BatchResult = struct {
+/// What became of a batch.
+pub const Result = struct {
     committed: usize = 0,
-    duplicates: usize = 0,
-    stale: usize = 0,
-    baselines: usize = 0,
-    updates: usize = 0,
-    resets: usize = 0,
-    snatches: usize = 0,
-    evidence: usize = 0,
-    /// Records that can never be stored. They are left out of the batch.
-    rejected: usize = 0,
-    /// The last of them, or the last that met damaged data.
-    rejection: ?Rejection = null,
+    rejections: Rejections = .{},
 
-    fn reject(self: *BatchResult, observation: observation_mod.Observation, reason: []const u8, damaged: bool) void {
-        self.rejected += 1;
-        if (self.rejection) |kept| if (kept.damaged and !damaged) return;
-        self.rejection = .{
-            .user_id = observation.principal_id,
-            .torrent_id = observation.torrent_id,
-            .reason = reason,
-            .damaged = damaged,
-        };
+    fn reject(self: *Result, pair: *const Pair, err: RecordError) void {
+        self.committed -= pair.observations;
+        self.rejections.add(pair.key, pair.observations, @errorName(err), isDamage(err));
+    }
+};
+
+/// Announces that can never be accounted. They are left out of the batch.
+pub const Rejections = struct {
+    count: usize = 0,
+    /// The last of them, or the last that met damaged data.
+    last: ?Rejection = null,
+
+    pub fn add(self: *Rejections, key: batch_mod.PairKey, count: usize, reason: []const u8, damaged: bool) void {
+        self.count += count;
+        if (self.last) |kept| if (kept.damaged and !damaged) return;
+        self.last = .{ .user_id = key.user_id, .torrent_id = key.torrent_id, .reason = reason, .damaged = damaged };
     }
 };
 
 pub const Rejection = struct {
-    user_id: u64,
-    torrent_id: u64,
+    user_id: i64,
+    torrent_id: i64,
     reason: []const u8,
     /// The database is damaged; the announce itself was fine.
     damaged: bool,
 };
 
+pub const maximum_prune_rows: usize = 4096;
+
 pub const PruneResult = struct {
     anomalies: usize = 0,
     direct_events: usize = 0,
-    source_history: usize = 0,
 
     pub fn total(self: PruneResult) usize {
-        return self.anomalies + self.direct_events + self.source_history;
+        return self.anomalies + self.direct_events;
     }
 };
 
@@ -59,7 +63,7 @@ pub fn pruneEvidence(
     maximum_rows: usize,
 ) !PruneResult {
     if (now < 0) return error.InvalidPruneTime;
-    if (maximum_rows == 0 or maximum_rows > max_batch_observations)
+    if (maximum_rows == 0 or maximum_rows > maximum_prune_rows)
         return error.InvalidPruneBatch;
     var tx = try store.write();
     defer tx.deinit();
@@ -83,7 +87,7 @@ pub fn pruneEvidence(
             try candidates.append(tx.allocator(), row);
         }
     }
-    std.mem.sort(model.Anomaly, candidates.items, {}, struct {
+    std.mem.sortUnstable(model.Anomaly, candidates.items, {}, struct {
         fn lessThan(_: void, a: model.Anomaly, b: model.Anomaly) bool {
             if (a.last_seen_at != b.last_seen_at) return a.last_seen_at < b.last_seen_at;
             return a.id < b.id;
@@ -96,7 +100,7 @@ pub fn pruneEvidence(
         result.anomalies += 1;
     }
 
-    var remaining = maximum_rows - result.anomalies;
+    const remaining = maximum_rows - result.anomalies;
     if (remaining != 0) {
         var expired: std.ArrayList(model.EvidenceEvent) = .empty;
         var rows = try model.EvidenceEvents.scanIndex(&tx, 0, .{}, .{});
@@ -108,19 +112,6 @@ pub fn pruneEvidence(
         }
         for (expired.items) |row| try model.EvidenceEvents.deleteRow(&tx, row);
         result.direct_events = expired.items.len;
-        remaining -= result.direct_events;
-    }
-    if (remaining != 0) {
-        var expired: std.ArrayList(model.IpHistory) = .empty;
-        var rows = try model.IpHistoryTable.scanIndex(&tx, 2, .{}, .{});
-        defer rows.deinit();
-        while (expired.items.len < remaining) {
-            const row = try rows.next() orelse break;
-            if (row.last_seen_at >= cutoff) break;
-            try expired.append(tx.allocator(), row);
-        }
-        for (expired.items) |row| try model.IpHistoryTable.deleteRow(&tx, row);
-        result.source_history = expired.items.len;
     }
     try tx.commit();
     return result;
@@ -173,120 +164,414 @@ pub fn recordRejections(store: *storage.Store, rejection: Rejection, count: u64,
         .occurred_at = @max(now, 0),
         .operation = "accounting.record_rejected",
         .target_type = "user",
-        .target_id = std.math.cast(i64, rejection.user_id) orelse 0,
+        .target_id = rejection.user_id,
         .success = false,
         .detail_json = detail,
     });
     try tx.commit();
 }
 
-const LoadedSession = struct {
-    row: model.AccountingSession,
-    user_id: u64,
-    torrent_id: u64,
-    state: reducer.SessionState,
+/// Where a batch goes.
+pub const Target = struct {
+    /// The file with the users' records.
+    records: *storage.Store,
+    /// The main file, which has the policies, anomalies and evidence. The same
+    /// store unless the site is split.
+    main: *storage.Store,
+
+    fn split(self: Target) bool {
+        return self.records.shared != self.main.shared;
+    }
 };
 
-const SeedPolicySnapshot = struct {
-    required_seed_seconds: u64,
-    minimum_ratio_bp: u32,
-    completion_grace_seconds: u64,
-    deadline_seconds: u64,
-    allowed_active_violations: u32,
-};
+const number_key = [_]u8{ 0, 0, 'b' };
 
-const EvidencePolicy = struct {
-    maximum_upload_bytes_per_second: u64,
-    maximum_download_bytes_per_second: u64,
-    large_baseline_bytes: u64,
-    identity_window_seconds: u64,
-    maximum_keys_per_peer: u32,
-    maximum_sources_per_credential: u32,
-};
+/// The number of the last batch in the file.
+pub fn lastBatch(tx: *Tx) !u64 {
+    const raw = try tx.getRaw(&number_key) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return std.mem.readInt(u64, raw[0..8], .little);
+}
 
-/// Applies a batch in one write transaction: after a return every observation
-/// is durable, except records that can never be stored, which are counted as
-/// rejected. An error means that nothing was stored and the batch must be
-/// retried: it is about the store, never about one record.
-pub fn applyBatch(
-    store: *storage.Store,
-    observations: []const observation_mod.Observation,
-    options: reducer.Options,
-    committed_at: i64,
-) !BatchResult {
-    if (observations.len > max_batch_observations)
-        return error.AccountingBatchTooLarge;
-    if (committed_at < 0) return error.InvalidCommitTime;
+const running_key = [_]u8{ 0, 0, 't' };
+
+/// How many seconds the tracker has run with this file, over all starts. Only
+/// the monotonic clock advances it, and time in which the tracker was off does
+/// not count. A crash loses what passed since the last batch.
+pub fn runningSeconds(tx: *Tx) !i64 {
+    const raw = try tx.getRaw(&running_key) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return @max(0, std.mem.readInt(i64, raw[0..8], .little));
+}
+
+/// `now` is the wall clock. `running` counts on from `runningSeconds`.
+pub const Time = struct { now: i64, running: i64 };
+
+/// Writes a batch in one durable transaction. Its number is stored with it, so
+/// a batch that did reach the file, although its commit reported an error, is
+/// not applied again. An error means that the batch must be kept and tried again
+/// with the same number: it is about the store, never about one record.
+pub fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Result {
+    if (time.now < 0) return error.InvalidCommitTime;
+    const pairs = try batch.sorted(batch.allocator);
+    defer batch.allocator.free(pairs);
     // Bad records are rare, so savepoints are used only after one was found.
-    return try applyAll(store, observations, options, committed_at, false) orelse
-        (try applyAll(store, observations, options, committed_at, true)).?;
+    const result = try writeAll(target, batch, pairs, number, time, false) orelse
+        (try writeAll(target, batch, pairs, number, time, true)).?;
+    if (target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0)) {
+        // The accounts are safe already. Evidence may be lost, never credit.
+        var tx = try target.main.write();
+        defer tx.deinit();
+        var records = try target.records.read();
+        defer records.deinit();
+        try writeEvidence(target.main, &tx, &records, batch, true);
+        try tx.commit();
+    }
+    return result;
 }
 
 /// Null when a record failed and `isolate` is false.
-fn applyAll(
-    store: *storage.Store,
-    observations: []const observation_mod.Observation,
-    options: reducer.Options,
-    committed_at: i64,
-    isolate: bool,
-) !?BatchResult {
-    var tx = try store.write();
+fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u64, time: Time, isolate: bool) !?Result {
+    var tx = try target.records.write();
     defer tx.deinit();
-    const evidence_policy = try loadEvidencePolicy(&tx);
-    var result: BatchResult = .{};
-    for (observations) |observation| {
-        // Cheap, because any user can send these.
-        if (observation.flags.direct_evidence == .none and !reducer.usableCounters(observation)) {
-            result.reject(observation, "counter_out_of_range", false);
-            continue;
-        }
-        const disposition = if (isolate) isolated: {
-            var savepoint = try store.savepoint(&tx);
+    var result: Result = .{ .committed = batch.evidence.items.len };
+    for (pairs) |pair| result.committed += pair.observations;
+    if (try lastBatch(&tx) >= number) return result;
+    var raw_number: [8]u8 = undefined;
+    std.mem.writeInt(u64, &raw_number, number, .little);
+    try tx.putRaw(&number_key, &raw_number);
+    const running = @max(time.running, try runningSeconds(&tx));
+    var raw_running: [8]u8 = undefined;
+    std.mem.writeInt(i64, &raw_running, running, .little);
+    try tx.putRaw(&running_key, &raw_running);
+
+    var separate: ?Tx = if (target.split()) try target.main.read() else null;
+    defer if (separate) |*open| open.deinit();
+    const generation = try bonusGeneration(if (separate) |*open| open else &tx);
+
+    var start: usize = 0;
+    while (start < pairs.len) {
+        const user_id = pairs[start].key.user_id;
+        var end = start + 1;
+        while (end < pairs.len and pairs[end].key.user_id == user_id) end += 1;
+        const user_pairs = pairs[start..end];
+        start = end;
+        var writer: UserWriter = .{
+            .store = target.records,
+            .tx = &tx,
+            .main = if (separate) |*open| open else null,
+            .generation = generation,
+            .now = time.now,
+            .running = running,
+            .isolate = isolate,
+            .result = &result,
+        };
+        if (isolate) {
+            const before = result;
+            var savepoint = try target.records.savepoint(&tx);
             defer savepoint.deinit();
-            const applied = applyOne(&savepoint, observation, options, evidence_policy, committed_at) catch |err| {
+            writer.tx = &savepoint;
+            if (writer.run(user_pairs)) {
+                try savepoint.commit();
+            } else |err| {
                 try requireRecordError(err);
-                result.reject(observation, @errorName(err), isDamage(err));
-                continue;
-            };
-            try savepoint.commit();
-            break :isolated applied;
-        } else applyOne(&tx, observation, options, evidence_policy, committed_at) catch |err| {
+                result = before;
+                for (user_pairs) |pair| result.reject(pair, err);
+            }
+        } else writer.run(user_pairs) catch |err| {
             try requireRecordError(err);
             return null;
         };
-        switch (disposition) {
-            .duplicate => result.duplicates += 1,
-            .stale => {
-                result.committed += 1;
-                result.stale += 1;
-            },
-            .baseline => {
-                result.committed += 1;
-                result.baselines += 1;
-            },
-            .update => |snatch| {
-                result.committed += 1;
-                result.updates += 1;
-                result.snatches += @intFromBool(snatch);
-            },
-            .reset => {
-                result.committed += 1;
-                result.resets += 1;
-            },
-            .evidence => {
-                result.committed += 1;
-                result.evidence += 1;
-            },
-        }
+        tx.releaseRows();
+        if (separate) |*open| open.releaseRows();
     }
+
+    var addresses = batch.addresses.iterator();
+    while (addresses.next()) |entry| {
+        writeAddress(&tx, entry.key_ptr.*, entry.value_ptr.*) catch |err| {
+            // A damaged address is replaced. Nothing depends on it.
+            try requireRecordError(err);
+            const key = try model.SourceAddresses.keyFor(.{ entry.key_ptr.user_id, entry.key_ptr.credential_id, entry.key_ptr.fingerprint });
+            _ = try tx.delRaw(key.bytes());
+        };
+        tx.releaseRows();
+    }
+    if (!target.split()) writeEvidence(target.records, &tx, null, batch, isolate) catch |err| {
+        try requireRecordError(err);
+        return null;
+    };
     try tx.commit();
     return result;
 }
 
+fn bonusGeneration(tx: *Tx) !?i64 {
+    const policy = try model.BonusPolicies.get(tx, .{@as(i64, 1)}) orelse return error.BonusPolicyMissing;
+    return if (policy.enabled and policy.micropoints_per_seed_hour != 0) policy.generation else null;
+}
+
+const UserWriter = struct {
+    store: *storage.Store,
+    tx: *Tx,
+    /// Null when `tx` has everything.
+    main: ?*Tx,
+    /// Of the bonus policy, or null when it is off.
+    generation: ?i64,
+    now: i64,
+    running: i64,
+    isolate: bool,
+    result: *Result,
+
+    /// The user's totals get exactly what the torrents got, so every committed
+    /// state reconciles.
+    fn run(self: UserWriter, pairs: []const *Pair) RecordError!void {
+        var sum: Amounts = .{};
+        var changed = false;
+        var last_activity: i64 = 0;
+        var intervals: std.ArrayList(model.SeedingInterval) = .empty;
+        for (pairs) |pair| {
+            if (!pair.changed) continue;
+            if (self.isolate) {
+                var savepoint = try self.store.savepoint(self.tx);
+                defer savepoint.deinit();
+                if (self.writePair(&savepoint, pair)) {
+                    try savepoint.commit();
+                } else |err| {
+                    try requireRecordError(err);
+                    self.result.reject(pair, err);
+                    continue;
+                }
+            } else try self.writePair(self.tx, pair);
+            changed = true;
+            sum.add(pair.amounts);
+            last_activity = @max(last_activity, pair.last_activity_at);
+            if (self.generation != null) for (pair.intervals.items) |interval| try intervals.append(self.tx.allocator(), .{
+                .torrent_id = pair.key.torrent_id,
+                .ended_at = interval.ended_at,
+                .seconds = try batch_mod.toI64(interval.seconds),
+            });
+        }
+        if (!changed) return;
+        const user_id = pairs[0].key.user_id;
+        const stored = try model.UserTotalsTable.get(self.tx, .{user_id});
+        var totals: model.UserTotals = stored orelse .{ .user_id = user_id, .updated_at = last_activity };
+        sum.addTo(&totals);
+        totals.updated_at = last_activity;
+        if (stored) |old|
+            try model.UserTotalsTable.replace(self.tx, old, totals)
+        else
+            _ = try model.UserTotalsTable.insert(self.tx, totals);
+        if (self.generation) |generation| try bonus.append(self.tx, user_id, generation, intervals.items);
+    }
+
+    fn writePair(self: UserWriter, tx: *Tx, pair: *const Pair) RecordError!void {
+        const user_id = pair.key.user_id;
+        const torrent_id = pair.key.torrent_id;
+        const stored = try model.UserTorrentTotalsTable.get(tx, .{ user_id, torrent_id });
+        var totals: model.UserTorrentTotals = stored orelse
+            .{ .user_id = user_id, .torrent_id = torrent_id, .last_activity_at = 0 };
+        pair.amounts.addTo(&totals);
+        totals.last_activity_at = pair.last_activity_at;
+        totals.last_completion = @max(totals.last_completion, pair.last_completion);
+        totals.seeding_epoch = pair.seeding_epoch;
+        totals.seeding = pair.seeding.items;
+        if (stored) |old|
+            try model.UserTorrentTotalsTable.replace(tx, old, totals)
+        else
+            _ = try model.UserTorrentTotalsTable.insert(tx, totals);
+
+        for (pair.clients.items) |*client| {
+            if (!client.changed) continue;
+            const old = try model.Clients.get(tx, .{ user_id, torrent_id, client.fingerprint });
+            var row: model.Client = .{
+                .user_id = user_id,
+                .torrent_id = torrent_id,
+                .peer_fingerprint = client.fingerprint,
+                .completion = client.completion,
+                .keys = client.keys.items,
+                .former_keys = client.former_keys.items,
+                .seen_running = self.running,
+            };
+            if (old) |existing| {
+                row.id = existing.id;
+                try model.Clients.replace(tx, existing, row);
+            } else row = try model.Clients.insert(tx, row);
+            if (client.earlier_seconds != 0) {
+                // Missing only if its batch had to leave it out.
+                if (try model.Snatches.get(tx, .{ user_id, torrent_id, client.earlier_completion })) |completion| {
+                    var updated = completion;
+                    updated.seed_seconds +|= try batch_mod.toI64(client.earlier_seconds);
+                    try model.Snatches.replace(tx, completion, updated);
+                }
+            }
+            for (client.completions.items) |completion|
+                try insertCompletion(tx, self.main orelse tx, pair, row.id, completion);
+        }
+        for (pair.held.items) |held| _ = try model.HeldCredits.insert(tx, .{
+            .source_observation_id = held.observation_id,
+            .user_id = user_id,
+            .torrent_id = torrent_id,
+            .amount = try batch_mod.toI64(held.amount),
+            .policy_generation = try batch_mod.toI64(held.policy_generation),
+            .held_at = held.held_at,
+            .state = .held,
+        });
+    }
+};
+
+fn insertCompletion(
+    tx: *Tx,
+    main: *Tx,
+    pair: *const Pair,
+    session_id: i64,
+    completion: batch_mod.Completion,
+) !void {
+    var row: model.Snatch = .{
+        .user_id = pair.key.user_id,
+        .torrent_id = pair.key.torrent_id,
+        .number = completion.number,
+        .session_id = session_id,
+        .completed_at = completion.completed_at,
+        .downloaded_in_epoch = try batch_mod.toI64(completion.downloaded),
+        .seed_seconds = try batch_mod.toI64(completion.seed_seconds),
+        .obligation_state = .none,
+        .policy_generation = try batch_mod.toI64(completion.policy_generation),
+    };
+    if (try seedPolicy(main, pair.key.torrent_id)) |policy| {
+        if (policy.required_seed_seconds != 0 or policy.minimum_ratio_bp != 0) row.obligation_state = .open;
+        row.required_seed_seconds = policy.required_seed_seconds;
+        row.required_ratio_bp = policy.minimum_ratio_bp;
+        row.allowed_active_violations = policy.allowed_active_violations;
+        row.grace_until = try addSeconds(completion.completed_at, policy.completion_grace_seconds);
+        row.deadline_at = try addSeconds(
+            completion.completed_at,
+            @max(policy.completion_grace_seconds, policy.deadline_seconds),
+        );
+    }
+    _ = try model.Snatches.insert(tx, row);
+}
+
+fn seedPolicy(tx: *Tx, torrent_id: i64) !?model.SeedPolicy {
+    const link = try model.TorrentSeedPolicies.get(tx, .{torrent_id}) orelse return null;
+    const policy = try model.SeedPolicies.get(tx, .{link.policy_id}) orelse return null;
+    if (!policy.enabled) return null;
+    if (policy.required_seed_seconds < 0 or policy.minimum_ratio_bp < 0 or
+        policy.minimum_ratio_bp > std.math.maxInt(u32) or
+        policy.completion_grace_seconds < 0 or policy.deadline_seconds < 0 or
+        policy.allowed_active_violations < 0 or
+        policy.allowed_active_violations > std.math.maxInt(u32))
+        return error.InvalidSeedPolicyRecord;
+    return policy;
+}
+
+fn addSeconds(time: i64, seconds: i64) !i64 {
+    return std.math.add(i64, time, seconds) catch error.AccountingValueOutOfRange;
+}
+
+fn writeAddress(tx: *Tx, key: batch_mod.AddressKey, address: batch_mod.Address) !void {
+    const stored = try model.SourceAddresses.get(tx, .{ key.user_id, key.credential_id, key.fingerprint });
+    var row: model.SourceAddress = stored orelse .{
+        .user_id = key.user_id,
+        .credential_id = key.credential_id,
+        .address_fingerprint = key.fingerprint,
+        .family = address.family,
+        .first_seen_at = address.first_seen_at,
+        .last_seen_at = address.last_seen_at,
+    };
+    row.first_seen_at = @min(row.first_seen_at, address.first_seen_at);
+    row.last_seen_at = @max(row.last_seen_at, address.last_seen_at);
+    if (stored) |old|
+        try model.SourceAddresses.replace(tx, old, row)
+    else
+        _ = try model.SourceAddresses.insert(tx, row);
+}
+
+/// `records` finds the session numbers when `tx` belongs to the main file only.
+fn writeEvidence(store: *storage.Store, tx: *Tx, records: ?*Tx, batch: *const Batch, isolate: bool) !void {
+    for (batch.evidence.items) |event| {
+        if (try model.EvidenceEvents.exists(tx, .{event.observation_id})) continue;
+        _ = try model.EvidenceEvents.insert(tx, event);
+        tx.releaseRows();
+    }
+    for (batch.events.keys(), batch.events.values()) |key, event| {
+        if (isolate) {
+            var savepoint = try store.savepoint(tx);
+            defer savepoint.deinit();
+            // One damaged case must not hold up the accounts.
+            writeEvent(&savepoint, records orelse &savepoint, key, event) catch |err| {
+                try requireRecordError(err);
+                continue;
+            };
+            try savepoint.commit();
+        } else try writeEvent(tx, records orelse tx, key, event);
+        tx.releaseRows();
+    }
+}
+
+/// Coalesces into the newest open anomaly of the same identity and kind, or
+/// opens a new case.
+fn writeEvent(tx: *Tx, records: *Tx, key: batch_mod.EventKey, event: batch_mod.Event) RecordError!void {
+    const session_id: ?i64 = if (key.client) |fingerprint|
+        if (try model.Clients.get(records, .{ key.user_id, key.torrent_id, fingerprint })) |client| client.id else null
+    else
+        null;
+    const kind = @tagName(key.kind);
+    var newest = try model.Anomalies.scanIndex(
+        tx,
+        2,
+        .{ key.user_id, @as(?i64, key.torrent_id), session_id, kind, model.AnomalyState.open },
+        .{ .reverse = true },
+    );
+    defer newest.deinit();
+    if (try newest.next()) |existing| {
+        var row = existing;
+        row.severity = @max(row.severity, key.kind.severity());
+        row.evidence_json = key.kind.evidence();
+        row.first_seen_at = @min(row.first_seen_at, event.first_seen_at);
+        row.last_seen_at = @max(row.last_seen_at, event.last_seen_at);
+        row.count +|= event.count;
+        row.score_dirty = true;
+        try model.Anomalies.update(tx, row);
+        return;
+    }
+    _ = try model.Anomalies.insert(tx, .{
+        .user_id = key.user_id,
+        .torrent_id = key.torrent_id,
+        .session_id = session_id,
+        .kind = kind,
+        .severity = key.kind.severity(),
+        .evidence_json = key.kind.evidence(),
+        .first_seen_at = event.first_seen_at,
+        .last_seen_at = event.last_seen_at,
+        .count = event.count,
+        .state = .open,
+    });
+}
+
+/// Everything that can go wrong with one announce or its records.
+pub const RecordError = std.mem.Allocator.Error || storage.mdbx.Error || storage.codec.Error ||
+    storage.table.Error || error{
+    CorruptIndex,
+    InvalidStoredAccountingValue,
+    InvalidEvidenceKind,
+    AccountingValueOutOfRange,
+    ForeignKeyViolation,
+    InvalidObservationIdentity,
+    SessionIdentityMismatch,
+    CounterEpochExhausted,
+    MultiplierOutOfRange,
+    InvalidSeedInterval,
+    InvalidStoredSeedCoverage,
+    InvalidSeedPolicyRecord,
+    AccountingOverflow,
+    TransactionFinished,
+    /// From adding times of the settings.
+    Overflow,
+};
+
 /// Returns when `err` is about one record: it would fail in every retry.
 /// Passes on errors of the store. There is no `else`, so a new error does not
 /// compile until it is sorted into one of the two.
-fn requireRecordError(err: ApplyError) !void {
+pub fn requireRecordError(err: RecordError) !void {
     switch (err) {
         error.OutOfMemory,
         error.NotFound,
@@ -300,9 +585,11 @@ fn requireRecordError(err: ApplyError) !void {
         error.FileExists,
         error.FileNotFound,
         error.StorageFailure,
+        error.TransactionFinished,
         => |store_error| return store_error,
         error.Overflow,
         error.KeyTooLong,
+        error.InvalidKey,
         error.CorruptRecord,
         error.RecordTooLarge,
         error.ConstraintViolation,
@@ -310,791 +597,187 @@ fn requireRecordError(err: ApplyError) !void {
         error.UniqueViolation,
         error.CorruptIndex,
         error.RowNotFound,
-        error.AccountingOverflow,
         error.InvalidStoredAccountingValue,
         error.InvalidEvidenceKind,
         error.AccountingValueOutOfRange,
         error.ForeignKeyViolation,
-        error.AccountingIdentityConflict,
         error.InvalidObservationIdentity,
         error.SessionIdentityMismatch,
         error.CounterEpochExhausted,
         error.MultiplierOutOfRange,
         error.InvalidSeedInterval,
-        error.InvalidStoredSeedInterval,
         error.InvalidStoredSeedCoverage,
-        error.InvalidEvidenceCount,
         error.InvalidSeedPolicyRecord,
+        error.AccountingOverflow,
         => {},
     }
 }
 
 /// Stored data that no announce can cause.
-fn isDamage(err: ApplyError) bool {
+pub fn isDamage(err: RecordError) bool {
     return switch (err) {
         error.CorruptRecord,
         error.CorruptIndex,
         error.RowNotFound,
         error.InvalidStoredAccountingValue,
-        error.InvalidStoredSeedInterval,
         error.InvalidStoredSeedCoverage,
         => true,
         else => false,
     };
 }
 
-const ApplyError = @typeInfo(@typeInfo(@TypeOf(applyOne)).@"fn".return_type.?).error_union.error_set;
+/// Retention in small steps: each call looks at no more than `maximum_rows`
+/// records and deletes those that no rule can need any more.
+pub const Sweep = struct {
+    /// A client's next announce is credited against its record, and its seeding
+    /// counts for the completion the record names. After this time both start
+    /// afresh. The key-change check looks back 7 days at most. It is time that
+    /// the tracker has run, so a wrong clock deletes nothing.
+    pub const client_retention_seconds: i64 = 30 * 86_400;
 
-const Applied = union(enum) {
-    duplicate,
-    stale,
-    baseline,
-    update: bool,
-    reset,
-    evidence,
+    clients_from: ?struct { i64, i64, [16]u8 } = null,
+    addresses_from: ?struct { i64, i64, [16]u8 } = null,
+    clients_done: bool = false,
+
+    pub const Step = struct { removed: usize = 0, finished: bool = false };
+
+    pub fn step(self: *Sweep, target: Target, time: Time, maximum_rows: usize) !Step {
+        if (time.now < 0) return error.InvalidPruneTime;
+        if (maximum_rows == 0 or maximum_rows > maximum_prune_rows) return error.InvalidPruneBatch;
+        if (!self.clients_done) {
+            const Expired = struct {
+                records: *Tx,
+                cutoff: i64,
+                pub fn check(context: @This(), row: model.Client) !bool {
+                    if (row.seen_running >= context.cutoff) return false;
+                    if (row.completion == 0) return true;
+                    const completion = try model.Snatches.get(context.records, .{ row.user_id, row.torrent_id, row.completion }) orelse
+                        return true;
+                    return completion.obligation_state != .open and completion.obligation_state != .missed;
+                }
+            };
+            const part = try sweepTable(model.Clients, Expired, target.records, &self.clients_from, time.running -| client_retention_seconds, maximum_rows);
+            self.clients_done = part.finished;
+            return .{ .removed = part.removed };
+        }
+        const retention = retention: {
+            var tx = try target.main.read();
+            defer tx.deinit();
+            const policy = try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)}) orelse return error.AnomalyPolicyNotFound;
+            break :retention policy.retention_seconds;
+        };
+        const Expired = struct {
+            records: *Tx,
+            cutoff: i64,
+            pub fn check(context: @This(), row: model.SourceAddress) !bool {
+                return row.last_seen_at < context.cutoff;
+            }
+        };
+        const part = try sweepTable(model.SourceAddresses, Expired, target.records, &self.addresses_from, time.now -| retention, maximum_rows);
+        if (part.finished) self.* = .{};
+        return part;
+    }
 };
 
-/// Foreign keys: every accounting row references an existing user and
-/// torrent.
-fn requireIdentity(tx: *Tx, observation: observation_mod.Observation) !void {
-    if (!try model.Users.exists(tx, .{try toI64(observation.principal_id)}))
-        return error.ForeignKeyViolation;
-    if (!try model.Torrents.exists(tx, .{try toI64(observation.torrent_id)}))
-        return error.ForeignKeyViolation;
-}
-
-fn applyOne(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    options: reducer.Options,
-    evidence_policy: EvidencePolicy,
-    committed_at: i64,
-) !Applied {
-    if (observation.flags.direct_evidence != .none)
-        return if (try recordDirectEvidence(tx, observation))
-            .evidence
-        else
-            .duplicate;
-    if (try model.Ledger.getUnique(tx, 0, .{observation.observation_id}) != null)
-        return .duplicate;
-    try requireIdentity(tx, observation);
-
-    const process_epoch = std.mem.readInt(
-        u64,
-        observation.observation_id[0..8],
-        .big,
-    );
-    const loaded = try loadSession(tx, observation.session_tag);
-    if (loaded) |existing| {
-        if (existing.user_id != observation.principal_id or
-            existing.torrent_id != observation.torrent_id)
-            return error.AccountingIdentityConflict;
-    }
-    var siblings: Siblings = .{};
-    try siblings.load(tx, observation);
-    var reduction = try reducer.reduceShared(
-        if (loaded) |existing| existing.state else null,
-        if (loaded) |existing| existing.row.first_seen_at else 0,
-        siblings.states[0..siblings.len],
-        observation,
-        options,
-    );
-    const session_seed_seconds = reduction.seed_seconds_delta;
-    if (session_seed_seconds != 0) {
-        reduction.seed_seconds_delta = try creditSeedCoverage(
-            tx,
-            observation,
-            process_epoch,
-            session_seed_seconds,
-        );
-    }
-
-    var session_id: i64 = if (loaded) |existing| existing.row.id else 0;
-    if (reduction.disposition != .stale) {
-        if (loaded) |existing| {
-            try updateSession(tx, existing.row, reduction.next);
-        } else {
-            session_id = try insertSession(tx, observation, reduction.next);
-        }
-    }
-
-    const held_credit = if (observation.flags.hold_credit)
-        reduction.credited_upload_delta
-    else
-        0;
-    if (held_credit != 0) reduction.credited_upload_delta = 0;
-    try insertLedger(tx, observation, session_id, reduction, committed_at);
-    if (held_credit != 0)
-        try recordHeldCredit(tx, observation, held_credit);
-    try recordSource(tx, observation, session_id);
-    try recordAnomalies(
-        tx,
-        observation,
-        session_id,
-        if (loaded) |existing| existing.state else null,
-        reduction,
-        evidence_policy,
-    );
-    if (reduction.disposition != .stale) {
-        try updateAggregates(
-            tx,
-            observation,
-            session_id,
-            reduction,
-            session_seed_seconds - reduction.repeated_seed_seconds,
-            siblings.ids[0..siblings.len],
-        );
-    }
-
-    return switch (reduction.disposition) {
-        .stale => .stale,
-        .baseline => .baseline,
-        .update => .{ .update = reduction.snatch },
-        .counter_reset => .reset,
-    };
-}
-
-fn recordDirectEvidence(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-) !bool {
-    const kind_tag = @tagName(observation.flags.direct_evidence);
-    const kind = std.meta.stringToEnum(model.EvidenceKind, kind_tag) orelse
-        return error.InvalidEvidenceKind;
-    if (try model.EvidenceEvents.exists(tx, .{observation.observation_id}))
-        return false;
-    try requireIdentity(tx, observation);
-    _ = try model.EvidenceEvents.insert(tx, .{
-        .observation_id = observation.observation_id,
-        .user_id = try toI64(observation.principal_id),
-        .torrent_id = try toI64(observation.torrent_id),
-        .credential_id = try toI64(observation.credential_id),
-        .kind = kind,
-        .peer_fingerprint = observation.peer_fingerprint,
-        .source_fingerprint = observation.source_fingerprint,
-        .observed_at = observation.observed_wall_seconds,
-        .policy_generation = try toI64(observation.policy_generation),
-    });
-    try upsertAnomaly(
-        tx,
-        observation,
-        null,
-        kind_tag,
-        directEvidenceSeverity(observation.flags.direct_evidence),
-        directEvidenceDetail(observation.flags.direct_evidence),
-    );
-    return true;
-}
-
-fn directEvidenceSeverity(evidence: observation_mod.DirectEvidence) i64 {
-    return switch (evidence) {
-        .none => unreachable,
-        .principal_minimum_interval, .principal_rate_limit => 15,
-        .invalid_completion => 20,
-        .principal_source_prefix_limit => 25,
-        .principal_session_limit,
-        .principal_leech_torrent_limit,
-        .principal_seed_torrent_limit,
-        .principal_torrent_session_limit,
-        => 20,
-    };
-}
-
-fn directEvidenceDetail(evidence: observation_mod.DirectEvidence) []const u8 {
-    return switch (evidence) {
-        .none => unreachable,
-        .principal_session_limit => "{\"detail\":\"principal_session_limit_rejected\"}",
-        .principal_leech_torrent_limit => "{\"detail\":\"principal_leech_torrent_limit_rejected\"}",
-        .principal_seed_torrent_limit => "{\"detail\":\"principal_seed_torrent_limit_rejected\"}",
-        .principal_torrent_session_limit => "{\"detail\":\"principal_torrent_session_limit_rejected\"}",
-        .principal_source_prefix_limit => "{\"detail\":\"principal_source_prefix_limit_rejected\"}",
-        .principal_rate_limit => "{\"detail\":\"principal_rate_limit_rejected\"}",
-        .principal_minimum_interval => "{\"detail\":\"principal_minimum_interval_rejected\"}",
-        .invalid_completion => "{\"detail\":\"completed_event_with_nonzero_left_rejected\"}",
-    };
-}
-
-fn loadEvidencePolicy(tx: *Tx) !EvidencePolicy {
-    const policy = try model.AnomalyPolicies.get(tx, .{@as(i64, 1)}) orelse
-        return error.AnomalyPolicyNotFound;
-    return .{
-        .maximum_upload_bytes_per_second = try fromI64(policy.maximum_upload_bytes_per_second),
-        .maximum_download_bytes_per_second = try fromI64(policy.maximum_download_bytes_per_second),
-        .large_baseline_bytes = try fromI64(policy.large_baseline_bytes),
-        .identity_window_seconds = try fromI64(policy.identity_window_seconds),
-        .maximum_keys_per_peer = std.math.cast(u32, policy.maximum_keys_per_peer) orelse
-            return error.InvalidAnomalyPolicy,
-        .maximum_sources_per_credential = std.math.cast(u32, policy.maximum_sources_per_credential) orelse
-            return error.InvalidAnomalyPolicy,
-    };
-}
-
-fn loadSession(tx: *Tx, session_tag: [16]u8) !?LoadedSession {
-    const row = try model.Sessions.getUnique(tx, 0, .{session_tag}) orelse return null;
-    return .{
-        .row = row,
-        .user_id = try fromI64(row.user_id),
-        .torrent_id = try fromI64(row.torrent_id),
-        .state = try sessionStateOf(row),
-    };
-}
-
-/// The most recent sessions of the same client under other announce keys.
-/// Every announce raises the newest of them, so a few are enough, however many
-/// keys a client invents.
-const Siblings = struct {
-    const capacity = 8;
-    states: [capacity]reducer.SessionState = undefined,
-    ids: [capacity]i64 = undefined,
-    len: usize = 0,
-
-    fn load(self: *Siblings, tx: *Tx, observation: observation_mod.Observation) !void {
-        var rows = try model.Sessions.scanIndex(tx, 2, .{
-            try toI64(observation.principal_id),
-            try toI64(observation.torrent_id),
-            observation.peer_fingerprint,
-        }, .{ .reverse = true });
+/// Looks with a read transaction, so the writer is free unless something has
+/// expired.
+fn sweepTable(
+    comptime T: type,
+    comptime Expired: type,
+    store: *storage.Store,
+    position: anytype,
+    cutoff: i64,
+    maximum_rows: usize,
+) !Sweep.Step {
+    var result: Sweep.Step = .{};
+    var next: @TypeOf(position.*) = null;
+    var reader = try store.read();
+    defer reader.deinit();
+    var expired: std.ArrayList(@typeInfo(@TypeOf(position.*)).optional.child) = .empty;
+    defer expired.deinit(store.allocator);
+    {
+        var rows = if (position.*) |from| try T.scanFrom(&reader, from, .{}) else try T.scan(&reader, .{}, .{});
         defer rows.deinit();
-        while (self.len < capacity) {
-            const row = try rows.next() orelse break;
-            if (std.mem.eql(u8, &row.private_session_tag, &observation.session_tag)) continue;
-            self.states[self.len] = try sessionStateOf(row);
-            self.ids[self.len] = row.id;
-            self.len += 1;
-        }
+        var seen: usize = 0;
+        while (try rows.nextEntry()) |entry| : (seen += 1) {
+            // Damaged records stay for the integrity check to find.
+            const row = T.decode(&reader, entry.value) catch |err| if (err == error.CorruptRecord) continue else return err;
+            const key = .{ @field(row, T.primary_key[0]), @field(row, T.primary_key[1]), @field(row, T.primary_key[2]) };
+            if (seen >= maximum_rows) {
+                next = key;
+                break;
+            }
+            row.validate() catch continue;
+            if (try (Expired{ .records = &reader, .cutoff = cutoff }).check(row)) try expired.append(store.allocator, key);
+        } else result.finished = true;
     }
-};
+    if (expired.items.len != 0) {
+        var tx = try store.write();
+        defer tx.deinit();
+        for (expired.items) |key| {
+            // It may have come back since.
+            const row = try T.get(&tx, key) orelse continue;
+            if (!try (Expired{ .records = &tx, .cutoff = cutoff }).check(row)) continue;
+            try T.deleteRow(&tx, row);
+            result.removed += 1;
+        }
+        try tx.commit();
+    }
+    position.* = next;
+    return result;
+}
 
-fn sessionStateOf(row: model.AccountingSession) !reducer.SessionState {
-    return .{
-        .process_epoch = try fromI64(row.process_epoch),
-        .session_tag = row.private_session_tag,
-        .session_incarnation = try fromI64(row.session_incarnation),
-        .last_sequence = try fromI64(row.last_sequence),
-        .counter_epoch = try fromI64(row.counter_epoch),
-        .last_uploaded = try fromI64(row.last_uploaded),
-        .last_downloaded = try fromI64(row.last_downloaded),
-        .last_left = try fromI64(row.last_left),
-        .last_monotonic_seconds = try fromI64(row.last_monotonic_seconds),
-        .last_wall_seconds = row.last_seen_at,
-        .completed_in_epoch = row.completed_in_epoch,
-        .epoch_downloaded = try fromI64(row.epoch_downloaded),
-        .stopped = row.state == .stopped,
+/// Reduces and writes some announces at once, without a pipeline.
+pub fn applyBatch(
+    store: *storage.Store,
+    observations: []const observation_mod.Observation,
+    options: reducer.Options,
+    now: i64,
+) !Result {
+    var batch: Batch = .{ .allocator = store.allocator };
+    defer batch.deinit();
+    var rejections: Rejections = .{};
+    var number: u64 = undefined;
+    var running: i64 = undefined;
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        number = try lastBatch(&tx) + 1;
+        running = try runningSeconds(&tx);
+        const policy = try batch_mod.Policy.load(&tx);
+        for (observations) |observation|
+            _ = try reduce(&batch, .{ .records = &tx, .main = &tx }, policy, options, observation, &rejections);
+    }
+    var result = try write(.{ .records = store, .main = store }, &batch, number, .{ .now = now, .running = running });
+    if (rejections.last) |last|
+        result.rejections.add(.{ .user_id = last.user_id, .torrent_id = last.torrent_id }, rejections.count, last.reason, last.damaged);
+    return result;
+}
+
+/// `Batch.apply`, with announces that can never be accounted counted instead of
+/// returned as an error. Null for those. An error is about the store.
+pub fn reduce(
+    batch: *Batch,
+    source: batch_mod.Source,
+    policy: batch_mod.Policy,
+    options: reducer.Options,
+    observation: observation_mod.Observation,
+    rejections: *Rejections,
+) !?batch_mod.Applied {
+    const key: batch_mod.PairKey = .{
+        .user_id = std.math.cast(i64, observation.principal_id) orelse 0,
+        .torrent_id = std.math.cast(i64, observation.torrent_id) orelse 0,
     };
-}
-
-fn applySessionState(row: *model.AccountingSession, state: reducer.SessionState) !void {
-    row.process_epoch = try toI64(state.process_epoch);
-    row.session_incarnation = try toI64(state.session_incarnation);
-    row.counter_epoch = try toI64(state.counter_epoch);
-    row.last_sequence = try toI64(state.last_sequence);
-    row.last_uploaded = try toI64(state.last_uploaded);
-    row.last_downloaded = try toI64(state.last_downloaded);
-    row.last_left = try toI64(state.last_left);
-    row.last_seen_at = state.last_wall_seconds;
-    row.stopped_at = if (state.stopped) state.last_wall_seconds else null;
-    row.state = sessionState(state);
-    row.last_monotonic_seconds = try toI64(state.last_monotonic_seconds);
-    row.completed_in_epoch = state.completed_in_epoch;
-    row.epoch_downloaded = try toI64(state.epoch_downloaded);
-}
-
-fn insertSession(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    state: reducer.SessionState,
-) !i64 {
-    var row: model.AccountingSession = .{
-        .process_epoch = 0,
-        .private_session_tag = state.session_tag,
-        .user_id = try toI64(observation.principal_id),
-        .torrent_id = try toI64(observation.torrent_id),
-        .peer_fingerprint = observation.peer_fingerprint,
-        .announce_key = observation.announce_key,
-        .first_seen_at = state.last_wall_seconds,
-        .last_seen_at = state.last_wall_seconds,
-        .state = .leecher,
+    // Cheap, because any user can send these.
+    if (observation.flags.direct_evidence == .none and !reducer.usableCounters(observation)) {
+        rejections.add(key, 1, "counter_out_of_range", false);
+        return null;
+    }
+    return batch.apply(source, policy, options, observation) catch |err| {
+        try requireRecordError(err);
+        rejections.add(key, 1, @errorName(err), isDamage(err));
+        return null;
     };
-    try applySessionState(&row, state);
-    const stored = try model.Sessions.insert(tx, row);
-    return stored.id;
-}
-
-fn updateSession(
-    tx: *Tx,
-    existing: model.AccountingSession,
-    state: reducer.SessionState,
-) !void {
-    var row = existing;
-    try applySessionState(&row, state);
-    try model.Sessions.update(tx, row);
-}
-
-fn insertLedger(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    session_id: i64,
-    reduction: reducer.Reduction,
-    committed_at: i64,
-) !void {
-    _ = try model.Ledger.insert(tx, .{
-        .observed_at = observation.observed_wall_seconds,
-        .committed_at = committed_at,
-        .user_id = try toI64(observation.principal_id),
-        .torrent_id = try toI64(observation.torrent_id),
-        .session_id = if (session_id == 0) null else session_id,
-        .kind = ledgerKind(observation, reduction),
-        .raw_upload_delta = try toI64(reduction.raw_upload_delta),
-        .raw_download_delta = try toI64(reduction.raw_download_delta),
-        .credited_upload_delta = try toI64(reduction.credited_upload_delta),
-        .charged_download_delta = try toI64(reduction.charged_download_delta),
-        .seed_seconds_delta = try toI64(reduction.seed_seconds_delta),
-        .source_observation_id = observation.observation_id,
-        .policy_generation = try toI64(observation.policy_generation),
-        .detail_code = if (reduction.counter_reset_anomaly)
-            "counter_reset"
-        else if (reduction.time_regression_anomaly)
-            "monotonic_time_regression"
-        else
-            null,
-    });
-}
-
-fn recordHeldCredit(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    amount: u64,
-) !void {
-    _ = try model.HeldCredits.insert(tx, .{
-        .source_observation_id = observation.observation_id,
-        .user_id = try toI64(observation.principal_id),
-        .torrent_id = try toI64(observation.torrent_id),
-        .amount = try toI64(amount),
-        .policy_generation = try toI64(observation.policy_generation),
-        .held_at = observation.observed_wall_seconds,
-        .state = .held,
-    });
-}
-
-fn recordSource(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    session_id: i64,
-) !void {
-    const user_id = try toI64(observation.principal_id);
-    const session: ?i64 = if (session_id == 0) null else session_id;
-    const family: i64 = if (observation.source_family == .v4) 4 else 6;
-    if (session != null) {
-        if (try model.IpHistoryTable.getUnique(tx, 0, .{
-            user_id,
-            session,
-            family,
-            observation.source_fingerprint,
-        })) |existing| {
-            var row = existing;
-            row.last_seen_at = @max(row.last_seen_at, observation.observed_wall_seconds);
-            try model.IpHistoryTable.update(tx, row);
-            return;
-        }
-    }
-    _ = try model.IpHistoryTable.insert(tx, .{
-        .user_id = user_id,
-        .session_id = session,
-        .family = family,
-        .address_fingerprint = observation.source_fingerprint,
-        .first_seen_at = observation.observed_wall_seconds,
-        .last_seen_at = observation.observed_wall_seconds,
-        .credential_id = try toI64(observation.credential_id),
-    });
-}
-
-fn recordAnomalies(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    session_id: i64,
-    previous: ?reducer.SessionState,
-    reduction: reducer.Reduction,
-    policy: EvidencePolicy,
-) !void {
-    const session: ?i64 = session_id;
-    if (reduction.counter_reset_anomaly)
-        try upsertAnomaly(tx, observation, session, "counter_reset", 30, "{\"detail\":\"counter_reset\"}");
-    if (reduction.time_regression_anomaly)
-        try upsertAnomaly(tx, observation, session, "monotonic_time_regression", 20, "{\"detail\":\"monotonic_time_regression\"}");
-    if (reduction.disposition == .stale)
-        try upsertAnomaly(tx, observation, session, "stale_sequence", 15, "{\"detail\":\"stale_session_sequence\"}");
-    if (observation.client_classification == .warned)
-        try upsertAnomaly(tx, observation, session, "client_claim_warning", 10, "{\"detail\":\"spoofable_client_claim\"}");
-    if (policy.large_baseline_bytes != 0 and
-        reduction.disposition == .baseline and
-        (observation.uploaded >= policy.large_baseline_bytes or
-            observation.downloaded >= policy.large_baseline_bytes))
-        try upsertAnomaly(tx, observation, session, "large_baseline", 20, "{\"detail\":\"large_uncredited_baseline\"}");
-
-    if (previous) |prior| {
-        if (observation.event == .started and !prior.stopped)
-            try upsertAnomaly(tx, observation, session, "unexpected_started", 10, "{\"detail\":\"started_while_session_active\"}");
-        if (observation.event == .completed and
-            prior.completed_in_epoch and !reduction.snatch)
-            try upsertAnomaly(tx, observation, session, "duplicate_completion", 10, "{\"detail\":\"completion_already_recorded\"}");
-        if (prior.stopped and observation.event != .started and
-            observation.event != .stopped)
-            try upsertAnomaly(tx, observation, session, "ghost_reappearance", 25, "{\"detail\":\"stopped_session_reappeared\"}");
-        if (reduction.disposition == .update and
-            reduction.raw_download_delta != 0 and
-            observation.left > prior.last_left)
-            try upsertAnomaly(tx, observation, session, "left_counter_mismatch", 20, "{\"detail\":\"left_increased_with_download\"}");
-    }
-    if (reduction.disposition == .update) {
-        // Reports of two sockets can overtake each other on the way here.
-        const socket_delay_seconds = 60;
-        const elapsed = if (reduction.counted_from_seconds) |from|
-            observation.observed_monotonic_seconds -| from +| socket_delay_seconds
-        else if (previous) |prior|
-            observation.observed_monotonic_seconds -| prior.last_monotonic_seconds
-        else
-            0;
-        if (elapsed != 0) {
-            if (exceedsRate(reduction.raw_upload_delta, elapsed, policy.maximum_upload_bytes_per_second))
-                try upsertAnomaly(tx, observation, session, "upload_speed_envelope", 35, "{\"detail\":\"upload_delta_above_envelope\"}");
-            if (exceedsRate(reduction.raw_download_delta, elapsed, policy.maximum_download_bytes_per_second))
-                try upsertAnomaly(tx, observation, session, "download_speed_envelope", 35, "{\"detail\":\"download_delta_above_envelope\"}");
-        }
-    }
-
-    const cutoff = @max(
-        @as(i64, 0),
-        observation.observed_wall_seconds -
-            @min(
-                observation.observed_wall_seconds,
-                @as(i64, @intCast(policy.identity_window_seconds)),
-            ),
-    );
-    if (policy.maximum_keys_per_peer != 0 and
-        observation.flags.inserted_session and
-        try distinctPeerKeys(tx, observation, cutoff) > policy.maximum_keys_per_peer)
-        try upsertAnomaly(tx, observation, session, "peer_key_churn", 25, "{\"detail\":\"peer_exceeded_distinct_key_window\"}");
-    if (policy.maximum_sources_per_credential != 0 and
-        try distinctCredentialSources(tx, observation, cutoff) > policy.maximum_sources_per_credential)
-        try upsertAnomaly(tx, observation, session, "credential_source_churn", 30, "{\"detail\":\"credential_exceeded_source_window\"}");
-}
-
-/// Coalesces into the newest open anomaly of the same identity and kind,
-/// or opens a new case.
-fn upsertAnomaly(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    session_id: ?i64,
-    kind: []const u8,
-    severity: i64,
-    evidence: []const u8,
-) !void {
-    const user_id = try toI64(observation.principal_id);
-    const torrent_id: ?i64 = try toI64(observation.torrent_id);
-    var newest = try model.Anomalies.scanIndex(
-        tx,
-        2,
-        .{ user_id, torrent_id, session_id, kind, model.AnomalyState.open },
-        .{ .reverse = true },
-    );
-    defer newest.deinit();
-    if (try newest.next()) |existing| {
-        var row = existing;
-        row.severity = @max(row.severity, severity);
-        row.evidence_json = evidence;
-        row.last_seen_at = @max(row.last_seen_at, observation.observed_wall_seconds);
-        if (row.count != std.math.maxInt(i64)) row.count += 1;
-        row.score_dirty = true;
-        try model.Anomalies.update(tx, row);
-        return;
-    }
-    _ = try model.Anomalies.insert(tx, .{
-        .user_id = user_id,
-        .torrent_id = torrent_id,
-        .session_id = session_id,
-        .kind = kind,
-        .severity = severity,
-        .evidence_json = evidence,
-        .first_seen_at = observation.observed_wall_seconds,
-        .last_seen_at = observation.observed_wall_seconds,
-        .state = .open,
-    });
-}
-
-fn distinctPeerKeys(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    cutoff: i64,
-) !u32 {
-    const user_id = try toI64(observation.principal_id);
-    const torrent_id = try toI64(observation.torrent_id);
-    var keys: std.AutoHashMapUnmanaged(i64, void) = .empty;
-    var rows = try model.Sessions.scanIndexFrom(
-        tx,
-        2,
-        .{ user_id, torrent_id, observation.peer_fingerprint },
-        .{ user_id, torrent_id, observation.peer_fingerprint, cutoff },
-        .{},
-    );
-    defer rows.deinit();
-    while (try rows.next()) |row| try keys.put(tx.allocator(), row.announce_key, {});
-    return std.math.cast(u32, keys.count()) orelse error.InvalidEvidenceCount;
-}
-
-fn distinctCredentialSources(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    cutoff: i64,
-) !u32 {
-    const credential: ?i64 = try toI64(observation.credential_id);
-    var sources: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
-    var rows = try model.IpHistoryTable.scanIndexFrom(
-        tx,
-        1,
-        .{credential},
-        .{ credential, cutoff },
-        .{},
-    );
-    defer rows.deinit();
-    while (try rows.next()) |row| try sources.put(tx.allocator(), row.address_fingerprint, {});
-    return std.math.cast(u32, sources.count()) orelse error.InvalidEvidenceCount;
-}
-
-/// Totals stop at the largest value they can hold.
-fn addTotal(value: i64, delta: u64) !i64 {
-    return value +| try toI64(delta);
-}
-
-fn updateAggregates(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    session_id: i64,
-    reduction: reducer.Reduction,
-    session_seed_seconds: u64,
-    sibling_ids: []const i64,
-) !void {
-    const user_id = try toI64(observation.principal_id);
-    const torrent_id = try toI64(observation.torrent_id);
-    const snatch_delta: u64 = @intFromBool(reduction.snatch);
-    if (try model.UserTotalsTable.get(tx, .{user_id})) |existing| {
-        var totals = existing;
-        totals.raw_uploaded = try addTotal(totals.raw_uploaded, reduction.raw_upload_delta);
-        totals.raw_downloaded = try addTotal(totals.raw_downloaded, reduction.raw_download_delta);
-        totals.credited_uploaded = try addTotal(totals.credited_uploaded, reduction.credited_upload_delta);
-        totals.charged_downloaded = try addTotal(totals.charged_downloaded, reduction.charged_download_delta);
-        totals.seed_seconds = try addTotal(totals.seed_seconds, reduction.seed_seconds_delta);
-        totals.snatches = try addTotal(totals.snatches, snatch_delta);
-        totals.updated_at = observation.observed_wall_seconds;
-        try model.UserTotalsTable.update(tx, totals);
-    }
-
-    if (try model.UserTorrentTotalsTable.get(tx, .{ user_id, torrent_id })) |existing| {
-        var totals = existing;
-        totals.raw_uploaded = try addTotal(totals.raw_uploaded, reduction.raw_upload_delta);
-        totals.raw_downloaded = try addTotal(totals.raw_downloaded, reduction.raw_download_delta);
-        totals.credited_uploaded = try addTotal(totals.credited_uploaded, reduction.credited_upload_delta);
-        totals.charged_downloaded = try addTotal(totals.charged_downloaded, reduction.charged_download_delta);
-        totals.seed_seconds = try addTotal(totals.seed_seconds, reduction.seed_seconds_delta);
-        totals.snatches = try addTotal(totals.snatches, snatch_delta);
-        totals.last_activity_at = observation.observed_wall_seconds;
-        try model.UserTorrentTotalsTable.update(tx, totals);
-    } else {
-        _ = try model.UserTorrentTotalsTable.insert(tx, .{
-            .user_id = user_id,
-            .torrent_id = torrent_id,
-            .raw_uploaded = try toI64(reduction.raw_upload_delta),
-            .raw_downloaded = try toI64(reduction.raw_download_delta),
-            .credited_uploaded = try toI64(reduction.credited_upload_delta),
-            .charged_downloaded = try toI64(reduction.charged_download_delta),
-            .seed_seconds = try toI64(reduction.seed_seconds_delta),
-            .snatches = try toI64(snatch_delta),
-            .last_activity_at = observation.observed_wall_seconds,
-        });
-    }
-
-    if (reduction.snatch) {
-        const seed_policy = try loadSeedPolicy(tx, observation.torrent_id);
-        const has_obligation = if (seed_policy) |selected|
-            selected.required_seed_seconds != 0 or
-                selected.minimum_ratio_bp != 0
-        else
-            false;
-        const grace_until: ?i64 = if (seed_policy) |selected|
-            try addWallSeconds(
-                observation.observed_wall_seconds,
-                selected.completion_grace_seconds,
-            )
-        else
-            null;
-        const deadline_at: ?i64 = if (seed_policy) |selected|
-            try addWallSeconds(
-                observation.observed_wall_seconds,
-                @max(
-                    selected.completion_grace_seconds,
-                    selected.deadline_seconds,
-                ),
-            )
-        else
-            null;
-        _ = try model.Snatches.insert(tx, .{
-            .user_id = user_id,
-            .torrent_id = torrent_id,
-            .session_id = session_id,
-            .completed_at = observation.observed_wall_seconds,
-            .downloaded_in_epoch = try toI64(reduction.next.epoch_downloaded),
-            .obligation_state = if (has_obligation) .open else .none,
-            .deadline_at = deadline_at,
-            .required_seed_seconds = if (seed_policy) |selected|
-                try toI64(selected.required_seed_seconds)
-            else
-                0,
-            .required_ratio_bp = if (seed_policy) |selected| selected.minimum_ratio_bp else 0,
-            .grace_until = grace_until,
-            .policy_generation = try toI64(observation.policy_generation),
-            .allowed_active_violations = if (seed_policy) |selected|
-                selected.allowed_active_violations
-            else
-                0,
-        });
-    }
-    if (session_seed_seconds != 0) {
-        // The client's newest snatch accrues its seeding, whichever of its
-        // keys reported the completion.
-        var latest = try newestSnatch(tx, session_id);
-        for (sibling_ids) |sibling_id| {
-            const snatch = try newestSnatch(tx, sibling_id) orelse continue;
-            if (latest == null or snatch.id > latest.?.id) latest = snatch;
-        }
-        if (latest) |found| {
-            var row = found;
-            row.seed_seconds = try addTotal(row.seed_seconds, session_seed_seconds);
-            try model.Snatches.update(tx, row);
-        }
-    }
-}
-
-fn newestSnatch(tx: *Tx, session_id: i64) !?model.Snatch {
-    var latest: ?model.Snatch = null;
-    var rows = try model.Snatches.scanIndex(tx, 0, .{session_id}, .{});
-    defer rows.deinit();
-    while (try rows.next()) |row| {
-        if (latest == null or row.id > latest.?.id) latest = row;
-    }
-    return latest;
-}
-
-fn loadSeedPolicy(tx: *Tx, torrent_id: u64) !?SeedPolicySnapshot {
-    const link = try model.TorrentSeedPolicies.get(tx, .{try toI64(torrent_id)}) orelse return null;
-    const policy = try model.SeedPolicies.get(tx, .{link.policy_id}) orelse return null;
-    if (!policy.enabled) return null;
-    if (policy.required_seed_seconds < 0 or policy.minimum_ratio_bp < 0 or
-        policy.minimum_ratio_bp > std.math.maxInt(u32) or
-        policy.completion_grace_seconds < 0 or policy.deadline_seconds < 0 or
-        policy.allowed_active_violations < 0 or
-        policy.allowed_active_violations > std.math.maxInt(u32))
-        return error.InvalidSeedPolicyRecord;
-    return .{
-        .required_seed_seconds = @intCast(policy.required_seed_seconds),
-        .minimum_ratio_bp = @intCast(policy.minimum_ratio_bp),
-        .completion_grace_seconds = @intCast(policy.completion_grace_seconds),
-        .deadline_seconds = @intCast(policy.deadline_seconds),
-        .allowed_active_violations = @intCast(policy.allowed_active_violations),
-    };
-}
-
-fn exceedsRate(delta: u64, elapsed: u64, maximum: u64) bool {
-    if (maximum == 0 or elapsed == 0) return false;
-    const envelope = std.math.mul(u64, elapsed, maximum) catch
-        std.math.maxInt(u64);
-    return delta > envelope;
-}
-
-fn addWallSeconds(now: i64, seconds: u64) !i64 {
-    if (now < 0 or seconds > std.math.maxInt(i64))
-        return error.AccountingValueOutOfRange;
-    return std.math.add(i64, now, @intCast(seconds)) catch
-        return error.AccountingValueOutOfRange;
-}
-
-/// Merges the new seeding interval with every stored interval it overlaps
-/// or touches and returns only the newly covered seconds, so overlapping
-/// sessions of one principal never double-credit seed time.
-fn creditSeedCoverage(
-    tx: *Tx,
-    observation: observation_mod.Observation,
-    process_epoch: u64,
-    session_seconds: u64,
-) !u64 {
-    const end_seconds = observation.observed_monotonic_seconds;
-    if (session_seconds > end_seconds)
-        return error.InvalidSeedInterval;
-    const start_seconds = end_seconds - session_seconds;
-    var merged_start = start_seconds;
-    var merged_end = end_seconds;
-    var existing_coverage: u64 = 0;
-    const epoch = try toI64(process_epoch);
-    const user_id = try toI64(observation.principal_id);
-    const torrent_id = try toI64(observation.torrent_id);
-    var overlapping: std.ArrayList(model.SeedCoverageInterval) = .empty;
-    var rows = try model.SeedCoverage.scan(tx, .{ epoch, user_id, torrent_id }, .{});
-    defer rows.deinit();
-    while (try rows.next()) |row| {
-        const start = try fromI64(row.start_monotonic_seconds);
-        const end = try fromI64(row.end_monotonic_seconds);
-        if (end <= start) return error.InvalidStoredSeedInterval;
-        if (end < start_seconds or start > end_seconds) continue;
-        existing_coverage = try std.math.add(u64, existing_coverage, end - start);
-        merged_start = @min(merged_start, start);
-        merged_end = @max(merged_end, end);
-        try overlapping.append(tx.allocator(), row);
-    }
-    for (overlapping.items) |row| try model.SeedCoverage.deleteRow(tx, row);
-    _ = try model.SeedCoverage.insert(tx, .{
-        .process_epoch = epoch,
-        .user_id = user_id,
-        .torrent_id = torrent_id,
-        .start_monotonic_seconds = try toI64(merged_start),
-        .end_monotonic_seconds = try toI64(merged_end),
-    });
-
-    const merged_coverage = merged_end - merged_start;
-    if (existing_coverage > merged_coverage)
-        return error.InvalidStoredSeedCoverage;
-    return merged_coverage - existing_coverage;
-}
-
-fn sessionState(state: reducer.SessionState) model.SessionState {
-    if (state.stopped) return .stopped;
-    return if (state.last_left == 0) .seeder else .leecher;
-}
-
-fn ledgerKind(
-    observation: observation_mod.Observation,
-    reduction: reducer.Reduction,
-) []const u8 {
-    if (reduction.disposition == .stale) return "stale";
-    if (observation.event == .stopped)
-        return if (observation.flags.removed_session)
-            "stopped"
-        else
-            "endpoint_stopped";
-    if (reduction.snatch) return "completion";
-    return switch (reduction.disposition) {
-        .baseline => "baseline",
-        .update => "update",
-        .counter_reset => "counter_reset",
-        .stale => unreachable,
-    };
-}
-
-fn toI64(value: u64) !i64 {
-    if (value > std.math.maxInt(i64)) return error.AccountingValueOutOfRange;
-    return @intCast(value);
-}
-
-fn fromI64(value: i64) !u64 {
-    if (value < 0) return error.InvalidStoredAccountingValue;
-    return @intCast(value);
 }
 
 fn fixture(
@@ -1171,7 +854,7 @@ fn anomalyCount(tx: *Tx, kind: []const u8) !i64 {
     return error.TestExpectedAnomaly;
 }
 
-test "batch writer is cumulative, idempotent, ordered, and transactional" {
+test "announces of several batches add up, and bad ones leave nothing behind" {
     var fixture_store = try storage.TestStore.init(std.testing.allocator);
     defer fixture_store.deinit(std.testing.allocator);
     const store = &fixture_store.store;
@@ -1211,11 +894,8 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
 
     const first = try applyBatch(store, &.{ baseline_observation, update, completion }, testing_options, 1030);
     try std.testing.expectEqual(@as(usize, 3), first.committed);
-    try std.testing.expectEqual(@as(usize, 1), first.snatches);
-
-    const duplicate = try applyBatch(store, &.{completion}, testing_options, 1040);
-    try std.testing.expectEqual(@as(usize, 1), duplicate.duplicates);
-    try std.testing.expectEqual(@as(usize, 0), duplicate.committed);
+    // The same completion again earns nothing, see the totals below.
+    _ = try applyBatch(store, &.{completion}, testing_options, 1040);
 
     var stale = update;
     std.mem.writeInt(u64, stale.observation_id[8..16], 4, .big);
@@ -1240,9 +920,7 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
     stopped.observed_monotonic_seconds = 4010;
     stopped.observed_wall_seconds = 1060;
     const second = try applyBatch(store, &.{ stale, seeding, reset, stopped }, testing_options, 1070);
-    try std.testing.expectEqual(@as(usize, 1), second.stale);
     try std.testing.expectEqual(@as(usize, 4), second.committed);
-    try std.testing.expectEqual(@as(usize, 1), second.resets);
 
     {
         var tx = try store.read();
@@ -1254,7 +932,10 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
         try std.testing.expectEqual(@as(i64, 50), totals.charged_downloaded);
         try std.testing.expectEqual(@as(i64, 1925), totals.seed_seconds);
         try std.testing.expectEqual(@as(i64, 1), totals.snatches);
-        try std.testing.expectEqual(@as(u64, 7), try model.Ledger.count(&tx));
+        const pair = (try model.UserTorrentTotalsTable.get(&tx, .{ 1, 1 })).?;
+        try std.testing.expectEqual(@as(i64, 110), pair.raw_uploaded);
+        try std.testing.expectEqual(@as(i64, 1925), pair.seed_seconds);
+        try std.testing.expectEqual(@as(i64, 1060), pair.last_activity_at);
         const snatches = try model.Snatches.collect(&tx, .{});
         try std.testing.expectEqual(@as(usize, 1), snatches.len);
         const snatch = snatches[0];
@@ -1267,16 +948,19 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
         try std.testing.expectEqual(@as(?i64, 2020), snatch.deadline_at);
         try std.testing.expectEqual(@as(i64, 1), snatch.policy_generation);
         try std.testing.expectEqual(@as(i64, 2), snatch.allowed_active_violations);
-        const sessions = try model.Sessions.collect(&tx, .{});
+        const sessions = try model.Clients.collect(&tx, .{});
         try std.testing.expectEqual(@as(usize, 1), sessions.len);
-        try std.testing.expectEqual(model.SessionState.stopped, sessions[0].state);
-        try std.testing.expectEqual(@as(i64, 6), sessions[0].last_sequence);
-        try std.testing.expectEqual(@as(u64, 1), try model.IpHistoryTable.count(&tx));
+        try std.testing.expectEqual(snatch.session_id, sessions[0].id);
+        try std.testing.expectEqual(model.SessionState.stopped, sessions[0].state());
+        try std.testing.expectEqual(@as(u64, 6), sessions[0].latest().last_sequence);
+        try std.testing.expectEqual(@as(u64, 1), try model.SourceAddresses.count(&tx));
+        try std.testing.expectEqual(@as(i64, 2), try anomalyCount(&tx, "stale_sequence"));
         try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, "counter_reset", .open));
     }
 
     var valid = fixture(10, 1);
     valid.session_tag = @splat(10);
+    valid.announce_key = 10;
     valid.session_incarnation = 2;
     var invalid = fixture(11, 1);
     invalid.session_tag = @splat(11);
@@ -1284,11 +968,14 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
     invalid.torrent_id = 999;
     const mixed = try applyBatch(store, &.{ invalid, valid, invalid }, testing_options, 1080);
     try std.testing.expectEqual(@as(usize, 1), mixed.committed);
-    try std.testing.expectEqual(@as(usize, 2), mixed.rejected);
-    try std.testing.expectEqual(@as(u64, 999), mixed.rejection.?.torrent_id);
+    try std.testing.expectEqual(@as(usize, 2), mixed.rejections.count);
+    try std.testing.expectEqual(@as(i64, 999), mixed.rejections.last.?.torrent_id);
     var tx = try store.read();
     defer tx.deinit();
-    try std.testing.expectEqual(@as(u64, 8), try model.Ledger.count(&tx));
+    try std.testing.expectEqual(@as(u64, 1), try model.UserTorrentTotalsTable.count(&tx));
+    try std.testing.expectEqual(@as(usize, 2), (try model.Clients.collect(&tx, .{}))[0].keys.len);
+    tx.abort();
+    try store.integrityCheck(std.testing.allocator);
 }
 
 test "evidence policy coalesces fixed traffic identity and claim anomalies" {
@@ -1383,21 +1070,10 @@ test "evidence pruning is bounded and preserves active anomaly cases" {
                 .updated_at = 1,
             });
         }
-        for ([_][2]i64{ .{ 1, 1000 }, .{ 1, 1001 }, .{ 190000, 190000 } }) |times| {
-            _ = try model.IpHistoryTable.insert(&tx, .{
-                .user_id = 1,
-                .family = 6,
-                .address_fingerprint = @splat(0),
-                .first_seen_at = times[0],
-                .last_seen_at = times[1],
-            });
-        }
         try tx.commit();
     }
     const first = try pruneEvidence(store, 200_000, 3);
-    try std.testing.expectEqual(@as(usize, 2), first.anomalies);
-    try std.testing.expectEqual(@as(usize, 1), first.source_history);
-    try std.testing.expectEqual(@as(usize, 3), first.total());
+    try std.testing.expectEqual(@as(usize, 2), first.total());
     {
         var tx = try store.read();
         defer tx.deinit();
@@ -1406,38 +1082,30 @@ test "evidence pruning is bounded and preserves active anomaly cases" {
         try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, null, .open));
         try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, null, .reviewing));
     }
-    const second = try pruneEvidence(store, 200_000, 1);
-    try std.testing.expectEqual(@as(usize, 1), second.source_history);
-    {
-        var tx = try store.read();
-        defer tx.deinit();
-        try std.testing.expectEqual(@as(u64, 1), try model.IpHistoryTable.count(&tx));
-    }
     try std.testing.expectError(error.InvalidPruneBatch, pruneEvidence(store, 200_000, 0));
     try store.integrityCheck(std.testing.allocator);
 }
 
-test "rejected announce evidence is durable idempotent and not accounting" {
+test "rejected announce evidence is durable and not accounting" {
     var fixture_store = try storage.TestStore.init(std.testing.allocator);
     defer fixture_store.deinit(std.testing.allocator);
     const store = &fixture_store.store;
     try seedIdentity(store, "rejected");
     var rejected = fixture(1, 1);
     rejected.flags.direct_evidence = .principal_session_limit;
-    const first = try applyBatch(store, &.{ rejected, rejected }, testing_options, 1010);
-    try std.testing.expectEqual(@as(usize, 1), first.evidence);
-    try std.testing.expectEqual(@as(usize, 1), first.duplicates);
+    const first = try applyBatch(store, &.{rejected}, testing_options, 1010);
+    try std.testing.expectEqual(@as(usize, 1), first.committed);
     {
         var tx = try store.read();
         defer tx.deinit();
-        try std.testing.expectEqual(@as(u64, 0), try model.Ledger.count(&tx));
-        try std.testing.expectEqual(@as(u64, 0), try model.Sessions.count(&tx));
+        try std.testing.expectEqual(@as(u64, 0), try model.UserTotalsTable.count(&tx));
+        try std.testing.expectEqual(@as(u64, 0), try model.Clients.count(&tx));
     }
     var repeated = rejected;
     std.mem.writeInt(u64, repeated.observation_id[8..16], 2, .big);
     repeated.observed_wall_seconds += 1;
     const second = try applyBatch(store, &.{repeated}, testing_options, 1011);
-    try std.testing.expectEqual(@as(usize, 1), second.evidence);
+    try std.testing.expectEqual(@as(usize, 1), second.committed);
     var tx = try store.read();
     defer tx.deinit();
     try std.testing.expectEqual(@as(u64, 2), try model.EvidenceEvents.count(&tx));
@@ -1467,8 +1135,6 @@ test "heuristic hold preserves raw traffic and withholds only credited upload" {
     try std.testing.expectEqual(@as(usize, 1), held.len);
     try std.testing.expectEqual(@as(i64, 200), held[0].amount);
     try std.testing.expectEqual(model.HeldCreditState.held, held[0].state);
-    for (try model.Ledger.collect(&tx, .{})) |entry|
-        try std.testing.expectEqual(@as(i64, 0), entry.credited_upload_delta);
 }
 
 test "new process reconnects to one durable session and recovers byte delta" {
@@ -1491,9 +1157,9 @@ test "new process reconnects to one durable session and recovers byte delta" {
     _ = try applyBatch(store, &.{recovered}, testing_options, 2000);
     var tx = try store.read();
     defer tx.deinit();
-    const sessions = try model.Sessions.collect(&tx, .{});
+    const sessions = try model.Clients.collect(&tx, .{});
     try std.testing.expectEqual(@as(usize, 1), sessions.len);
-    try std.testing.expectEqual(@as(i64, 88), sessions[0].process_epoch);
+    try std.testing.expectEqual(@as(u64, 88), sessions[0].latest().process_epoch);
     const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
     try std.testing.expectEqual(@as(i64, 75), totals.raw_uploaded);
     try std.testing.expectEqual(@as(i64, 50), totals.raw_downloaded);
@@ -1515,6 +1181,7 @@ test "overlapping sessions credit only the user-torrent seed-time union" {
     first_b.event = .started;
     first_b.left = 0;
     first_b.session_tag = @splat(2);
+    first_b.peer_fingerprint = @splat(2);
     first_b.session_incarnation = 2;
     first_b.observed_monotonic_seconds = 150;
     var next_a = fixture(3, 2);
@@ -1523,6 +1190,7 @@ test "overlapping sessions credit only the user-torrent seed-time union" {
     var next_b = fixture(4, 2);
     next_b.left = 0;
     next_b.session_tag = @splat(2);
+    next_b.peer_fingerprint = @splat(2);
     next_b.session_incarnation = 2;
     next_b.observed_monotonic_seconds = 250;
     _ = try applyBatch(store, &.{ first_a, first_b, next_a, next_b }, testing_options, 1100);
@@ -1530,13 +1198,8 @@ test "overlapping sessions credit only the user-torrent seed-time union" {
     defer tx.deinit();
     const totals = (try model.UserTorrentTotalsTable.get(&tx, .{ @as(i64, 1), @as(i64, 1) })).?;
     try std.testing.expectEqual(@as(i64, 150), totals.seed_seconds);
-    const intervals = try model.SeedCoverage.collect(&tx, .{});
-    try std.testing.expectEqual(@as(usize, 1), intervals.len);
-    try std.testing.expectEqual(@as(i64, 100), intervals[0].start_monotonic_seconds);
-    try std.testing.expectEqual(@as(i64, 250), intervals[0].end_monotonic_seconds);
-    var seed_total: i64 = 0;
-    for (try model.Ledger.collect(&tx, .{})) |entry| seed_total += entry.seed_seconds_delta;
-    try std.testing.expectEqual(@as(i64, 150), seed_total);
+    try std.testing.expectEqual(@as(usize, 1), totals.seeding.len);
+    try std.testing.expectEqual(model.SeedingSpan{ .start = 100, .seconds = 150 }, totals.seeding[0]);
 }
 
 test "a damaged record is told apart from a bad announce" {
@@ -1548,18 +1211,18 @@ test "a damaged record is told apart from a bad announce" {
     {
         var tx = try store.write();
         defer tx.deinit();
-        const key = try model.Sessions.pkKey((try model.Sessions.collect(&tx, .{}))[0]);
+        const key = try model.Clients.pkKey((try model.Clients.collect(&tx, .{}))[0]);
         try tx.putRaw(key.bytes(), "damaged");
         try tx.commit();
     }
     var unusable = fixture(3, 3);
     unusable.uploaded = std.math.maxInt(u64);
     const result = try applyBatch(store, &.{ fixture(2, 2), unusable }, testing_options, 1200);
-    try std.testing.expectEqual(@as(usize, 2), result.rejected);
-    try std.testing.expect(result.rejection.?.damaged);
-    try std.testing.expectEqualStrings("CorruptRecord", result.rejection.?.reason);
+    try std.testing.expectEqual(@as(usize, 2), result.rejections.count);
+    try std.testing.expect(result.rejections.last.?.damaged);
+    try std.testing.expectEqualStrings("CorruptRecord", result.rejections.last.?.reason);
     const usual = try applyBatch(store, &.{unusable}, testing_options, 1300);
-    try std.testing.expect(!usual.rejection.?.damaged);
+    try std.testing.expect(!usual.rejections.last.?.damaged);
 }
 
 test "extreme counters neither fail a batch nor overflow totals" {
@@ -1583,7 +1246,7 @@ test "extreme counters neither fail a batch nor overflow totals" {
     once_more.session_sequence = 5;
     const result = try applyBatch(store, &.{ first, unusable, largest, again, once_more }, testing_options, 1100);
     try std.testing.expectEqual(@as(usize, 4), result.committed);
-    try std.testing.expectEqual(@as(usize, 1), result.rejected);
+    try std.testing.expectEqual(@as(usize, 1), result.rejections.count);
     var tx = try store.read();
     defer tx.deinit();
     const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
@@ -1642,7 +1305,7 @@ test "two sockets of one client earn the real amount once" {
     try std.testing.expectEqual(@as(i64, 1), totals.snatches);
 }
 
-test "duplicate sessions stored by an earlier version converge without a second credit" {
+test "keys whose runs an earlier version counted apart converge without a second credit" {
     var fixture_store = try storage.TestStore.init(std.testing.allocator);
     defer fixture_store.deinit(std.testing.allocator);
     const store = &fixture_store.store;
@@ -1655,11 +1318,12 @@ test "duplicate sessions stored by an earlier version converge without a second 
         // 0.3.1 counted runs separately for every key.
         var tx = try store.write();
         defer tx.deinit();
-        for (try model.Sessions.collect(&tx, .{})) |row| {
-            var changed = row;
-            changed.counter_epoch = if (row.announce_key == 1) 4 else 1;
-            try model.Sessions.update(&tx, changed);
-        }
+        const row = (try model.Clients.collect(&tx, .{}))[0];
+        const keys = try tx.allocator().dupe(model.ClientKey, row.keys);
+        for (keys) |*key| key.counter_epoch = if (key.announce_key == 1) 4 else 1;
+        var changed = row;
+        changed.keys = keys;
+        try model.Clients.update(&tx, changed);
         try tx.commit();
     }
     _ = try applyBatch(store, &.{
@@ -1791,7 +1455,10 @@ test "traffic counted from another key is held to the speed envelope" {
 test "random socket orders earn exactly what the client moved" {
     var prng = std.Random.DefaultPrng.init(0x5EC0_0032);
     const random = prng.random();
-    for (0..200) |_| {
+    for (0..200) |round| {
+        // A client record has room for nine keys. More must earn no less and,
+        // above all, no more.
+        const sockets: usize = if (round % 2 == 0) 4 else 20;
         var items: std.ArrayList(observation_mod.Observation) = .empty;
         defer items.deinit(std.testing.allocator);
         // The model: a client run is worth its highest report.
@@ -1799,9 +1466,9 @@ test "random socket orders earn exactly what the client moved" {
         var counter: u64 = 0;
         var reported: u64 = 0;
         // Zero marks a socket that is not open yet.
-        var keys: [4]u8 = @splat(0);
+        var keys: [20]u8 = @splat(0);
         var next_key: u8 = 1;
-        for (0..40) |step| {
+        for (0..100) |step| {
             const id: u64 = step + 1;
             if (step == 0 or random.uintLessThan(u8, 12) == 0) {
                 // The client restarts without `stopped`, at zero.
@@ -1810,7 +1477,7 @@ test "random socket orders earn exactly what the client moved" {
                 reported = 0;
                 keys = @splat(0);
             } else counter += random.uintLessThan(u64, 1000);
-            const socket = &keys[random.uintLessThan(usize, keys.len)];
+            const socket = &keys[random.uintLessThan(usize, sockets)];
             // An open socket may be replaced: the network changed.
             const opens = socket.* == 0 or random.uintLessThan(u8, 8) == 0;
             if (opens) {
@@ -1828,4 +1495,242 @@ test "random socket orders earn exactly what the client moved" {
         expected += reported;
         try std.testing.expectEqual(@as(i64, @intCast(expected)), try creditedBy(items.items));
     }
+}
+
+test "a batch reads what the batch before has not written yet" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "layers");
+    const target: Target = .{ .records = store, .main = store };
+    var items: [9]observation_mod.Observation = undefined;
+    for (&items, 1..) |*item, i| {
+        item.* = socketFixture(i, i, if (i == 5) 2 else 1, i * 100);
+        item.observed_monotonic_seconds = 100 + i * 60;
+        // Finishes, starts another run and finishes that, too.
+        item.left = if (i == 1 or i == 6) 1 else 0;
+        if (i == 6) item.event = .started;
+        if (i == 6) item.uploaded = 0;
+        if (i == 6) item.downloaded = 0;
+    }
+    var earlier: Batch = .{ .allocator = std.testing.allocator };
+    defer earlier.deinit();
+    var later: Batch = .{ .allocator = std.testing.allocator };
+    defer later.deinit();
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        const policy = try batch_mod.Policy.load(&tx);
+        for (items[0..4]) |item| _ = try earlier.apply(.{ .records = &tx, .main = &tx }, policy, testing_options, item);
+        for (items[4..]) |item| _ = try later.apply(.{ .earlier = &earlier, .records = &tx, .main = &tx }, policy, testing_options, item);
+    }
+    _ = try write(target, &earlier, 1, .{ .now = 1100, .running = 0 });
+    _ = try write(target, &later, 2, .{ .now = 1200, .running = 0 });
+    // The same batch again, as after a commit with an unknown outcome.
+    _ = try write(target, &later, 2, .{ .now = 1300, .running = 0 });
+
+    var together = try storage.TestStore.init(std.testing.allocator);
+    defer together.deinit(std.testing.allocator);
+    try seedIdentity(&together.store, "layers");
+    _ = try applyBatch(&together.store, &items, testing_options, 1100);
+
+    var a = try store.read();
+    defer a.deinit();
+    var b = try together.store.read();
+    defer b.deinit();
+    inline for (.{ model.UserTotalsTable, model.UserTorrentTotalsTable, model.Clients, model.Snatches }) |T| {
+        const left = try T.collect(&a, .{});
+        const right = try T.collect(&b, .{});
+        try std.testing.expectEqualDeep(right, left);
+        try std.testing.expect(left.len != 0);
+    }
+    try std.testing.expectEqual(@as(i64, 2), (try model.UserTotalsTable.get(&a, .{@as(i64, 1)})).?.snatches);
+}
+
+test "a client keeps its nine most recent keys and its place among many" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "keys");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        var policy = (try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)})).?;
+        policy.maximum_keys_per_peer = 12;
+        try model.AnomalyPolicies.update(&tx, policy);
+        try tx.commit();
+    }
+    for (1..15) |i| {
+        var item = socketFixture(i, i, @intCast(i), i * 100);
+        item.flags.inserted_session = true;
+        _ = try applyBatch(store, &.{item}, testing_options, 1100);
+        var tx = try store.read();
+        defer tx.deinit();
+        const client = (try model.Clients.collect(&tx, .{}))[0];
+        try std.testing.expectEqual(@min(i, 9), client.keys.len);
+        try std.testing.expectEqual(@as(i64, 1), client.id);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), client.latest().announce_key);
+        // Keys the record forgot still count for the key-change check.
+        try std.testing.expectEqual(@as(i64, if (i > 12) 1 else 0), try countAnomalies(&tx, "peer_key_churn", null));
+    }
+    var tx = try store.read();
+    defer tx.deinit();
+    // The first key counts from nothing, every other one from the run.
+    try std.testing.expectEqual(@as(i64, 1300), (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.raw_uploaded);
+}
+
+test "client records go after 30 days of running, but never while an obligation is undecided" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "sweep");
+    const target: Target = .{ .records = store, .main = store };
+    const day: i64 = 86_400;
+    const now: i64 = 100 * day;
+    const cases = [_]struct { age: i64, state: ?model.ObligationState, kept: bool }{
+        .{ .age = 31 * day, .state = null, .kept = false },
+        .{ .age = 31 * day, .state = .open, .kept = true },
+        .{ .age = 31 * day, .state = .missed, .kept = true },
+        .{ .age = 31 * day, .state = .satisfied, .kept = false },
+        .{ .age = 31 * day, .state = .none, .kept = false },
+        .{ .age = 29 * day, .state = null, .kept = true },
+    };
+    for (cases, 1..) |case, i| {
+        var item = fixture(i, 1);
+        item.peer_fingerprint = @splat(@intCast(i));
+        item.source_fingerprint = @splat(@intCast(i));
+        // What the clock said makes no difference to a client.
+        item.observed_wall_seconds = if (i % 2 == 0) 1 else now - day;
+        if (case.state != null) {
+            item.left = 0;
+            item.flags.completion_transition = true;
+        }
+        try setRunning(store, now - case.age);
+        _ = try applyBatch(store, &.{item}, testing_options, now);
+        const state = case.state orelse continue;
+        var tx = try store.write();
+        defer tx.deinit();
+        var snatches = try model.Snatches.scanIndex(&tx, 0, .{}, .{ .reverse = true });
+        defer snatches.deinit();
+        var row = (try snatches.next()).?;
+        row.obligation_state = state;
+        try model.Snatches.update(&tx, row);
+        try tx.commit();
+    }
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        var policy = (try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)})).?;
+        policy.retention_seconds = 30 * day;
+        try model.AnomalyPolicies.update(&tx, policy);
+        try tx.commit();
+    }
+    // A clock that is years ahead removes addresses, which only checks need.
+    try std.testing.expectEqual(@as(usize, 6), try sweepAll(target, .{ .now = 100 * now, .running = now - 2 * day }));
+    // In steps of two, so it has to find its place again.
+    try std.testing.expectEqual(@as(usize, 3), try sweepAll(target, .{ .now = now, .running = now }));
+    var tx = try store.read();
+    defer tx.deinit();
+    for (cases, 1..) |case, i|
+        try std.testing.expectEqual(case.kept, try model.Clients.exists(&tx, .{ 1, 1, @as([16]u8, @splat(@intCast(i))) }));
+    try std.testing.expectEqual(@as(u64, 4), try model.Snatches.count(&tx));
+}
+
+test "the time the tracker has run goes on after a start and never back" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "running");
+    const target: Target = .{ .records = store, .main = store };
+    // A start that could not read more than 300 must not take time back.
+    for ([_]i64{ 500, 300, 700 }, [_]i64{ 500, 500, 700 }, 1..) |running, expected, number| {
+        var batch: Batch = .{ .allocator = std.testing.allocator };
+        defer batch.deinit();
+        {
+            var tx = try store.read();
+            defer tx.deinit();
+            const policy = try batch_mod.Policy.load(&tx);
+            _ = try batch.apply(.{ .records = &tx, .main = &tx }, policy, testing_options, fixture(number, number));
+        }
+        _ = try write(target, &batch, number, .{ .now = 1000, .running = running });
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(expected, try runningSeconds(&tx));
+        try std.testing.expectEqual(expected, (try model.Clients.collect(&tx, .{}))[0].seen_running);
+    }
+}
+
+test "the time of the last activity follows a clock that was set back" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "clock");
+    for ([_]i64{ 4_000_000_000, 1_800_000_000 }, 1..) |wall, number| {
+        var item = fixture(number, number);
+        item.observed_wall_seconds = wall;
+        _ = try applyBatch(store, &.{item}, testing_options, wall);
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(wall, (try model.UserTorrentTotalsTable.get(&tx, .{ 1, 1 })).?.last_activity_at);
+    }
+}
+
+fn setRunning(store: *storage.Store, seconds: i64) !void {
+    var tx = try store.write();
+    defer tx.deinit();
+    var raw: [8]u8 = undefined;
+    std.mem.writeInt(i64, &raw, seconds, .little);
+    try tx.putRaw(&running_key, &raw);
+    try tx.commit();
+}
+
+fn sweepAll(target: Target, time: Time) !usize {
+    var sweep: Sweep = .{};
+    var removed: usize = 0;
+    for (0..20) |_| {
+        const step = try sweep.step(target, time, 2);
+        removed += step.removed;
+        if (step.finished) return removed;
+    }
+    return error.SweepNotFinished;
+}
+
+test "a user whose record cannot be written does not hold up the others" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "first");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        for ([_][]const u8{ "second", "third" }) |name| _ = try model.createUser(&tx, .{ .name = name, .created_at = 1 });
+        _ = try model.Torrents.insert(&tx, .{ .info_hash = @splat(1), .size_bytes = 1, .access = .private, .created_at = 1, .updated_at = 1 });
+        // Found only while writing.
+        const totals = try model.UserTotalsTable.keyFor(.{@as(i64, 2)});
+        try tx.putRaw(totals.bytes(), "damaged");
+        const policy = try model.TorrentSeedPolicies.keyFor(.{@as(i64, 2)});
+        try tx.putRaw(policy.bytes(), "damaged");
+        try tx.commit();
+    }
+    var items: [6]observation_mod.Observation = undefined;
+    for (&items, 0..) |*item, i| {
+        item.* = fixture(i + 1, 1);
+        item.principal_id = i / 2 + 1;
+        item.torrent_id = i % 2 + 1;
+        item.left = 0;
+        item.flags.completion_transition = true;
+    }
+    const result = try applyBatch(store, &items, testing_options, 1100);
+    // The damaged policy costs each user torrent 2, the damaged totals cost
+    // user 2 the other one as well.
+    try std.testing.expectEqual(@as(usize, 2), result.committed);
+    try std.testing.expectEqual(@as(usize, 4), result.rejections.count);
+    try std.testing.expect(result.rejections.last.?.damaged);
+    var tx = try store.read();
+    defer tx.deinit();
+    for ([_]i64{ 1, 3 }) |user_id| {
+        try std.testing.expectEqual(@as(i64, 1), (try model.UserTotalsTable.get(&tx, .{user_id})).?.snatches);
+        try std.testing.expectEqual(@as(usize, 1), (try model.UserTorrentTotalsTable.collect(&tx, .{user_id})).len);
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try model.UserTorrentTotalsTable.collect(&tx, .{@as(i64, 2)})).len);
 }

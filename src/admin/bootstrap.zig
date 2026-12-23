@@ -116,6 +116,7 @@ pub fn check(
 }
 
 pub fn migrate(
+    io: std.Io,
     allocator: std.mem.Allocator,
     data_dir: []const u8,
 ) !i64 {
@@ -124,8 +125,9 @@ pub fn migrate(
         &.{ data_dir, "zopentracker.db" },
     );
     defer allocator.free(database_path);
-    // Writable opens migrate on open; `migrate` additionally completes an
-    // initialization that crashed before its first commit (docs/storage.md).
+    _ = try control_store.upgrade.run(io, allocator, database_path, .{});
+    // Also completes an initialization that crashed before its first commit
+    // (docs/storage.md).
     var store = try control_store.ControlStore.migrate(
         allocator,
         database_path,
@@ -227,9 +229,9 @@ const tls_config =
     \\  "accounting": {
     \\    "enabled": true,
     \\    "history_key_file": "accounting-history.key",
-    \\    "queue_capacity": 4096,
+    \\    "queue_capacity": 16384,
     \\    "maximum_batch": 4096,
-    \\    "commit_interval_milliseconds": 100,
+    \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
     \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,
@@ -277,9 +279,9 @@ const plaintext_config =
     \\  "accounting": {
     \\    "enabled": true,
     \\    "history_key_file": "accounting-history.key",
-    \\    "queue_capacity": 4096,
+    \\    "queue_capacity": 16384,
     \\    "maximum_batch": 4096,
-    \\    "commit_interval_milliseconds": 100,
+    \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
     \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,

@@ -503,6 +503,7 @@ fn addStorage(
         .file = b.path(mdbx_path ++ "/mdbx.c"),
         .flags = flags,
     });
+    module.addCSourceFile(.{ .file = b.path("src/storage/c/free_space.c"), .flags = &.{"-std=gnu11"} });
     if (target.result.os.tag == .windows) {
         module.linkSystemLibrary("ntdll", .{});
         module.linkSystemLibrary("advapi32", .{});
@@ -1226,6 +1227,7 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
                 .imports = &.{.{ .name = "harness", .module = harness }},
             }),
         });
+        tests.root_module.addAnonymousImport("database-0.3.2", .{ .root_source_file = b.path("tests/fixtures/zopentracker-0.3.2.db.gz") });
         in.check.dependOn(&tests.step);
         const step = b.step(suite.step, suite.description);
         if (runnable) {
