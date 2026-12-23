@@ -109,7 +109,8 @@ pub fn nextSequence(tx: *Tx, space: u16, at_least: i64) !i64 {
     return next;
 }
 
-fn bumpSequence(tx: *Tx, space: u16, value: i64) !void {
+/// Makes sure that `value` and everything below it is never given to a new row.
+pub fn bumpSequence(tx: *Tx, space: u16, value: i64) !void {
     const key = sequenceKey(space);
     var current: i64 = 0;
     if (try tx.getRaw(&key)) |raw| {
@@ -492,6 +493,13 @@ pub fn Table(comptime RowType: type) type {
         /// to the same index key, and that every row has its index entries.
         /// Frees the rows the transaction decoded before.
         pub fn verify(tx: *Tx) !u64 {
+            return verifyWith(tx, struct {
+                fn tick(_: @This(), _: u64) !void {}
+            }{});
+        }
+
+        /// `verify` that calls `progress.tick(n)` after every `n` entries.
+        pub fn verifyWith(tx: *Tx, progress: anytype) !u64 {
             var rows: u64 = 0;
             var it = try scan(tx, .{}, .{});
             defer it.deinit();
@@ -508,7 +516,10 @@ pub fn Table(comptime RowType: type) type {
                     }
                 }
                 rows += 1;
-                if (rows % 1024 == 0) tx.releaseRows();
+                if (rows % 1024 == 0) {
+                    tx.releaseRows();
+                    try progress.tick(1024);
+                }
             }
             inline for (0..indexes.len) |i| {
                 var entries: u64 = 0;
@@ -522,9 +533,11 @@ pub fn Table(comptime RowType: type) type {
                     const expected = try indexKey(i, row, pk_key.bytes()) orelse return error.CorruptIndex;
                     if (!std.mem.eql(u8, expected.bytes(), entry.key)) return error.CorruptIndex;
                     entries += 1;
-                    if (entries % 1024 == 0) tx.releaseRows();
+                    if (entries % 1024 == 0) {
+                        tx.releaseRows();
+                        try progress.tick(1024);
+                    }
                 }
-                _ = &entries;
             }
             return rows;
         }

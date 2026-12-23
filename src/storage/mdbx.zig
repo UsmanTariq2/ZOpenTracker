@@ -365,6 +365,18 @@ pub const Txn = struct {
         return true;
     }
 
+    /// About how many entries have a key from `first` to before `end`. Looks at
+    /// a few pages only.
+    pub fn estimateRange(self: *Txn, dbi: Dbi, first: []const u8, end: []const u8) !u64 {
+        const from = val(first);
+        const to = val(end);
+        var distance: isize = 0;
+        const rc = c.mdbx_estimate_range(self.handle, dbi, &from, null, &to, null, &distance);
+        if (rc == c.MDBX_NOTFOUND) return 0;
+        try check(rc);
+        return @intCast(@max(distance, 0));
+    }
+
     pub fn cursor(self: *Txn, dbi: Dbi) !Cursor {
         var raw: ?*c.MDBX_cursor = null;
         try check(c.mdbx_cursor_open(self.handle, dbi, &raw));
