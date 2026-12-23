@@ -161,8 +161,9 @@ HTTP/3. The integration test compares them.
 
 Limits: request field section ≤ 16 KiB (nghttp3 `max_field_section_size`),
 tracker request body ≤ 16 KiB (bodies are rejected like on TCP), management
-body ≤ `management_protocol.max_request_bytes`. Responses over the limit
-reset the stream. A full scrape over HTTP/3 is buffered up to
+body ≤ `management_protocol.max_request_bytes`. The field section counts 32
+bytes more per field. Requests over that limit and responses over theirs reset
+the stream; the connection and its other requests continue. A full scrape over HTTP/3 is buffered up to
 `min(full_scrape.max_response_bytes + 4 KiB, 64 MiB)`, and refused while clients
 have yet to take 1 MiB or more of earlier responses.
 
