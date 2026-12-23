@@ -870,6 +870,8 @@ test "announces of several batches add up, and bad ones leave nothing behind" {
 
     const first = try applyBatch(store, &.{ baseline_observation, update, completion }, testing_options, 1030);
     try std.testing.expectEqual(@as(usize, 3), first.committed);
+    // The same completion again earns nothing, see the totals below.
+    _ = try applyBatch(store, &.{completion}, testing_options, 1040);
 
     var stale = update;
     std.mem.writeInt(u64, stale.observation_id[8..16], 4, .big);
@@ -928,7 +930,7 @@ test "announces of several batches add up, and bad ones leave nothing behind" {
         try std.testing.expectEqual(model.SessionState.stopped, sessions[0].state());
         try std.testing.expectEqual(@as(u64, 6), sessions[0].latest().last_sequence);
         try std.testing.expectEqual(@as(u64, 1), try model.SourceAddresses.count(&tx));
-        try std.testing.expectEqual(@as(i64, 1), try anomalyCount(&tx, "stale_sequence"));
+        try std.testing.expectEqual(@as(i64, 2), try anomalyCount(&tx, "stale_sequence"));
         try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, "counter_reset", .open));
     }
 
