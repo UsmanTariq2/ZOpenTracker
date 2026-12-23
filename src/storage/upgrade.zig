@@ -1170,3 +1170,337 @@ fn verify(src: *Tx, target: *Store, meter: *Meter) !void {
         try meter.tick(1);
     }
 }
+
+// ----------------------------------------------------------------- testing
+
+/// A database of format 1 in a folder of its own.
+const Old = struct {
+    directory: std.testing.TmpDir,
+    names: Names,
+    arena: std.heap.ArenaAllocator,
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    fn init() !Old {
+        var directory = std.testing.tmpDir(.{});
+        errdefer directory.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/t.db", .{&directory.sub_path});
+        var old: Old = .{ .directory = directory, .names = undefined, .arena = arena };
+        old.names = (try Names.init(io, old.arena.allocator(), path)).?;
+        var store = try Store.createForUpgrade(gpa, path);
+        defer store.close();
+        var tx = try store.write();
+        defer tx.deinit();
+        try store_mod.writeFormat(&tx, 77);
+        try tx.putRaw(&.{ 0, 0, 'v' }, &.{ 1, 0, 0, 0 });
+        try fill(&tx);
+        try tx.commit();
+        try store.sync();
+        return old;
+    }
+
+    fn deinit(self: *Old) void {
+        self.arena.deinit();
+        self.directory.cleanup();
+    }
+
+    fn digest(self: *Old, path: []const u8) ![32]u8 {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        defer gpa.free(bytes);
+        _ = self;
+        var result: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
+        return result;
+    }
+
+    fn change(self: *Old, comptime edit: fn (*Tx) anyerror!void) !void {
+        var store = try Store.openForTest(gpa, self.names.database);
+        defer store.close();
+        var tx = try store.write();
+        defer tx.deinit();
+        try edit(&tx);
+        try tx.commit();
+    }
+
+    fn upgrade(self: *Old) !Outcome {
+        return run(io, gpa, self.names.database, .{});
+    }
+
+    /// Builds the new file up to `interruption`, as if the process died there.
+    fn interrupt(self: *Old, interruption: ?Interruption) !void {
+        var source = try Store.openSource(gpa, self.names.database);
+        defer source.close();
+        const result = build(io, gpa, &source, self.names, try State.of(&source), .{}, interruption);
+        if (interruption == null) {
+            _ = try result;
+        } else try std.testing.expectError(error.Interrupted, result);
+    }
+
+    fn fingerprint(byte: u8) [16]u8 {
+        return @splat(byte);
+    }
+
+    /// Two users and torrents. The first user has a client with eleven keys and
+    /// two completions, and seeding that waits for its points.
+    fn fill(tx: *Tx) !void {
+        for (1..3) |i| {
+            const id: i64 = @intCast(i);
+            const name: [1]u8 = .{'a' + @as(u8, @intCast(i))};
+            _ = try model.Users.insert(tx, .{ .name = &name, .created_at = 5 });
+            _ = try model.Torrents.insert(tx, .{ .info_hash = @splat(@intCast(i)), .size_bytes = 1000, .access = .private, .created_at = 1, .updated_at = 1 });
+            _ = try model.UserTotalsTable.insert(tx, .{ .user_id = id, .updated_at = 5 });
+        }
+        _ = try model.LimitPolicies.insert(tx, .{ .updated_at = 1 });
+        _ = try model.AnomalyPolicies.insert(tx, .{ .updated_at = 1 });
+        _ = try model.ResponsePolicies.insert(tx, .{ .updated_at = 1 });
+        _ = try format1.BonusPolicies.insert(tx, .{ .enabled = true, .micropoints_per_seed_hour = 3600, .accrue_after_ledger_id = 1, .generation = 4, .updated_at = 1 });
+        for (1..12) |i| {
+            const key: i64 = @intCast(i);
+            _ = try format1.Sessions.insert(tx, .{
+                .process_epoch = 9,
+                .private_session_tag = fingerprint(@intCast(i)),
+                .user_id = 1,
+                .torrent_id = 1,
+                .peer_fingerprint = fingerprint(7),
+                .announce_key = key,
+                .counter_epoch = 3,
+                .last_uploaded = key * 100,
+                .first_seen_at = 1000 + key,
+                .last_seen_at = 2000 + key,
+                .state = if (i == 11) .stopped else .seeder,
+            });
+            _ = try format1.IpHistoryTable.insert(tx, .{
+                .user_id = 1,
+                .session_id = key,
+                .family = 6,
+                .address_fingerprint = fingerprint(1),
+                .first_seen_at = 1000 + key,
+                .last_seen_at = 2000 + key,
+                .credential_id = 1,
+            });
+        }
+        _ = try format1.UserTorrentTotalsTable.insert(tx, .{ .user_id = 1, .torrent_id = 1, .raw_uploaded = 1100, .credited_uploaded = 1100, .seed_seconds = 30, .snatches = 2, .last_activity_at = 2011 });
+        for ([_]i64{ 2, 4 }) |session| _ = try format1.Snatches.insert(tx, .{ .user_id = 1, .torrent_id = 1, .session_id = session, .completed_at = 1500 + session, .downloaded_in_epoch = 10, .obligation_state = .open });
+        _ = try format1.BonusAccrualStates.insert(tx, .{ .user_id = 1, .torrent_id = 1, .eligible_seed_seconds = 10, .remainder_numerator = 5, .qualified = true, .updated_at = 1 });
+        // The first is from before the policy, the second has its points.
+        for ([_]i64{ 1990, 2005, 2004, 2010 }, 0..) |at, i| _ = try format1.Ledger.insert(tx, .{
+            .observed_at = at,
+            .committed_at = at,
+            .user_id = 1,
+            .torrent_id = 1,
+            .session_id = 1,
+            .kind = "update",
+            .raw_upload_delta = 275,
+            .credited_upload_delta = 275,
+            .seed_seconds_delta = if (i == 0) 0 else 10,
+            .source_observation_id = fingerprint(@intCast(i)),
+            .policy_generation = 0,
+        });
+        _ = try format1.BonusAccrualSources.insert(tx, .{ .source_ledger_id = 2, .user_id = 1, .torrent_id = 1, .source_seed_seconds = 10, .eligible = true, .micropoints_awarded = 10, .policy_generation = 4, .processed_at = 1 });
+        for ([_]i64{ 100, 200, 90_000 }, 2..) |at, source|
+            _ = try format1.BonusLedger.insert(tx, .{ .user_id = 1, .occurred_at = at, .kind = "accrual", .micropoints_delta = 10, .source_ledger_id = @intCast(source) });
+        _ = try format1.BonusLedger.insert(tx, .{ .user_id = 1, .occurred_at = 150, .kind = "adjustment", .micropoints_delta = -5, .admin_id = 1, .reason = "test" });
+        try model.UserTotalsTable.update(tx, .{ .user_id = 1, .raw_uploaded = 1100, .credited_uploaded = 1100, .seed_seconds = 30, .snatches = 2, .bonus_micropoints = 25, .updated_at = 2011 });
+        for ([_]?i64{ 3, null, 99 }) |session| _ = try model.Anomalies.insert(tx, .{ .user_id = 1, .torrent_id = 1, .session_id = session, .kind = "counter_reset", .severity = 1, .evidence_json = "{}", .first_seen_at = 1, .last_seen_at = 2, .count = 1, .state = .open });
+        // A completion that was deleted keeps its number.
+        try table.bumpSequence(tx, format1.Snatches.sequence, 40);
+    }
+
+    /// The state after any successful upgrade of `fill`.
+    fn expectNew(self: *Old) !void {
+        const expect = std.testing.expectEqual;
+        var store = try Store.open(gpa, self.names.database, false);
+        defer store.close();
+        try store.integrityCheck(gpa);
+        var tx = try store.write();
+        defer tx.deinit();
+        try expect(@as(i64, 77), try store_mod.createdAt(&tx));
+        const client = (try model.Clients.collect(&tx, .{}))[0];
+        try expect(@as(u64, 1), try model.Clients.count(&tx));
+        try expect(@as(i64, 11), client.id);
+        try expect(@as(i64, 2), client.completion);
+        try expect(@as(usize, 9), client.keys.len);
+        try expect(@as(u32, 11), client.latest().announce_key);
+        try expect(@as(u64, 1100), client.latest().last_uploaded);
+        try expect(@as(u64, 3), client.latest().counter_epoch);
+        try std.testing.expect(client.latest().stopped);
+        try expect(@as(usize, 2), client.former_keys.len);
+        try expect(@as(u32, 1), client.former_keys[0].announce_key);
+        const totals = (try model.UserTorrentTotalsTable.get(&tx, .{ @as(i64, 1), @as(i64, 1) })).?;
+        try expect(@as(i64, 1100), totals.credited_uploaded);
+        try expect(@as(i64, 2), totals.last_completion);
+        try expect(model.BonusProgress{ .generation = 4, .eligible_seed_seconds = 10, .remainder_numerator = 5, .qualified = true }, totals.bonus);
+        const completions = try model.Snatches.collect(&tx, .{});
+        try expect(@as(usize, 2), completions.len);
+        for (completions, 1..) |completion, number| {
+            try expect(@as(i64, @intCast(number)), completion.number);
+            try expect(@as(i64, @intCast(number)), completion.id);
+            try expect(@as(i64, 11), completion.session_id);
+            try expect(model.ObligationState.open, completion.obligation_state);
+        }
+        const address = try model.SourceAddresses.collect(&tx, .{});
+        try expect(@as(usize, 1), address.len);
+        try expect(@as(i64, 1001), address[0].first_seen_at);
+        try expect(@as(i64, 2011), address[0].last_seen_at);
+        // Two waiting intervals, and one with points that still competes.
+        const lists = try model.SeedingLists.collect(&tx, .{});
+        try expect(@as(usize, 2), lists.len);
+        try expect(@as(i64, 4), lists[0].policy_generation);
+        try expect(@as(usize, 2), lists[0].intervals.len);
+        try expect(@as(i64, 3), lists[1].policy_generation);
+        try expect(@as(i64, 2005), lists[1].intervals[0].ended_at);
+        const points = try model.BonusLedger.collect(&tx, .{});
+        try expect(@as(usize, 3), points.len);
+        try expect(@as(i64, 20), points[0].micropoints_delta);
+        try expect(@as(?i64, 0), points[0].accrual_day);
+        try expect(@as(?i64, 1), points[1].accrual_day);
+        try std.testing.expectEqualStrings("adjustment", points[2].kind);
+        const cases = try model.Anomalies.collect(&tx, .{});
+        try expect(@as(?i64, 11), cases[0].session_id);
+        try expect(@as(?i64, null), cases[1].session_id);
+        try expect(@as(?i64, 99), cases[2].session_id);
+        try expect(@as(i64, 41), try table.nextSequence(&tx, model.Snatches.sequence, 1));
+        for ([_][]const u8{ self.names.new, self.names.new_lock, self.names.kept_lock }) |path|
+            try std.testing.expect(!exists(io, path));
+        try std.testing.expect(exists(io, self.names.kept));
+    }
+};
+
+test "a database of 0.3 is converted and its file kept as it was" {
+    var old = try Old.init();
+    defer old.deinit();
+    try std.testing.expectError(error.SchemaUpgradeRequired, Store.open(Old.gpa, old.names.database, false));
+    const before = try old.digest(old.names.database);
+    try std.testing.expectEqual(Outcome.upgraded, try old.upgrade());
+    try old.expectNew();
+    try std.testing.expectEqual(before, try old.digest(old.names.kept));
+    try std.testing.expectEqual(Outcome.none, try old.upgrade());
+}
+
+test "an upgrade goes on after an interruption at any stage" {
+    const cwd = std.Io.Dir.cwd();
+    for (0..6) |stage| {
+        var old = try Old.init();
+        defer old.deinit();
+        const before = try old.digest(old.names.database);
+        switch (stage) {
+            0 => try cwd.writeFile(Old.io, .{ .sub_path = old.names.new, .data = "" }),
+            1 => try old.interrupt(.early),
+            2 => try old.interrupt(.late),
+            3 => try old.interrupt(.unmarked),
+            else => {
+                try old.interrupt(null);
+                if (stage == 5) try cwd.rename(old.names.database, cwd, old.names.kept, Old.io);
+            },
+        }
+        try std.testing.expectEqual(Outcome.upgraded, try old.upgrade());
+        try old.expectNew();
+        try std.testing.expectEqual(before, try old.digest(old.names.kept));
+    }
+}
+
+test "a finished new file is built again when the old one changed since" {
+    var old = try Old.init();
+    defer old.deinit();
+    try old.interrupt(null);
+    try old.change(struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.Users.insert(tx, .{ .name = "late", .created_at = 6 });
+        }
+    }.f);
+    try std.testing.expectEqual(Outcome.upgraded, try old.upgrade());
+    try old.expectNew();
+    var store = try Store.open(Old.gpa, old.names.database, true);
+    defer store.close();
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expect(try model.Users.getUnique(&tx, 0, .{"late"}) != null);
+}
+
+test "files that are not ours stop the upgrade before anything changes" {
+    const cwd = std.Io.Dir.cwd();
+    var old = try Old.init();
+    defer old.deinit();
+    try cwd.writeFile(Old.io, .{ .sub_path = old.names.kept, .data = "mine" });
+    try std.testing.expectError(error.UpgradeKeptFileExists, old.upgrade());
+    try cwd.deleteFile(Old.io, old.names.kept);
+    try cwd.copyFile(old.names.database, cwd, old.names.new, Old.io, .{});
+    try std.testing.expectError(error.UpgradeFileInTheWay, old.upgrade());
+    try std.testing.expect(exists(Old.io, old.names.new));
+    // Nothing at all is there.
+    try std.testing.expectEqual(Outcome.none, try run(Old.io, Old.gpa, ".zig-cache/tmp/none.db", .{}));
+    try std.testing.expectEqual(Outcome.none, try run(Old.io, Old.gpa, "", .{}));
+}
+
+test "a link to the database stays a link" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var old = try Old.init();
+    defer old.deinit();
+    try old.directory.dir.symLink(Old.io, "t.db", "link.db", .{});
+    const link = try std.fmt.allocPrint(old.arena.allocator(), ".zig-cache/tmp/{s}/link.db", .{&old.directory.sub_path});
+    try std.testing.expectEqual(Outcome.upgraded, try run(Old.io, Old.gpa, link, .{}));
+    try old.expectNew();
+}
+
+fn damageRow(tx: *Tx, comptime T: type, key: anytype) !void {
+    const encoded = try T.keyFor(key);
+    try std.testing.expect(try tx.getRaw(encoded.bytes()) != null);
+    try tx.putRaw(encoded.bytes(), &.{ 1, 2, 3 });
+}
+
+test "damaged records are left out or worked out again, never damaged accounts" {
+    var old = try Old.init();
+    defer old.deinit();
+    try old.change(struct {
+        fn f(tx: *Tx) !void {
+            try damageRow(tx, model.UserTotalsTable, .{@as(i64, 1)});
+            try damageRow(tx, format1.UserTorrentTotalsTable, .{ @as(i64, 1), @as(i64, 1) });
+            try damageRow(tx, format1.Sessions, .{@as(i64, 11)});
+            try damageRow(tx, format1.Snatches, .{@as(i64, 2)});
+            try damageRow(tx, format1.IpHistoryTable, .{@as(i64, 1)});
+            try damageRow(tx, model.Anomalies, .{@as(i64, 2)});
+        }
+    }.f);
+    const Seen = struct {
+        var finish: Finish = undefined;
+        fn finished(_: ?*anyopaque, value: Finish) void {
+            finish = value;
+        }
+    };
+    _ = try run(Old.io, Old.gpa, old.names.database, .{ .finished = Seen.finished });
+    try std.testing.expectEqual(@as(u64, 4), Seen.finish.left_out);
+    try std.testing.expectEqual(@as(u64, 2), Seen.finish.restored);
+    {
+        var store = try Store.open(Old.gpa, old.names.database, true);
+        defer store.close();
+        try store.integrityCheck(Old.gpa);
+        var tx = try store.read();
+        defer tx.deinit();
+        const user = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+        try std.testing.expectEqual(@as(i64, 1100), user.credited_uploaded);
+        try std.testing.expectEqual(@as(i64, 30), user.seed_seconds);
+        try std.testing.expectEqual(@as(i64, 2), user.snatches);
+        try std.testing.expectEqual(@as(i64, 25), user.bonus_micropoints);
+        const torrent = (try model.UserTorrentTotalsTable.get(&tx, .{ @as(i64, 1), @as(i64, 1) })).?;
+        try std.testing.expectEqual(@as(i64, 1100), torrent.raw_uploaded);
+        const client = (try model.Clients.collect(&tx, .{}))[0];
+        try std.testing.expectEqual(@as(u32, 10), client.latest().announce_key);
+        try std.testing.expectEqual(@as(usize, 9), client.keys.len);
+    }
+
+    var other = try Old.init();
+    defer other.deinit();
+    try other.change(struct {
+        fn f(tx: *Tx) !void {
+            try damageRow(tx, model.Users, .{@as(i64, 2)});
+        }
+    }.f);
+    const before = try other.digest(other.names.database);
+    try std.testing.expectError(error.UpgradeSourceDamaged, other.upgrade());
+    try std.testing.expectEqual(before, try other.digest(other.names.database));
+    try std.testing.expect(!exists(Old.io, other.names.new));
+    try std.testing.expect(!exists(Old.io, other.names.kept));
+}
