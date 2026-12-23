@@ -116,6 +116,7 @@ pub fn check(
 }
 
 pub fn migrate(
+    io: std.Io,
     allocator: std.mem.Allocator,
     data_dir: []const u8,
 ) !i64 {
@@ -124,8 +125,9 @@ pub fn migrate(
         &.{ data_dir, "zopentracker.db" },
     );
     defer allocator.free(database_path);
-    // Writable opens migrate on open; `migrate` additionally completes an
-    // initialization that crashed before its first commit (docs/storage.md).
+    _ = try control_store.upgrade.run(io, allocator, database_path, .{});
+    // Also completes an initialization that crashed before its first commit
+    // (docs/storage.md).
     var store = try control_store.ControlStore.migrate(
         allocator,
         database_path,

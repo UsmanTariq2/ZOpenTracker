@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len == 1) return error.MissingTestOperation;
     if (std.mem.eql(u8, args[1], "init")) return runInit(init, allocator, args);
-    if (std.mem.eql(u8, args[1], "database")) return runDatabase(allocator, args);
+    if (std.mem.eql(u8, args[1], "database")) return runDatabase(init.io, allocator, args);
     if (std.mem.eql(u8, args[1], "backup")) return runBackup(init.io, allocator, args);
     if (std.mem.eql(u8, args[1], "break-evaluation")) return breakEvaluation(allocator, args);
     if (std.mem.eql(u8, args[1], "tls")) return runTls(init.io, allocator, args);
@@ -100,6 +100,7 @@ fn runInit(
 }
 
 fn runDatabase(
+    io: std.Io,
     allocator: std.mem.Allocator,
     args: []const []const u8,
 ) !void {
@@ -119,7 +120,7 @@ fn runDatabase(
     const version = if (std.mem.eql(u8, command, "check"))
         try zt.bootstrap.check(allocator, directory)
     else if (std.mem.eql(u8, command, "migrate"))
-        try zt.bootstrap.migrate(allocator, directory)
+        try zt.bootstrap.migrate(io, allocator, directory)
     else
         return error.UnknownDatabaseCommand;
     std.debug.print(
