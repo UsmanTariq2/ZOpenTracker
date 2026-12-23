@@ -422,9 +422,10 @@ test "hundreds of workers share the ports" {
     const metrics = try f.api().get("metrics");
     const announces = t.metric(metrics, "zopentracker_udp_announces_total") orelse 0;
     try t.check(announces == 200, "{d} of 200 UDP announces were counted", .{announces});
+    try t.stopGraceful(f.api(), p);
+    // Workers may serve before the last one has started and the log says so.
     if (t.is_linux and h.udpOverride(.socket_mode) == null)
         try t.check(t.contains(p.log(), "BEP 15 (38 sockets, "), "the UDP workers do not have one socket for every four", .{});
-    try t.stopGraceful(f.api(), p);
 }
 
 test "graceful stop and restart on the same ports" {
