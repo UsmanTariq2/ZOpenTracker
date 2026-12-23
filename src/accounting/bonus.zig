@@ -244,6 +244,7 @@ fn award(
         const upload = policy.automatic_upload_credit_bytes.?;
         totals.bonus_micropoints -= price;
         totals.credited_uploaded +|= upload;
+        if (totals.credited_uploaded == std.math.maxInt(i64)) totals.reached_maximum = true;
         _ = try model.BonusLedger.insert(tx, .{
             .user_id = user_id,
             .occurred_at = now,
