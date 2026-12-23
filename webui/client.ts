@@ -3,6 +3,7 @@ import { pretty, resources, type Command, type Detail, type Route } from "./sche
 export type Row = Record<string, unknown>;
 export type OverviewData = Row & {
   ready: boolean; version?: string; swarms: number; peers: number; seeds: number; leechers: number; accounting: Row;
+  announce_urls?: string[];
 };
 export type Result =
   | {kind: "overview"; data: OverviewData}
@@ -43,6 +44,8 @@ function overview(row: Row): OverviewData {
     if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) invalid();
   }
   object(row.accounting);
+  const urls = row.announce_urls;
+  if (urls !== undefined && !(Array.isArray(urls) && urls.every(url => typeof url === "string"))) invalid();
   return row as OverviewData;
 }
 

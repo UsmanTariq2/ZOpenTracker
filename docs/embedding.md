@@ -9,6 +9,7 @@ There are two ways to embed ZOpenTracker:
 | Dependencies | None (no libc, storage engine or TLS) | libc, the vendored store and TLS backend |
 | WebUI assets | Never | Never (checked by `zig build test-embedded`) |
 | Management listener | Never | Only if the host's configuration enables `admin` or remote `management` |
+| Multicast (mDNS) | Never | Only if the host's configuration enables `local_network.mdns` |
 
 The rest of this guide first describes the embedded profile, then the core
 module.
@@ -217,7 +218,8 @@ buckets. Set `.rate = null` only if the host provides equivalent controls.
 - `handleHttp(source, head, &http_buffer)` takes one complete HTTP GET
   request head up to 8192 bytes including the final blank line. Supply
   `zt.HttpBuffer`. Send the returned bencoded body with its exact length,
-  including tracker failures. Map `error.RateLimited` to HTTP 429,
+  including tracker failures: `unregistered torrent` or `not permitted` for a
+  user the resolver accepted, and `request denied` for anyone else. Map `error.RateLimited` to HTTP 429,
   `error.InvalidPath` to 404, and malformed heads to 400. The adapter
   rejects full scrape. A host can implement a capped export via
   `publicPage`. Apply connection and read deadlines before dispatch.
@@ -228,14 +230,15 @@ buckets. Set `.rate = null` only if the host provides equivalent controls.
   to the same tracker. UDP scrape is always public.
 - Both adapters reject private access by default. To enable private HTTP,
   set `Options.resolver` and terminate TLS in the host. The resolver takes
-  a context pointer, `.http` or `.udp`, and a borrowed 64-character token.
+  a context pointer, `.http` or `.udp`, and a borrowed token of 64 or 32
+  lowercase hexadecimal characters. Return null for a length you do not issue.
   Return null for expired, revoked, unknown or wrong-channel tokens. Return
   `Identity` with a trusted principal and limits on success. Use a
   thread-safe, bounded in-memory lookup and never log raw request targets.
   The host must coordinate revocation with in-flight requests when it
   requires an immediate cutover. The callback runs before any store lock.
 - Private UDP additionally requires `.allow_private_udp = true` and the
-  canonical BEP 41 URLData path. Passkeys travel in plaintext. Use separate
+  BEP 41 URLData path `/<token>/announce` or `/announce/<token>`. Passkeys travel in plaintext. Use separate
   transport credentials and a trusted network for this mode.
 
 For durable private accounting use the standalone service or build a

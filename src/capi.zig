@@ -111,7 +111,7 @@ export fn zt_host_run(handle: ?*Handle, config_path: ?[*:0]const u8) c_int {
     const h = handle orelse return error_invalid_argument;
     const path = config_path orelse return error_invalid_argument;
     h.host.run(allocator, std.mem.span(path)) catch |err| {
-        zt.logging.err("embedded service stopped: {s}", .{@errorName(err)});
+        zt.logging.err("The embedded tracker stopped because of an error: {s}.", .{@errorName(err)});
         return error_service;
     };
     return ok;

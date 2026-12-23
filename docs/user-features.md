@@ -338,8 +338,10 @@ obey that flag.
 
 For a private tracker, ask the administrator to check the user, passkey
 channel, torrent registration, group access, bans, ratio restriction, client
-policy, and account limits. ZOpenTracker intentionally uses generic failures
-for many authorization cases so it does not reveal private policy state.
+policy, and account limits. With a valid passkey the message says whether the
+torrent is unregistered, not permitted for you, or to try again later. Any
+other cause gives a generic failure, so that strangers learn nothing about
+users and torrents.
 
 ### HTTP works but UDP fails
 

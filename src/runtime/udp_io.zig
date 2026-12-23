@@ -39,6 +39,8 @@ pub const Handler = struct {
 /// reused at once.
 pub const Sink = struct {
     socket: listener.UdpSocket,
+    /// Source address for replies: where the request was sent.
+    from: ?[16]u8 = null,
     target: union(enum) {
         direct,
         mmsg: *listener.LinuxSendBatch,
@@ -52,12 +54,12 @@ pub const Sink = struct {
         bytes: []const u8,
     ) !void {
         switch (self.target) {
-            .direct => return self.socket.send(io, destination, bytes),
+            .direct => return self.socket.sendFrom(io, self.from, destination, bytes),
             .mmsg => |batch| if (comptime is_linux) {
-                batch.unreported_drops += try batch.queue(self.socket, destination.*, bytes);
+                batch.unreported_drops += try batch.queue(self.socket, self.from, destination.*, bytes);
             } else unreachable,
             .uring => |worker| if (comptime is_linux) {
-                try worker.queueSend(destination.*, bytes);
+                try worker.queueSend(self.from, destination.*, bytes);
             } else unreachable,
         }
     }
@@ -115,7 +117,7 @@ fn runMmsgOrBlocking(
 
 fn runBlocking(io: std.Io, socket: listener.UdpSocket, worker_index: usize, handler: Handler) void {
     var buffer: [2048]u8 = undefined;
-    const sink: Sink = .{ .socket = socket };
+    var sink: Sink = .{ .socket = socket };
     while (!handler.stopping.load(.acquire)) {
         const incoming = socket.receiveTimeout(io, &buffer, 100) catch |err| switch (err) {
             error.ReceiveTimeout => continue,
@@ -124,6 +126,7 @@ fn runBlocking(io: std.Io, socket: listener.UdpSocket, worker_index: usize, hand
                 continue;
             },
         } orelse continue;
+        sink.from = incoming.to;
         handler.handle(handler.context, sink, worker_index, if (incoming.truncated) null else incoming);
     }
 }
@@ -142,12 +145,16 @@ fn runMmsg(
     defer allocator.destroy(replies);
     batch.init(@max(options.batch_size, 2));
     replies.init();
-    const sink: Sink = .{ .socket = socket, .target = .{ .mmsg = replies } };
+    var sink: Sink = .{ .socket = socket, .target = .{ .mmsg = replies } };
     _ = io;
     while (!handler.stopping.load(.acquire)) {
         // A host that refuses recvmmsg (seccomp) falls back to blocking.
         const n = try batch.receive(socket);
-        for (0..n) |i| handler.handle(handler.context, sink, options.worker_index, batch.at(i));
+        for (0..n) |i| {
+            const incoming = batch.at(i);
+            sink.from = if (incoming) |datagram| datagram.to else null;
+            handler.handle(handler.context, sink, options.worker_index, incoming);
+        }
         const dropped = replies.flush(socket) + replies.unreported_drops;
         replies.unreported_drops = 0;
         if (dropped != 0) handler.dropped(handler.context, options.worker_index, dropped);
@@ -217,6 +224,7 @@ const SendSlot = struct {
     message: linux.msghdr_const,
     vector: std.posix.iovec_const,
     destination: linux.sockaddr.in6,
+    control: listener.PacketInfo,
     bytes: [listener.LinuxSendBatch.max_datagram]u8,
 };
 
@@ -238,7 +246,7 @@ pub const UringWorker = struct {
     /// Overflow path when no send slot or SQE is free.
     direct: *listener.LinuxSendBatch,
 
-    fn queueSend(self: *UringWorker, destination: std.Io.net.IpAddress, bytes: []const u8) !void {
+    fn queueSend(self: *UringWorker, from: ?[16]u8, destination: std.Io.net.IpAddress, bytes: []const u8) !void {
         const ip6 = switch (destination) {
             .ip6 => |value| value,
             .ip4 => return error.Ipv6AddressRequired,
@@ -248,7 +256,7 @@ pub const UringWorker = struct {
         // full: send this one with a plain nonblocking sendmsg instead of
         // dropping it.
         if (self.free_len == 0 or self.ring.sq_ready() + reserved_entries >= self.ring.sq.sqes.len) {
-            self.dropped_sends += self.direct.queue(self.socket, destination, bytes) catch 1;
+            self.dropped_sends += self.direct.queue(self.socket, from, destination, bytes) catch 1;
             return;
         }
         self.free_len -= 1;
@@ -262,13 +270,14 @@ pub const UringWorker = struct {
             .scope_id = ip6.interface.index,
         };
         slot.vector = .{ .base = &slot.bytes, .len = bytes.len };
+        if (from) |address| slot.control = .from(address);
         slot.message = .{
             .name = @ptrCast(&slot.destination),
             .namelen = @sizeOf(linux.sockaddr.in6),
             .iov = @ptrCast(&slot.vector),
             .iovlen = 1,
-            .control = null,
-            .controllen = 0,
+            .control = if (from != null) &slot.control else null,
+            .controllen = if (from != null) @sizeOf(listener.PacketInfo) else 0,
             .flags = 0,
         };
         const sqe = self.ring.sendmsg(user_data_send_base + index, 0, &slot.message, linux.MSG.NOSIGNAL) catch unreachable;
@@ -337,19 +346,20 @@ pub const UringWorker = struct {
         linux.IoUring.buf_ring_advance(self.buffer_ring, 1);
     }
 
-    /// Decodes one multishot recvmsg buffer: header, name, payload.
+    /// Decodes one multishot recvmsg buffer: header, name, control, payload.
     fn datagram(self: *UringWorker, id: u16, length: usize) ?listener.IncomingDatagram {
         const start = @as(usize, id) * receive_slot_bytes;
         const buffer = self.buffers[start..][0..length];
         const header_len = @sizeOf(linux.io_uring_recvmsg_out);
         const name_len = self.receive_template.namelen;
-        if (buffer.len < header_len + name_len) return null;
+        const payload_start = header_len + name_len + self.receive_template.controllen;
+        if (buffer.len < payload_start) return null;
         const out: *align(1) const linux.io_uring_recvmsg_out = @ptrCast(buffer.ptr);
         if (out.namelen < @sizeOf(linux.sockaddr.in6) or out.flags & linux.MSG.TRUNC != 0)
             return null;
         const source: *align(1) const linux.sockaddr.in6 = @ptrCast(buffer.ptr + header_len);
         if (source.family != linux.AF.INET6) return null;
-        const payload_start = header_len + name_len;
+        const control: *align(1) const listener.PacketInfo = @ptrCast(buffer.ptr + header_len + name_len);
         const payload_len = @min(out.payloadlen, buffer.len - payload_start);
         return .{
             .from = .{ .ip6 = .{
@@ -360,6 +370,7 @@ pub const UringWorker = struct {
             } },
             .data = buffer[payload_start..][0..payload_len],
             .truncated = false,
+            .to = control.destination(out.controllen),
         };
     }
 };
@@ -414,8 +425,9 @@ fn runUring(
     worker.dropped_sends = 0;
     worker.receive_template = std.mem.zeroes(linux.msghdr);
     worker.receive_template.namelen = @sizeOf(linux.sockaddr.in6);
+    worker.receive_template.controllen = @sizeOf(listener.PacketInfo);
 
-    const sink: Sink = .{ .socket = socket, .target = .{ .uring = &worker } };
+    var sink: Sink = .{ .socket = socket, .target = .{ .uring = &worker } };
     worker.receive_armed = false;
     worker.tick_armed = false;
     defer worker.quiesce();
@@ -437,12 +449,9 @@ fn runUring(
                 user_data_receive => {
                     if (cqe.res >= 0 and cqe.flags & linux.IORING_CQE_F_BUFFER != 0) {
                         const id = try cqe.buffer_id();
-                        handler.handle(
-                            handler.context,
-                            sink,
-                            options.worker_index,
-                            worker.datagram(id, @intCast(cqe.res)),
-                        );
+                        const incoming = worker.datagram(id, @intCast(cqe.res));
+                        sink.from = if (incoming) |datagram| datagram.to else null;
+                        handler.handle(handler.context, sink, options.worker_index, incoming);
                         worker.returnBuffer(id);
                     } else if (cqe.err() == .NOBUFS) {
                         handler.buffers_exhausted(handler.context, options.worker_index);

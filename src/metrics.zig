@@ -81,7 +81,36 @@ pub const Snapshot = struct {
     management_max_connections: usize = 0,
     management_max_tls_handshakes: usize = 0,
     management_workers: usize = 0,
+    /// Unix time; null without TLS or when it could not be read.
+    tracker_certificate_expires_at: ?i64 = null,
+    management_certificate_expires_at: ?i64 = null,
 };
+
+/// Why an announce or scrape was refused. Capacity, activity limits and rate
+/// limits have counters of their own.
+pub const Refusal = enum {
+    malformed,
+    unknown_user,
+    unregistered,
+    not_permitted,
+    banned,
+    accounting_unavailable,
+
+    /// The failure reason a client gets. Only someone who proved to be a user
+    /// learns more than that the request was refused: anyone else could use
+    /// the difference to find out which users or torrents exist.
+    pub fn reason(self: Refusal, is_user: bool) []const u8 {
+        if (is_user) switch (self) {
+            .unregistered => return "unregistered torrent",
+            .not_permitted, .banned => return "not permitted",
+            .accounting_unavailable => return "try again later",
+            .malformed, .unknown_user => {},
+        };
+        return "request unavailable";
+    }
+};
+
+pub const RefusalCounters = std.enums.EnumArray(Refusal, std.atomic.Value(u64));
 
 /// UDP request counters for one worker on its own cache line, so workers
 /// never contend on a shared counter in the datagram path.
@@ -92,6 +121,7 @@ pub const UdpWorkerCounters = struct {
     scrapes: std.atomic.Value(u64) = .init(0),
     errors: std.atomic.Value(u64) = .init(0),
     rate_limited: std.atomic.Value(u64) = .init(0),
+    refused: RefusalCounters = .initFill(.init(0)),
 };
 
 /// Worker indexes wrap at this; sharing a slot stays correct (atomics).
@@ -118,6 +148,7 @@ pub const Metrics = struct {
     rate_limited: std.atomic.Value(u64) = .init(0),
     tls_handshakes: std.atomic.Value(u64) = .init(0),
     tls_handshake_failures: std.atomic.Value(u64) = .init(0),
+    local_network_refused: std.atomic.Value(u64) = .init(0),
     tls_handshake_rejected: std.atomic.Value(u64) = .init(0),
     management_requests: std.atomic.Value(u64) = .init(0),
     management_auth_failures: std.atomic.Value(u64) = .init(0),
@@ -126,11 +157,20 @@ pub const Metrics = struct {
     management_connection_rejected: std.atomic.Value(u64) = .init(0),
     management_tls_handshakes: std.atomic.Value(u64) = .init(0),
     management_tls_handshake_failures: std.atomic.Value(u64) = .init(0),
+    /// Over HTTP; each UDP worker counts its own.
+    http_refused: RefusalCounters = .initFill(.init(0)),
     http_announce_rate: std.atomic.Value(u64) = .init(0),
     udp_announce_rate: std.atomic.Value(u64) = .init(0),
 
     pub fn udpWorker(self: *Metrics, worker_index: usize) *UdpWorkerCounters {
         return &self.udp_workers[worker_index % udp_counter_slots];
+    }
+
+    pub fn refusedTotal(self: *const Metrics, refusal: Refusal) u64 {
+        var total = self.http_refused.getPtrConst(refusal).load(.monotonic);
+        for (&self.udp_workers) |*worker|
+            total +%= worker.refused.getPtrConst(refusal).load(.monotonic);
+        return total;
     }
 
     /// The shared counter plus every worker's counter.
@@ -204,6 +244,9 @@ pub const Metrics = struct {
             \\# HTTP and UDP requests rejected by the rate limiter
             \\zopentracker_rate_limited_total {d}
             \\
+            \\# Connections and UDP packets refused by local_network.restrict
+            \\zopentracker_local_network_refused_total {d}
+            \\
             \\# TLS handshakes completed successfully
             \\zopentracker_tls_handshakes_total {d}
             \\
@@ -244,6 +287,7 @@ pub const Metrics = struct {
             self.udpTotal(.errors),
             self.udp_receive_buffers_exhausted.load(.monotonic),
             self.udpTotal(.rate_limited),
+            self.local_network_refused.load(.monotonic),
             self.tls_handshakes.load(.monotonic),
             self.tls_handshake_failures.load(.monotonic),
             self.tls_handshake_rejected.load(.monotonic),
@@ -513,8 +557,36 @@ pub const Metrics = struct {
             snapshot.management_max_connections,
             snapshot.management_max_tls_handshakes,
         });
+        var rest: std.Io.Writer = .fixed(out[prefix.len + management.len + accounting.len + suffix.len ..]);
+        self.renderRest(&rest, snapshot) catch return error.NoSpaceLeft;
         return out[0 .. prefix.len + management.len + accounting.len +
-            suffix.len];
+            suffix.len + rest.end];
+    }
+
+    fn renderRest(self: *const Metrics, writer: *std.Io.Writer, snapshot: Snapshot) !void {
+        try writer.writeAll("\n# Refused announces and scrapes by reason\n");
+        inline for (comptime std.enums.values(Refusal)) |refusal| {
+            try writer.writeAll(switch (refusal) {
+                .malformed => "# Not a valid tracker request\n",
+                .unknown_user => "# No active user has the key in the request\n",
+                .unregistered => "# The torrent is not registered\n",
+                .not_permitted => "# Not allowed for this user or torrent\n",
+                .banned => "# Excluded by a ban, a suspension or a client rule\n",
+                .accounting_unavailable => "# Accounting could not take the announce\n",
+            });
+            try writer.print("zopentracker_" ++ @tagName(refusal) ++ "_rejected_total {d}\n", .{self.refusedTotal(refusal)});
+        }
+        // Left out when unknown, so that an alert cannot fire on a zero.
+        if (snapshot.tracker_certificate_expires_at) |at| try writer.print(
+            "\n# When the tracker's TLS certificate expires, in Unix time\n" ++
+                "zopentracker_tls_certificate_expiry_timestamp_seconds {d}\n",
+            .{at},
+        );
+        if (snapshot.management_certificate_expires_at) |at| try writer.print(
+            "\n# When the remote management TLS certificate expires, in Unix time\n" ++
+                "zopentracker_management_tls_certificate_expiry_timestamp_seconds {d}\n",
+            .{at},
+        );
     }
 };
 
@@ -572,7 +644,10 @@ test "metrics schema has bounded labels and no attacker values" {
         .management_max_connections = 64,
         .management_max_tls_handshakes = 2,
         .management_workers = 2,
+        .tracker_certificate_expires_at = 1_798_761_600,
     };
+    _ = metrics.http_refused.getPtr(.banned).fetchAdd(2, .monotonic);
+    _ = metrics.udpWorker(3).refused.getPtr(.banned).fetchAdd(4, .monotonic);
     _ = metrics.management_requests.fetchAdd(9, .monotonic);
     _ = metrics.management_auth_failures.fetchAdd(2, .monotonic);
     _ = metrics.management_source_rate_limited.fetchAdd(3, .monotonic);
@@ -620,6 +695,7 @@ test "metrics schema has bounded labels and no attacker values" {
     try std.testing.expect(std.mem.find(u8, rendered, "peer_id") == null);
     try std.testing.expect(std.mem.find(u8, rendered, "address") == null);
     for ([_][]const u8{
+        "zopentracker_management_tls_certificate_expiry_timestamp_seconds ",
         "zopentracker_peer_sessions ",
         "zopentracker_multi_endpoint_sessions ",
         "zopentracker_endpoint_retention_skipped_total ",
@@ -686,6 +762,9 @@ test "metrics schema has bounded labels and no attacker values" {
         "zopentracker_management_workers 2\n",
         "zopentracker_management_max_connections 64\n",
         "zopentracker_management_max_tls_handshakes 2\n",
+        "zopentracker_tls_certificate_expiry_timestamp_seconds 1798761600\n",
+        "zopentracker_banned_rejected_total 6\n",
+        "zopentracker_malformed_rejected_total 0\n",
     }) |fixture|
         try std.testing.expect(std.mem.find(u8, rendered, fixture) != null);
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../types.zig");
+const passkey = @import("passkey.zig");
 const store_mod = @import("store.zig");
 const access_policy = @import("access_policy.zig");
 const control_cache = @import("../control/cache.zig");
@@ -205,7 +206,7 @@ pub const Policy = struct {
     }
 
     pub fn addRawToken(self: *Policy, token: []const u8, principal: types.Principal) !void {
-        try validateToken(token);
+        if (!passkey.valid(token)) return error.InvalidToken;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
         try self.addTokenDigest(digest, principal);
@@ -219,7 +220,7 @@ pub const Policy = struct {
     }
 
     pub fn authenticateLocked(self: *const Policy, token: []const u8) ?types.Principal {
-        validateToken(token) catch return null;
+        if (!passkey.valid(token)) return null;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
         return self.credentials.get(digest);
@@ -229,7 +230,7 @@ pub const Policy = struct {
         self: *const Policy,
         token: []const u8,
     ) ?types.Principal {
-        validateToken(token) catch return null;
+        if (!passkey.valid(token)) return null;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
         return self.udp_credentials.get(digest);
@@ -245,7 +246,7 @@ pub const Policy = struct {
         self: *const Policy,
         token: []const u8,
     ) ?TrackerIdentity {
-        validateToken(token) catch return null;
+        if (!passkey.valid(token)) return null;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
         return .{
@@ -261,7 +262,7 @@ pub const Policy = struct {
         self: *const Policy,
         token: []const u8,
     ) ?TrackerIdentity {
-        validateToken(token) catch return null;
+        if (!passkey.valid(token)) return null;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
         return .{

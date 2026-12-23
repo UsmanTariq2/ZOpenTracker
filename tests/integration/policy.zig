@@ -1,5 +1,5 @@
 //! Private tracking end to end: equal-role admins and token lifecycle,
-//! token-attributed audit, dynamic settings, passkey rotation, expiry and
+//! token-attributed audit, passkey rotation, expiry and
 //! revocation over HTTP and BEP 15/41 UDP, private staging, durable
 //! accounting and its queries, live writer-lock fault and process-crash
 //! recovery, ratio enforcement, obligations, bonus, v2 metainfo, soft
@@ -53,14 +53,22 @@ const Fixture = struct {
         return response.body;
     }
 
-    fn udp(f: Fixture, family: Family, info_hash: [20]u8, peer: []const u8, expect_success: bool, url_data: []const u8, event: u32) !void {
-        const action = try t.Udp.policyAnnounce(f.h, family, f.port, .{
+    fn udpAction(f: Fixture, family: Family, info_hash: [20]u8, peer: []const u8, url_data: []const u8, event: u32) !u32 {
+        return t.Udp.policyAnnounce(f.h, family, f.port, .{
             .info_hash = info_hash,
             .peer_id = t.bytes20(peer),
             .event = event,
             .key = 0x55667788,
             .url_data = url_data,
         });
+    }
+
+    fn privateUdpAction(f: Fixture, family: Family, url_data: []const u8, event: u32) !u32 {
+        return f.udpAction(family, t.hex20(hash), udp_peer, url_data, event);
+    }
+
+    fn udp(f: Fixture, family: Family, info_hash: [20]u8, peer: []const u8, expect_success: bool, url_data: []const u8, event: u32) !void {
+        const action = try f.udpAction(family, info_hash, peer, url_data, event);
         const expected: u32 = if (expect_success) 1 else 3;
         try t.check(action == expected, "UDP policy action {d} did not match expected {d} for {t} URLData={d}", .{ action, expected, family, url_data.len });
     }
@@ -151,7 +159,7 @@ test "bans and passkeys expire although an evaluation keeps failing" {
         t.sleepMs(h.io, 100);
         if (failed(try f.privateAnnounce(udp_peer, passkey, 0, 0, 1, ""))) break;
     } else return t.fail("the passkey outlived its time", .{});
-    try t.expectContains(p.log(), "heuristic response evaluation failed: UnknownAnomalyKind");
+    try t.expectContains(p.log(), "Checking for suspicious activity failed: UnknownAnomalyKind");
     try t.stopGraceful(api, p);
 }
 
@@ -172,7 +180,7 @@ test "a stop while an evaluation waits for the database writer" {
     const p = try m.start("stop-while-waiting");
     const holder = try h.spawn("writer-lock", &.{ h.storage_fault, "hold-write-lock", database, h.path("writer-lock.ready"), "20000" }, .{});
     for (0..1000) |_| {
-        if (t.contains(p.log(), "heuristic response evaluation postponed")) break;
+        if (t.contains(p.log(), "Checking for suspicious activity has to wait")) break;
         t.sleepMs(h.io, 5);
     } else return t.fail("no evaluation waited for the writer", .{});
     // It waits again for 100 ms, one second later.
@@ -202,7 +210,7 @@ test "private tracking, accounting, fault recovery and client policy" {
     var server = try m.start("policy");
     const f: Fixture = .{ .h = h, .port = m.tracker_port };
     const api = m.api();
-    try t.expectContains(server.log(), "private UDP is enabled: BEP 15/41 traffic and UDP passkeys are plaintext");
+    try t.expectContains(server.log(), "Private torrents over UDP are not encrypted");
 
     // Equal-role administrators and token lifecycle.
     _ = try api.get("whoami");
@@ -232,11 +240,9 @@ test "private tracking, accounting, fault recovery and client policy" {
     _ = try api.post("admin-token-revoke", .{ .token_id = issued_token.int(0) }, "integration-admin-token-revoke");
     try t.check(automation.status("GET", "health", null, null) == 401, "revoked admin token remained authenticated", .{});
 
-    // Settings, token-attributed audit and plaintext TLS status.
-    _ = try api.post("settings", .{ .key = "ratio.minimum", .value = "0.75" }, "integration-setting");
-    try expectAll(try api.get("settings"), &.{ "\"key\":\"ratio.minimum\"", "\"value\":\"0.75\"" });
+    // Token-attributed audit and plaintext TLS status.
     const audit = try api.get("audit");
-    try t.expectContains(audit, "\"operation\":\"setting.set\"");
+    try t.expectContains(audit, "\"operation\":\"admin.token.revoke\"");
     _ = try t.expectFind(audit, "\"admin_token_id\":#");
     try t.expectNotContains(audit, "\"value\"");
     try t.expectNotContains(audit, "\"digest\"");
@@ -355,6 +361,7 @@ test "private tracking, accounting, fault recovery and client policy" {
         const before = try api.get("status");
         const body = try f.privateAnnounce("-ZT0001-REJECTED0001", accounting_passkey, 0, 0, 1, "started");
         if (!failed(body)) return t.fail("degraded accounting disclosed peers to a new announce ({d} ms after the lock, helper exited: {}): {s}\nstatus before: {s}\nstatus after: {s}", .{ t.nowMs(h.io) - locked_at, holder.exited(), body, before, try api.get("status") });
+        try t.expectContains(body, "15:try again later");
     }
     try expectAccepted(try f.privateAnnounce(accounting_peer, accounting_passkey, 175, 275, 0, "stopped"), "stopped cleanup while accounting degraded");
     try expectAll(try f.privateScrape(accounting_passkey), &.{ "8:completei0e", "10:incompletei0e" });
@@ -509,7 +516,15 @@ test "private tracking, accounting, fault recovery and client policy" {
         t.sleepMs(h.io, 2200);
         try f.privateUdp(family, true, rotated_url, 2);
         try f.privateUdp(family, true, rotated_url, 2);
-        try f.privateUdp(family, false, rotated_url, 2);
+        // The limiter counts whole seconds: each one that begins meanwhile
+        // allows one more announce.
+        const started = t.nowMs(h.io);
+        var allowed: u64 = 0;
+        while (try f.privateUdpAction(family, rotated_url, 2) != 3) {
+            allowed += 1;
+            const seconds = @as(u64, @intCast(t.nowMs(h.io) - started)) / 1000 + 1;
+            try t.check(allowed <= seconds, "{d} announces beyond the burst were accepted within {d} s", .{ allowed, seconds });
+        }
     }
     _ = try api.post("user-limits", .{
         .action = "clear",

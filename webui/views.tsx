@@ -26,13 +26,17 @@ export const fields = (data: object) => Object.entries(data).filter(([key]) => k
   .map(([field, value]) => ({field: pretty(field), value}));
 
 export function Overview({data}: {data: OverviewData}) {
-  const {ready, version, swarms, peers, seeds, leechers, accounting, ...details} = data;
+  const {ready, version, swarms, peers, seeds, leechers, accounting,
+    announce_urls: urls, ...details} = data;
   const cards = {State: ready ? "Ready" : "Offline", Version: version ?? "—",
     Swarms: swarms, Peers: peers, Seeds: seeds, Leechers: leechers};
   return <>
     <div class="cards">{Object.entries(cards).map(([label, value]) =>
       <div key={label} class="card"><small>{label}</small>
         <b>{typeof value === "number" ? value.toLocaleString() : String(value)}</b></div>)}</div>
+    {urls && <div class="details"><section><h2>Announce URLs</h2>
+      {urls.length ? urls.map(url => <p key={url}><code>{url}</code></p>)
+        : <p>No address that other machines can use.</p>}</section></div>}
     <div class="details"><section><h2>Tracker</h2><Table rows={fields(details)}/></section>
       <section><h2>Accounting</h2><Table rows={fields(accounting)}/></section></div>
   </>;

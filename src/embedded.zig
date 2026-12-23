@@ -2,6 +2,7 @@
 //! The module has no dependency on the process entry point, storage or TLS.
 const std = @import("std");
 const store = @import("core/store.zig");
+const passkey = @import("core/passkey.zig");
 const RateLimiter = @import("rate_limit.zig").RateLimiter;
 const ConnectionTokens = @import("protocol/connection_token.zig").ConnectionTokens;
 const http = @import("protocol/http.zig");
@@ -65,6 +66,16 @@ pub const Resolver = struct {
 
     pub const Channel = enum { http, udp };
 };
+
+/// A stranger must not learn from the reason which torrents exist.
+fn refusal(err: anyerror, is_user: bool) []const u8 {
+    if (is_user) switch (err) {
+        error.SwarmNotFound => return "unregistered torrent",
+        error.AccessDenied => return "not permitted",
+        else => {},
+    };
+    return "request denied";
+}
 
 fn canonical(source: types.IpAddress) types.IpAddress {
     return switch (source) {
@@ -326,7 +337,7 @@ pub const Tracker = struct {
                     .request_class = class,
                     .principal_limits = if (identity) |id| id.limits else .{},
                     .now_seconds = seconds,
-                }, &result) catch return bencode.failure(out, "request denied");
+                }, &result) catch |err| return bencode.failure(out, refusal(err, identity != null));
                 return bencode.announce(out, &result);
             },
             .scrape => |s| {
@@ -361,14 +372,10 @@ pub const Tracker = struct {
                 const path = a.url_data;
                 var identity: ?Identity = null;
                 if (path.len != 0 and !std.mem.eql(u8, path, "/announce")) {
-                    if (!self.allow_private_udp or path.len != 65 + "/announce".len or
-                        path[0] != '/' or !std.mem.eql(u8, path[65..], "/announce"))
+                    const route = passkey.parsePath(path);
+                    if (!self.allow_private_udp or route == null or route.?.action != .announce)
                         return try udp.encodeError(out, tx, "request denied");
-                    for (path[1..65]) |b| switch (b) {
-                        '0'...'9', 'a'...'f' => {},
-                        else => return try udp.encodeError(out, tx, "request denied"),
-                    };
-                    identity = self.authenticate(.udp, path[1..65]) orelse
+                    identity = self.authenticate(.udp, route.?.key) orelse
                         return try udp.encodeError(out, tx, "request denied");
                 }
                 var result: AnnounceResult = .{};
@@ -388,7 +395,7 @@ pub const Tracker = struct {
                     .principal_limits = if (identity) |id| id.limits else .{},
                     .response_mode = .same_family,
                     .now_seconds = seconds,
-                }, &result) catch return try udp.encodeError(out, tx, "request denied");
+                }, &result) catch |err| return try udp.encodeError(out, tx, refusal(err, identity != null));
                 return try udp.encodeAnnounce(out, tx, &result, source.family());
             },
             .scrape => |s| {
@@ -504,7 +511,9 @@ test "embedded HTTP denies unknown identities and enforces private membership" {
     var out: HttpBuffer = undefined;
     const private = "GET /" ++ test_token ++ test_query;
     const failed = "d14:failure reason14:request denied";
-    for ([_][]const u8{ private, "GET " ++ test_query, "GET /" ++ "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" ++ test_query }) |head| {
+    // The user is known and belongs to another group.
+    try std.testing.expectEqualStrings("d14:failure reason13:not permittede", try tracker.handleHttp(test_source, private, &out));
+    for ([_][]const u8{ "GET " ++ test_query, "GET /" ++ "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" ++ test_query }) |head| {
         const body = try tracker.handleHttp(test_source, head, &out);
         try std.testing.expect(std.mem.startsWith(u8, body, failed));
     }
@@ -554,7 +563,7 @@ test "embedded UDP validates connection before announce or scrape and rejects pr
 test "embedded private UDP opt-in authenticates its own channel and keeps scrape public" {
     const Auth = struct {
         fn resolve(_: *anyopaque, channel: Resolver.Channel, token: []const u8) ?Identity {
-            if (channel != .udp or !std.mem.eql(u8, test_token, token)) return null;
+            if (channel != .udp or (!std.mem.eql(u8, test_token, token) and !std.mem.eql(u8, test_token[0..32], token))) return null;
             return .{ .principal = .{ .id = 21, .groups = 1 } };
         }
     };
@@ -579,6 +588,12 @@ test "embedded private UDP opt-in authenticates its own channel and keeps scrape
     const reply = (try tracker.handleUdp(test_source, &packet, &out)).?;
     try std.testing.expectEqual(1, std.mem.readInt(u32, reply[0..4], .big));
     try std.testing.expectEqual(1, tracker.counts().seeds);
+    // A passkey from another tracker, in the URL form of UNIT3D.
+    const other = "/announce/" ++ test_token[0..32];
+    packet[99] = other.len;
+    @memcpy(packet[100..][0..other.len], other);
+    const second = (try tracker.handleUdp(test_source, packet[0 .. 100 + other.len], &out)).?;
+    try std.testing.expectEqual(1, std.mem.readInt(u32, second[0..4], .big));
     std.mem.writeInt(u32, packet[8..12], 2, .big);
     const scrape_reply = (try tracker.handleUdp(test_source, packet[0..36], &out)).?;
     try std.testing.expect(std.mem.allEqual(u8, scrape_reply[8..], 0));

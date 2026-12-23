@@ -31,14 +31,14 @@ pub fn describeParse(
             const start = if (std.mem.findScalarLast(u8, before, '\n')) |at| at + 1 else 0;
             return std.fmt.allocPrint(
                 allocator,
-                "{s} line {d}, column {d}: not valid JSON. Look for a missing or extra comma, quote or brace here or just before",
+                "{s} line {d}, column {d}: not valid JSON. Look for a missing or extra comma, quote or brace here or just before.",
                 .{ path, line, before.len - start + 1 },
             );
         },
         else => {},
     }
     const place = try find(allocator, bytes, .{ .offset = offset }) orelse
-        return std.fmt.allocPrint(allocator, "{s}: {s}", .{ path, @errorName(err) });
+        return std.fmt.allocPrint(allocator, "{s}: {s}.", .{ path, @errorName(err) });
     if (err == error.MissingField) {
         // The only fields without a default.
         const required = if (place.field.len == 0)
@@ -47,11 +47,11 @@ pub fn describeParse(
             "\"certificate_chain_file\" and \"private_key_file\"";
         return std.fmt.allocPrint(
             allocator,
-            "{s} line {d}: a required field is missing before this line: {s}{s}{s}{s}",
+            "{s} line {d}: a required field is missing before this line: {s}{s}{s}{s}.",
             .{ path, place.line, required, if (place.field.len == 0) "" else " in \"", place.field, if (place.field.len == 0) "" else "\"" },
         );
     }
-    return std.fmt.allocPrint(allocator, "{s} line {d}: \"{s}\" {s}", .{
+    return std.fmt.allocPrint(allocator, "{s} line {d}: \"{s}\" {s}.", .{
         path,
         place.line,
         place.field,
@@ -76,21 +76,21 @@ pub fn describeInvalid(
 ) ![]const u8 {
     const hint = rule(err);
     const field = culprit(config, err) orelse
-        return std.fmt.allocPrint(allocator, "{s}: {s}. {s}", .{ path, @errorName(err), hint });
+        return std.fmt.allocPrint(allocator, "{s}: {s}. {s}.", .{ path, @errorName(err), hint });
     // A field left out of the file has its enclosing block's line.
     var parent = field;
     while (true) {
         if (try find(allocator, bytes, .{ .field = parent })) |place|
             return std.fmt.allocPrint(
                 allocator,
-                "{s} line {d}: \"{s}\" is not accepted ({s}). {s}",
+                "{s} line {d}: \"{s}\" is not accepted ({s}). {s}.",
                 .{ path, place.line, field, @errorName(err), hint },
             );
         parent = parent[0 .. std.mem.findScalarLast(u8, parent, '.') orelse break];
     }
     return std.fmt.allocPrint(
         allocator,
-        "{s}: \"{s}\" is not accepted ({s}). {s}",
+        "{s}: \"{s}\" is not accepted ({s}). {s}.",
         .{ path, field, @errorName(err), hint },
     );
 }
@@ -116,6 +116,11 @@ fn rule(err: anyerror) []const u8 {
         error.MissingManagementTlsConfiguration => "Remote management needs a \"tls\" block with the certificate and key files",
         error.ManagementTlsRequiresRemoteListener => "The \"tls\" block needs management.remote_enabled true",
         error.UdpModeRequiresLinux => "This choice exists on Linux only",
+        error.InvalidLocalNetworkPrefix => "Each prefix must look like \"fd12:3456:789a::/48\", with only zeros after the prefix length. Link-local prefixes (fe80::) cannot be used",
+        error.LocalNetworkSitesOverlap => "A prefix can belong to one site only. Put prefixes that contain each other in the same site",
+        error.TooManyLocalNetworkPrefixes => "There can be up to 16 sites and 64 prefixes in all",
+        error.InvalidMdnsName => "It must have 1 to 32 lower-case letters, digits and hyphens, without \".local\"",
+        error.LocalNetworkNotEnabled => "It needs local_network.enabled true",
         else => "The allowed values are in the administrator guide, section 3",
     };
 }
@@ -223,14 +228,14 @@ pub fn describeListen(
     // Every system with IPv6 has both of these addresses.
     const everywhere = std.mem.eql(u8, bind, "::1") or std.mem.eql(u8, bind, "::");
     const reason = switch (err) {
-        error.AddressInUse => "another program, or another ZOpenTracker, already uses this port",
+        error.AddressInUse => "another program, or another ZOpenTracker, already uses this port. Stop it, or change the port in the settings",
         error.AddressFamilyUnsupported => no_ipv6,
         error.AddressUnavailable => if (everywhere) no_ipv6 else "no network interface of this machine has this address",
         error.AccessDenied => "permission denied; ports below 1024 usually need extra rights",
         else => @errorName(err),
     };
-    return std.fmt.bufPrint(buffer, "cannot open the {s} on [{s}]:{d}: {s}", .{ what, bind, port, reason }) catch
-        "cannot open a listener: address too long";
+    return std.fmt.bufPrint(buffer, "Cannot open the {s} on [{s}]:{d}: {s}.", .{ what, bind, port, reason }) catch
+        "Cannot open a listener: its address is too long.";
 }
 
 const no_ipv6 = "IPv6 is not available here. ZOpenTracker needs it, also to serve IPv4 clients. " ++
@@ -287,6 +292,9 @@ test "configuration errors name the field and its line" {
         .{ plain ++ "\"network\": {\n\"tracker_tcp_port\": 7000},\n\"admin\": {\n\"port\": 7000}}", "\" is not accepted (InvalidAdminPort)" },
         .{ plain ++ "\"private\": {\n\"enabled\": true}}", "line 5: \"private.enabled\" is not accepted (PrivatePlaintext" },
         .{ "{\"version\": 2,\n\"tracker_tcp\": {}}", "line 2: \"tracker_tcp.transport\" is not accepted (MissingTlsConfiguration)" },
+        .{ plain ++ "\"local_network\": {\n\"mdns\": true}}", "line 5: \"local_network.mdns\" is not accepted (LocalNetworkNotEnabled). It needs" },
+        .{ plain ++ "\"local_network\": {\n\"enabled\": true,\n\"sites\": [[\"fd00::1/48\"]]}}", "line 6: \"local_network.sites\" is not accepted (InvalidLocalNetworkPrefix)" },
+        .{ plain ++ "\"local_network\": {\n\"mdns_name\": \"a.local\"}}", "line 5: \"local_network.mdns_name\" is not accepted (InvalidMdnsName)" },
         .{ plain ++ "\"management\": {\n\"remote_enabled\": true}}", "line 5: \"management.remote_enabled\" is not accepted (MissingManagementTls" },
     }) |case| try expectLoadError(case[0], case[1]);
 }

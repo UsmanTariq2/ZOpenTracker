@@ -39,9 +39,12 @@ management API and its listener requirements.
 2. [Administrator guide](administrator-guide.md) — production configuration,
    security, lifecycle, backups, monitoring, remote management, capacity, and
    troubleshooting.
-3. [User-facing features](user-features.md) — everything a BitTorrent client
+3. [Local networks](local-networks.md) — a tracker for a company or home
+   network: finding it by name over IPv6, nearby peers, settings and what
+   clients support.
+4. [User-facing features](user-features.md) — everything a BitTorrent client
    user can use or observe.
-4. [Administrator-facing features](administrator-features.md) — management
+5. [Administrator-facing features](administrator-features.md) — management
    API routes, account controls and policy features.
 
 ## Terminology

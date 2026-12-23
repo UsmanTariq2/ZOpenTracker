@@ -103,7 +103,6 @@ pub const Snapshot = struct {
         types.InfoHash,
         TorrentPolicy,
     ) = .empty,
-    settings: std.StringHashMapUnmanaged([]u8) = .empty,
     bans: []Ban = &.{},
     client_rules: []ClientRule = &.{},
     enforcement: std.AutoHashMapUnmanaged(u64, Enforcement) = .empty,
@@ -127,7 +126,7 @@ pub const Snapshot = struct {
         try result.loadCredentials(&tx, now);
         try result.loadTorrents(&tx);
         try result.loadTorrentGroups(&tx);
-        try result.loadSettings(&tx);
+        try result.loadGeneration(&tx);
         try result.loadBans(&tx, now);
         try result.loadClientRules(&tx, now);
         try result.loadEnforcement(&tx, now);
@@ -140,12 +139,6 @@ pub const Snapshot = struct {
         self.user_limits.deinit(self.allocator);
         self.credentials.deinit(self.allocator);
         self.torrents.deinit(self.allocator);
-        var setting_iterator = self.settings.iterator();
-        while (setting_iterator.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            self.allocator.free(entry.value_ptr.*);
-        }
-        self.settings.deinit(self.allocator);
         for (self.bans) |ban| self.allocator.free(ban.subject_value);
         self.allocator.free(self.bans);
         for (self.client_rules) |rule| {
@@ -286,17 +279,13 @@ pub const Snapshot = struct {
         }
     }
 
-    fn loadSettings(self: *Snapshot, tx: *Tx) !void {
+    /// Versions before 0.4.0 let administrators store settings that nothing
+    /// read. Their rows are ignored, except that a generation never goes back.
+    fn loadGeneration(self: *Snapshot, tx: *Tx) !void {
         var rows = try model.Settings.scan(tx, .{}, .{});
         defer rows.deinit();
-        while (try rows.next()) |setting| {
-            const key = try self.allocator.dupe(u8, setting.key);
-            errdefer self.allocator.free(key);
-            const value = try self.allocator.dupe(u8, setting.value);
-            errdefer self.allocator.free(value);
-            try self.settings.put(self.allocator, key, value);
-            self.generation = @max(self.generation, try unsigned(setting.generation));
-        }
+        while (try rows.next()) |row|
+            self.generation = @max(self.generation, try unsigned(row.generation));
     }
 
     fn active(starts_at: i64, expires_at: ?i64, now: i64) bool {
@@ -546,10 +535,6 @@ test "cache builder publishes one self-contained immutable generation" {
     const torrent = snapshot.torrents.get(hash).?;
     try std.testing.expectEqual(types.Access.private, torrent.access);
     try std.testing.expectEqual(@as(u64, 1) << 3, torrent.groups);
-    try std.testing.expectEqualStrings(
-        "10000",
-        snapshot.settings.get("ratio.default").?,
-    );
     try std.testing.expectEqual(@as(usize, 1), snapshot.bans.len);
     try std.testing.expectEqual(@as(usize, 1), snapshot.client_rules.len);
     try std.testing.expect(snapshot.enforcement.get(1).?.restrict_leech);

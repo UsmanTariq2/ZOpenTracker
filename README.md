@@ -46,10 +46,13 @@ It is made for:
 - IPv4 and IPv6 on one socket, or IPv6 only.
 - Rate limits for each source network, and caps on swarms, peers and
   connections.
+- For company and home networks: found by name over IPv6 (mDNS), peers on the
+  same network first, and a one-step setup. See
+  [local networks](docs/local-networks.md).
 
 **Encryption**
 
-- TLS 1.2 and 1.3. You can replace the certificate without a restart.
+- TLS 1.2 and 1.3. Renewed certificates are used without a restart.
 - X25519MLKEM768 is the post-quantum key exchange in builds with the system's
   OpenSSL. Portable builds use Mbed TLS: no HTTP/3, and classical key exchange
   only.
@@ -275,7 +278,8 @@ before relying on it.
 **IPv6 must be enabled**, also to serve only IPv4 clients: the tracker listens on
 IPv6 sockets that accept both. An internet connection with IPv6 is not needed.
 Some containers have no IPv6; the tracker then stops with a message
-that says so.
+that says so. The [administrator guide](docs/administrator-guide.md) shows how to
+switch it on, next to a systemd unit and a container file.
 
 Linux 7.3 is the kernel used for development. Version 6.x is expected to work
 but has not been tested. The default settings do not use io_uring.

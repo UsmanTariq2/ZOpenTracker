@@ -26,8 +26,9 @@ pub fn serveWith(
 ) !void {
     const allocator = std.heap.smp_allocator;
     var config = try zt.config.load(io, arena, path);
-    log.info("Starting ZOpenTracker {s}", .{zt.version.string});
-    log.info("Configuration loaded from {s}", .{path});
+    log.record("Starting ZOpenTracker {s}", .{zt.version.string});
+    log.record("Configuration loaded from {s}", .{path});
+    log.screen("Starting ZOpenTracker {s} with the settings in {s}", .{ zt.version.string, path });
     // Affinity mask and cgroup quota, not host CPUs.
     const cpu_count = zt.runtime_cpus.usable(io);
     const explicit_workers = config.network.tcp_workers != 0 or config.udp.workers != 0;
@@ -41,7 +42,7 @@ pub fn serveWith(
         config.private.allow_udp_bep41_announce)
     {
         log.warn(
-            "private UDP is enabled: BEP 15/41 traffic and UDP passkeys are plaintext and can be observed or modified on-path; use HTTPS or a trusted VPN when confidentiality matters",
+            "Private torrents over UDP are not encrypted: others on the network path can read and change the traffic, including passkeys. Use the HTTPS address or a trusted VPN, or set private.allow_udp_bep41_announce to false.",
             .{},
         );
     }
@@ -188,10 +189,10 @@ pub fn serveWith(
     const wall_now = zt.server.realNowSeconds(io);
     if (try management_service.adminAccessEnds(wall_now)) |end| {
         if (end == 0)
-            log.warn("no administrator token is valid any more: nobody can manage this tracker", .{})
+            log.warn("No administrator token is valid any more, so nobody can manage this tracker.", .{})
         else
             log.warn(
-                "every administrator token expires, the last one in {d} hours: rotate one of them (admin-token-rotate) to get a token that does not",
+                "Every administrator token expires, the last one in {d} hours. After that nobody can manage this tracker. Rotate one of them (admin-token-rotate) to get a token that does not expire.",
                 .{@divFloor(end - wall_now, 3600)},
             );
     }
@@ -237,6 +238,13 @@ pub fn serveWith(
         else
             null;
     defer if (reachability_manager) |*manager| manager.deinit();
+    var ignored_buffer: [64]u8 = undefined;
+    const ignored = config.local_network.ignored(&ignored_buffer);
+    if (ignored.len != 0)
+        log.warn("These local_network settings have no effect, because local_network.enabled is false: {s}. Set it to true or remove them.", .{ignored});
+    var local_network: zt.runtime_local_network.Manager = undefined;
+    if (config.local_network.enabled)
+        try local_network.init(io, config, &policy, &tracker_store);
     var server: zt.server.Server = .{
         .io = io,
         .allocator = allocator,
@@ -246,6 +254,7 @@ pub fn serveWith(
         .management = &management_service,
         .accounting = if (accounting_pipeline) |*pipeline| pipeline else null,
         .reachability = if (reachability_manager) |*manager| manager else null,
+        .local_network = if (config.local_network.enabled) &local_network else null,
         .rate_limiter = if (config.rate_limits.enabled) &rate_limiter else null,
         .connect_limiter = if (config.rate_limits.enabled) &connect_limiter else null,
         .handshake_rate_limiter = if (config.rate_limits.enabled and
@@ -274,7 +283,7 @@ pub fn serveWith(
 }
 
 fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(err) {
-    log.err("cannot use the " ++ what ++ " {s}: {s}", .{ path, @errorName(err) });
+    log.err("Cannot use the " ++ what ++ " {s}: {s}.", .{ path, @errorName(err) });
     return err;
 }
 
@@ -296,7 +305,7 @@ fn loadConnectionTokens(
             config.udp.connection_slice_seconds,
         );
     }
-    log.warn("using an ephemeral UDP connection secret; tokens reset on restart", .{});
+    log.record("UDP clients reconnect by themselves after each restart; set udp.connection_secret_file to avoid that", .{});
     return zt.connection_token.ConnectionTokens.random(
         io,
         config.udp.connection_slice_seconds,

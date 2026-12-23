@@ -24,14 +24,16 @@ left untouched. There is no separate offline command set.
 
 | Request | Purpose |
 |---|---|
-| `GET tls-status` | Read current tracker TLS generation/status |
+| `GET tls-status` | Read the TLS state of the tracker (`tls`) and of remote management (`management_tls`): generation and `certificate_expires_at` in Unix time |
 | `POST tls-reload {}` | Transactionally validate and publish the tracker certificate files |
 
 Issue certificates and keys with standard tooling (for example OpenSSL) and
-install them at the configured paths. Tracker TLS reload retains the old
-generation for in-flight connections and rolls back automatically on
-validation failure. Remote-management TLS certificate changes require process
-restart.
+install them at the configured paths. The tracker, remote management and
+HTTP/3 pick them up within 15 seconds, or at once on SIGHUP. Open connections
+finish on the old certificate, and an invalid pair is not used. The request
+above does the same for the tracker certificate alone and reports the result.
+The log warns daily during the last 14 days of a certificate, or the last third
+of a shorter life.
 
 ## 3. Authentication
 
@@ -47,7 +49,7 @@ command line visible to other users.
 |---|---|
 | `GET health` | Whether required services work; HTTP 200 either way |
 | `GET ready` | Admission readiness |
-| `GET status` | Bounded service, TLS, control, and capacity status |
+| `GET status` | Bounded service, TLS, control, and capacity status; with `local_network.enabled` also `announce_urls` |
 | `GET metrics` | Prometheus-compatible metrics with readable comments |
 | `POST reload {}` | Rebuild and publish control state from the durable store |
 | `POST shutdown {}` | Begin bounded graceful shutdown |
@@ -92,13 +94,18 @@ name where the command supports either.
 | Request | Purpose |
 |---|---|
 | `POST user-passkeys {"user","channel":"http"\|"udp"}` | Issue a show-once channel-specific passkey |
+| `POST user-passkeys {"user","channel","passkey"}` | Take over a passkey of 32 lowercase hexadecimal characters from another tracker |
 | `GET user-passkeys` | List credential IDs, user/channel, state, and expiry metadata |
 | `POST user-passkey-rotate {"user","channel","grace_seconds"}` | Issue a replacement and expire old channel credentials after grace |
 | `POST user-passkey-revoke {"credential_id"}` | Revoke immediately |
 | `POST user-passkey-expire {"credential_id","expires_in_seconds"}` | Set bounded future expiry |
 
 HTTP and UDP credentials have distinct scopes. Only digests are durable. A
-token cannot be recovered after the issuance response is lost.
+token cannot be recovered after the issuance response is lost. An imported
+passkey is not repeated in the response, the log, the audit log (operation
+`credential.import`) or the stored result of a retry. The
+[administrator guide](administrator-guide.md#moving-users-from-another-tracker)
+shows how to move users.
 
 An explicitly retained `legacy_shared` scope can exist in upgraded databases;
 operators should rotate it into separate HTTP and UDP credentials.
@@ -189,10 +196,24 @@ correction.
 |---|---|
 | `GET ratio-policy` | Show global policy |
 | `GET ratio-policy/users/<user>` | Show one user’s effective policy |
-| `POST ratio-policy {"user"?,"minimum_ratio_bp","download_grace_bytes","account_age_grace_seconds","maximum_hit_and_runs","restriction_seconds","seed_only_recovery"}` | Set global or per-user policy; `restriction_seconds: null` restricts until recovered |
+| `POST ratio-policy {"user"?,"minimum_ratio_bp","download_grace_bytes","account_age_grace_seconds","maximum_hit_and_runs","restriction_seconds","seed_only_recovery"}` | Set global or per-user policy; `restriction_seconds` is explained below |
 
 Enforcement is evaluated incrementally. It can restrict leeching while
 allowing recovery behavior and stopped/cleanup state transitions.
+
+`restriction_seconds` decides how long a restriction lasts:
+
+- `null`: until the user meets the policy again. This needs
+  `seed_only_recovery: true`.
+- A number: for that many seconds at most. It ends sooner if the user meets the
+  policy before then. It applies once and is not renewed, even if the ratio is
+  still too low when it ends.
+
+A user can be restricted again after meeting the policy once more, that is with
+a sufficient ratio and few enough hit-and-runs, and then failing it again.
+Changing `seed_only_recovery` also starts a new restriction for users who fail
+the policy at that moment. Changing `restriction_seconds` alone does not affect
+restrictions that already began.
 
 ## 13. Hit-and-run obligations
 
@@ -342,18 +363,10 @@ Administrative properties:
 Reachability cannot prove NAT/firewall intent and should not be used as a sole
 automatic ban signal.
 
-## 20. Dynamic settings
+## 20. Removed: dynamic settings
 
-`GET settings` lists records; `POST settings {"key","value"}` sets one.
-
-Settings are versioned UTF-8 key/value records published in the immutable
-control snapshot and audited on mutation. Keys may use lowercase letters,
-digits, `.`, `_`, and `-`, cannot begin/end with `.`, and cannot be the
-reserved `control.generation`. Values are bounded non-empty printable UTF-8.
-
-Settings are a durable extension/configuration namespace. Dedicated behavior
-such as ratio, bonus, limits, and anomaly policy should be managed through its
-typed route rather than inventing an unrelated setting key.
+The free-form `settings` records of earlier versions had no effect and are gone.
+Rows in an existing database are ignored.
 
 ## 21. Audit
 
@@ -432,7 +445,8 @@ ZOpenTracker exposes authenticated aggregate metrics for:
 - live/capacity connection state;
 - full scrape activity/rejection;
 - control publication and reload;
-- TLS handshakes, limits, and reload;
+- TLS handshakes, limits, reload and certificate expiry;
+- refused requests by reason;
 - accounting reservations, queue, batches, commits, rejection, and recovery;
 - management requests, authentication failures, rate/capacity rejection, and
   active connections;

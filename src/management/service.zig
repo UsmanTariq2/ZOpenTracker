@@ -2,6 +2,7 @@ const std = @import("std");
 const control_cache = @import("../control/cache.zig");
 const reachability = @import("../reachability.zig");
 const policy = @import("../core/policy.zig");
+const passkey = @import("../core/passkey.zig");
 const control_store = @import("../storage/control_store.zig");
 const accounting_arithmetic = @import("../accounting/arithmetic.zig");
 const model = control_store.model;
@@ -15,8 +16,6 @@ const paging = @import("page.zig");
 const PageRows = struct {
     left: u8,
     last_id: i64 = 0,
-    last_key: [64]u8 = undefined,
-    key_len: usize = 0,
     more: bool = false,
 
     fn init(page: paging.Page) PageRows {
@@ -33,29 +32,14 @@ const PageRows = struct {
         return if (page.id) |id| id - 1 else std.math.maxInt(i64);
     }
 
-    fn admitted(self: *PageRows, writer: *std.Io.Writer) bool {
-        if (self.left == 0 or ((self.last_id != 0 or self.key_len != 0) and
-            writer.unusedCapacityLen() < 4096))
-        {
+    /// Returns false (and marks a continuation) when the page is full.
+    fn admit(self: *PageRows, writer: *std.Io.Writer, id: i64) bool {
+        if (self.left == 0 or (self.last_id != 0 and writer.unusedCapacityLen() < 4096)) {
             self.more = true;
             return false;
         }
         self.left -= 1;
-        return true;
-    }
-
-    /// Returns false (and marks a continuation) when the page is full.
-    fn admit(self: *PageRows, writer: *std.Io.Writer, id: i64) bool {
-        if (!self.admitted(writer)) return false;
         self.last_id = id;
-        return true;
-    }
-
-    fn admitKey(self: *PageRows, writer: *std.Io.Writer, key: []const u8) !bool {
-        if (!self.admitted(writer)) return false;
-        if (key.len > self.last_key.len) return error.InvalidSetting;
-        @memcpy(self.last_key[0..key.len], key);
-        self.key_len = key.len;
         return true;
     }
 
@@ -63,8 +47,6 @@ const PageRows = struct {
         try writer.writeAll("],\"next_cursor\":");
         if (!self.more) {
             try writer.writeAll("null");
-        } else if (self.key_len != 0) {
-            try std.json.Stringify.value(self.last_key[0..self.key_len], .{}, writer);
         } else {
             try writer.print("\"{d}\"", .{self.last_id});
         }
@@ -407,9 +389,7 @@ pub const Service = struct {
     }
 
     pub fn listPage(self: *Service, resource: paging.Resource, page: paging.Page, output: []u8) ![]const u8 {
-        if (page.limit == 0 or page.limit > 100 or (page.id orelse 1) < 1 or
-            (resource == .settings and page.id != null) or
-            (resource != .settings and page.key.len != 0) or page.key.len > 64)
+        if (page.limit == 0 or page.limit > 100 or (page.id orelse 1) < 1)
             return error.InvalidPage;
         return switch (resource) {
             .admins => self.listAdminsPage(page, output),
@@ -417,7 +397,6 @@ pub const Service = struct {
             .users => self.listUsersPage(page, output),
             .@"user-passkeys" => self.listPasskeysPage(page, output),
             .groups => self.listGroupsPage(page, output),
-            .settings => self.listSettingsPage(page, output),
             .audit => self.listAuditPage(page, output),
             .torrents => self.listTorrentsPage(page, output),
             .bans => self.listBansPage(page, output),
@@ -850,6 +829,8 @@ pub const Service = struct {
         };
     }
 
+    /// Issues a new passkey, or takes over `imported`. The answer, the audit
+    /// log and the stored result never contain an imported one.
     pub fn issuePasskey(
         self: *Service,
         principal: AdminPrincipal,
@@ -857,10 +838,15 @@ pub const Service = struct {
         request_digest: [32]u8,
         user_name: []const u8,
         channel: CredentialChannel,
+        imported: ?[]const u8,
         now: i64,
     ) !MutationResponse {
         try validateDisplayName(user_name);
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
+        if (imported) |key| {
+            if (key.len != passkey.imported_length or !passkey.valid(key)) return error.InvalidPasskey;
+            if (passkey.guessable(key)) return error.GuessablePasskey;
+        }
         var tx = try self.beginWrite();
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
@@ -872,23 +858,29 @@ pub const Service = struct {
         if (try countLiveCredentials(&tx, user_id, channel.scope(), now) >= 2)
             return error.LiveCredentialLimitReached;
 
-        var generated = try policy.generatePasskey(self.io);
-        defer {
-            @memset(&generated.token, 0);
-            @memset(&generated.digest, 0);
-        }
-        const credential_digest = try policy.decodeHex(32, &generated.digest);
+        var generated: ?policy.GeneratedPasskey = if (imported == null) try policy.generatePasskey(self.io) else null;
+        defer if (generated) |*issued| {
+            @memset(&issued.token, 0);
+            @memset(&issued.digest, 0);
+        };
+        var credential_digest: [32]u8 = undefined;
+        if (imported) |key| {
+            std.crypto.hash.sha2.Sha256.hash(key, &credential_digest, .{});
+            // Also finds revoked ones, and those of the other channel.
+            if (try model.Credentials.getUnique(&tx, 0, .{credential_digest}) != null)
+                return error.PasskeyAlreadyUsed;
+        } else credential_digest = try policy.decodeHex(32, &generated.?.digest);
         const credential = try insertRow(model.Credentials, &tx, .{
             .user_id = user_id,
             .scope = channel.scope(),
             .digest = credential_digest,
             .created_at = now,
             .not_before = now,
-            .label = "issued",
+            .label = if (imported == null) "issued" else "imported",
         });
         const credential_id = credential.id;
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
-        try appendAudit(&tx, principal, request_id, "credential.issue", "credential", credential_id, now);
+        try appendAudit(&tx, principal, request_id, if (imported == null) "credential.issue" else "credential.import", "credential", credential_id, now);
         const stored_json = try std.fmt.allocPrint(
             self.allocator,
             "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"user_id\":{d},\"channel\":\"{s}\"}},\"secret_replay\":false}}",
@@ -900,7 +892,7 @@ pub const Service = struct {
         return .{
             .allocator = self.allocator,
             .status = 201,
-            .json = try std.fmt.allocPrint(
+            .json = if (generated) |*issued| try std.fmt.allocPrint(
                 self.allocator,
                 "{{\"ok\":true,\"generation\":{d},\"credential\":{{\"id\":{d},\"user_id\":{d},\"channel\":\"{s}\"}},\"passkey\":\"{s}\",\"secret_replay\":false}}",
                 .{
@@ -908,9 +900,9 @@ pub const Service = struct {
                     credential_id,
                     user_id,
                     @tagName(channel),
-                    &generated.token,
+                    &issued.token,
                 },
-            ),
+            ) else try self.allocator.dupe(u8, stored_json),
             .replayed = false,
         };
     }
@@ -1319,8 +1311,6 @@ pub const Service = struct {
         if (user_id) |id| {
             if (try userRatioPolicy(&tx, id)) |assigned| {
                 effective = assigned;
-                if (effective.restriction_seconds == null)
-                    effective.restriction_seconds = default_policy.restriction_seconds;
                 scope = "user";
             }
         }
@@ -3323,39 +3313,6 @@ pub const Service = struct {
         return writer.buffered();
     }
 
-    pub fn listSettings(self: *Service, output: []u8) ![]const u8 {
-        return self.listSettingsPage(.{}, output);
-    }
-
-    fn listSettingsPage(self: *Service, page: paging.Page, output: []u8) ![]const u8 {
-        var tx = try self.store.read();
-        defer tx.deinit();
-        var rows = PageRows.init(page);
-        var it = try model.Settings.scanFrom(&tx, .{page.key}, .{});
-        defer it.deinit();
-        var writer = std.Io.Writer.fixed(output);
-        try writer.writeAll("{\"ok\":true,\"settings\":[");
-        var first = true;
-        while (try it.next()) |setting| {
-            // Keyset continuation is exclusive of the cursor key.
-            if (std.mem.order(u8, setting.key, page.key) != .gt) continue;
-            if (std.mem.eql(u8, setting.key, "control.generation")) continue;
-            if (!try rows.admitKey(&writer, setting.key)) break;
-            if (!first) try writer.writeByte(',');
-            first = false;
-            try writer.writeAll("{\"key\":");
-            try writeString(&writer, setting.key);
-            try writer.writeAll(",\"value\":");
-            try writeString(&writer, setting.value);
-            try writer.print(
-                ",\"generation\":{d},\"updated_at\":{d}}}",
-                .{ setting.generation, setting.updated_at },
-            );
-        }
-        try rows.finish(&writer);
-        return writer.buffered();
-    }
-
     pub fn listAudit(self: *Service, output: []u8) ![]const u8 {
         return self.listAuditPage(.{}, output);
     }
@@ -3441,42 +3398,6 @@ pub const Service = struct {
         errdefer self.allocator.free(response);
         try appendAudit(&tx, principal, request_id, operation, "service", 0, now);
         return finishResponse(self, &tx, principal, request_id, request_digest, response_status, response, now);
-    }
-
-    pub fn setSetting(
-        self: *Service,
-        principal: AdminPrincipal,
-        request_id: []const u8,
-        request_digest: [32]u8,
-        key: []const u8,
-        value: []const u8,
-        now: i64,
-    ) !MutationResponse {
-        try validateSetting(key, value);
-        if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
-        var tx = try self.beginWrite();
-        defer tx.deinit();
-        if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
-            return replay;
-        const generation = try bumpGeneration(&tx, principal.admin_id, now);
-        upsert(model.Settings, &tx, .{
-            .key = key,
-            .value = value,
-            .generation = @intCast(generation),
-            .updated_at = now,
-            .updated_by = principal.admin_id,
-        }) catch |err| return mapConstraint(err);
-        try appendAudit(&tx, principal, request_id, "setting.set", "setting", 0, now);
-        const complete_json = try std.json.Stringify.valueAlloc(
-            self.allocator,
-            .{
-                .ok = true,
-                .generation = generation,
-                .setting = .{ .key = key, .value = value },
-            },
-            .{},
-        );
-        return finishResponse(self, &tx, principal, request_id, request_digest, 200, complete_json, now);
     }
 
     pub fn addGroup(
@@ -4788,8 +4709,8 @@ fn findIdempotencyLocked(
     };
 }
 
-/// The control generation is the maximum generation over all settings;
-/// `__control_generation` carries bumps that change no visible setting.
+/// The control generation is the maximum over this table. Since 0.4.0 it only
+/// gets the row `__control_generation`; older rows are left-over settings.
 fn currentGeneration(tx: *Tx) !i64 {
     var maximum: i64 = 0;
     var rows = try model.Settings.scan(tx, .{}, .{});
@@ -4912,24 +4833,6 @@ fn validateDisplayName(name: []const u8) !void {
         return error.InvalidDisplayName;
     for (name) |byte| {
         if (byte < 0x20 or byte == 0x7f) return error.InvalidDisplayName;
-    }
-}
-
-fn validateSetting(key: []const u8, value: []const u8) !void {
-    if (key.len == 0 or key.len > 64 or
-        std.mem.eql(u8, key, "control.generation"))
-        return error.InvalidSetting;
-    if (key[0] == '.' or key[key.len - 1] == '.')
-        return error.InvalidSetting;
-    for (key) |byte| switch (byte) {
-        'a'...'z', '0'...'9', '.', '_', '-' => {},
-        else => return error.InvalidSetting,
-    };
-    if (value.len == 0 or value.len > 1024 or
-        !std.unicode.utf8ValidateSlice(value))
-        return error.InvalidSetting;
-    for (value) |byte| {
-        if (byte < 0x20 or byte == 0x7f) return error.InvalidSetting;
     }
 }
 
@@ -6731,6 +6634,57 @@ test "torrent policy mutations publish complete cache state" {
     );
 }
 
+test "an imported passkey is taken over once and never repeated" {
+    const allocator = std.testing.allocator;
+    var fixture = try TestStore.init(allocator);
+    defer fixture.deinit(allocator);
+    const store = &fixture.store;
+    _ = try store.createFirstAdmin(allocator, "operator", @splat(0x81), 100);
+    var service = testService(store);
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
+    @memcpy(principal.name_buffer[0..8], "operator");
+    for ([_][]const u8{ "alice", "bob" }, 0..) |name, i| {
+        var user = try service.addUser(principal, name, @splat(@intCast(i)), name, false, 200);
+        user.deinit();
+    }
+
+    const key = "5f0c8a1be39d7246c40fa2917e6bd853";
+    var imported = try service.issuePasskey(principal, "import", @splat(0x90), "alice", .http, key, 300);
+    defer imported.deinit();
+    const stored = try storedResponse(store, "import");
+    defer allocator.free(stored);
+    var replayed = try service.issuePasskey(principal, "import", @splat(0x90), "alice", .http, key, 301);
+    defer replayed.deinit();
+    try std.testing.expect(replayed.replayed);
+    try std.testing.expectEqualStrings(imported.json, replayed.json);
+    var buffer: [16 * 1024]u8 = undefined;
+    const digest = std.fmt.bytesToHex(blk: {
+        var bytes: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(key, &bytes, .{});
+        break :blk bytes;
+    }, .lower);
+    const audit = try service.listAudit(&buffer);
+    try std.testing.expect(std.mem.find(u8, audit, "credential.import") != null);
+    for ([_][]const u8{ imported.json, stored, audit }) |text| {
+        try std.testing.expect(std.mem.find(u8, text, key) == null);
+        try std.testing.expect(std.mem.find(u8, text, &digest) == null);
+    }
+    const listed = try service.listPasskeys(&buffer);
+    try std.testing.expect(std.mem.find(u8, listed, "\"label\":\"imported\"") != null);
+    try std.testing.expect(std.mem.find(u8, listed, key) == null);
+
+    // Not for anyone else, on neither channel, and not after it was revoked.
+    try std.testing.expectError(error.PasskeyAlreadyUsed, service.issuePasskey(principal, "a", @splat(0x91), "bob", .http, key, 302));
+    try std.testing.expectError(error.PasskeyAlreadyUsed, service.issuePasskey(principal, "b", @splat(0x92), "alice", .udp, key, 302));
+    var revoked = try service.revokePasskey(principal, "c", @splat(0x93), 1, 303);
+    revoked.deinit();
+    try std.testing.expectError(error.PasskeyAlreadyUsed, service.issuePasskey(principal, "d", @splat(0x94), "alice", .http, key, 304));
+
+    for ([_][]const u8{ "", key[1..], key ++ key, "5F0C8A1BE39D7246C40FA2917E6BD853", "zf0c8a1be39d7246c40fa2917e6bd853" }) |bad|
+        try std.testing.expectError(error.InvalidPasskey, service.issuePasskey(principal, "e", @splat(0x95), "bob", .http, bad, 305));
+    try std.testing.expectError(error.GuessablePasskey, service.issuePasskey(principal, "f", @splat(0x96), "bob", .http, "0123456789abcdef0123456789abcdef", 305));
+}
+
 test "passkey rotation keeps one bounded grace credential and revokes safely" {
     var fixture = try TestStore.init(std.testing.allocator);
     defer fixture.deinit(std.testing.allocator);
@@ -6838,6 +6792,7 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
         @splat(0x85),
         "alice",
         .udp,
+        null,
         400,
     );
     defer udp.deinit();
@@ -6871,75 +6826,31 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     try std.testing.expectEqual(@as(usize, 0), after_expiry.credentials.count());
 }
 
-test "dynamic settings are bounded, versioned, and snapshot-published" {
+test "left-over settings are ignored and the generation never goes back" {
     var fixture = try TestStore.init(std.testing.allocator);
     defer fixture.deinit(std.testing.allocator);
     const store = &fixture.store;
-    _ = try store.createFirstAdmin(
-        std.testing.allocator,
-        "operator",
-        @splat(0xa1),
-        100,
-    );
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", @splat(0xa1), 100);
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.Settings.insert(tx, .{
+                .key = "ratio.minimum",
+                .value = "0.75",
+                .generation = 41,
+                .updated_at = 150,
+                .updated_by = 1,
+            });
+        }
+    }.f);
     var service = testService(store);
-    var principal: AdminPrincipal = .{
-        .admin_id = 1,
-        .token_id = 1,
-        .name_length = 8,
-    };
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
     @memcpy(principal.name_buffer[0..8], "operator");
-    var response = try service.setSetting(
-        principal,
-        "setting-ratio",
-        @splat(0xa2),
-        "ratio.minimum",
-        "0.75",
-        200,
-    );
+    var response = try service.addUser(principal, "user", @splat(0xa2), "alice", false, 200);
     defer response.deinit();
-    var replay = try service.setSetting(
-        principal,
-        "setting-ratio",
-        @splat(0xa2),
-        "unused.after.replay",
-        "unused",
-        201,
-    );
-    defer replay.deinit();
-    try std.testing.expect(replay.replayed);
-    var snapshot = try control_cache.Snapshot.build(
-        std.testing.allocator,
-        store,
-        202,
-    );
+    try std.testing.expect(std.mem.find(u8, response.json, "\"generation\":42") != null);
+    var snapshot = try control_cache.Snapshot.build(std.testing.allocator, store, 202);
     defer snapshot.deinit();
-    try std.testing.expectEqualStrings(
-        "0.75",
-        snapshot.settings.get("ratio.minimum").?,
-    );
-    try std.testing.expectError(
-        error.InvalidSetting,
-        service.setSetting(
-            principal,
-            "setting-reserved",
-            @splat(0xa3),
-            "control.generation",
-            "999",
-            203,
-        ),
-    );
-    var audit_output: [4096]u8 = undefined;
-    const audit = try service.listAudit(&audit_output);
-    try std.testing.expect(std.mem.find(
-        u8,
-        audit,
-        "\"operation\":\"setting.set\"",
-    ) != null);
-    try std.testing.expect(std.mem.find(
-        u8,
-        audit,
-        "\"admin_token_id\":1",
-    ) != null);
+    try std.testing.expectEqual(42, snapshot.generation);
 }
 
 test "accounting reads expose exact ratios and bounded durable history" {
@@ -8271,6 +8182,101 @@ test "ratio policy evaluator honors grace exact boundary and idempotent recovery
             }
         }.f),
     );
+}
+
+test "a timed ratio restriction applies once until the user has recovered" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", @splat(0xc1), 50);
+    const Totals = struct {
+        fn low(tx: *Tx) !void {
+            try set(tx, 1);
+        }
+        fn good(tx: *Tx) !void {
+            try set(tx, 10000);
+        }
+        fn set(tx: *Tx, uploaded: i64) !void {
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.credited_uploaded = uploaded;
+            totals.charged_downloaded = 10000;
+            try model.UserTotalsTable.update(tx, totals);
+        }
+    };
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+            try Totals.low(tx);
+        }
+    }.f);
+    var service = testService(store);
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
+    @memcpy(principal.name_buffer[0..8], "operator");
+    var set = try service.setRatioPolicy(principal, "ratio-timed", @splat(0xc2), null, 7500, 500, 0, std.math.maxInt(u32), 100, true, 150);
+    defer set.deinit();
+
+    // Restricted from 200 to 300, and deliberately not again while the ratio
+    // stays too low.
+    try std.testing.expectEqual(1, (try service.evaluateRatioEnforcement(256, 200)).transitions);
+    for ([_]i64{ 299, 300, 301, 100_000 }) |now|
+        try std.testing.expectEqual(0, (try service.evaluateRatioEnforcement(256, now)).transitions);
+    try std.testing.expectEqual(300, try readInt(store, struct {
+        fn f(tx: *Tx) !i64 {
+            const actions = try model.EnforcementActions.collect(tx, .{});
+            try std.testing.expectEqual(1, actions.len);
+            return actions[0].expires_at.?;
+        }
+    }.f));
+
+    // Recovery clears the ended restriction, so the next failure counts anew.
+    try writeFixture(store, Totals.good);
+    try std.testing.expectEqual(1, (try service.evaluateRatioEnforcement(256, 100_001)).transitions);
+    try writeFixture(store, Totals.low);
+    try std.testing.expectEqual(1, (try service.evaluateRatioEnforcement(256, 100_002)).transitions);
+    try std.testing.expectEqual(100_102, try readInt(store, struct {
+        fn f(tx: *Tx) !i64 {
+            const actions = try model.EnforcementActions.collect(tx, .{});
+            try std.testing.expectEqual(2, actions.len);
+            return actions[1].expires_at.?;
+        }
+    }.f));
+}
+
+test "a user's ratio policy without a time limit is shown and enforced as such" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", @splat(0xc1), 50);
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            _ = try model.createUser(tx, .{ .id = 1, .name = "Alice", .created_at = 100 });
+            var totals = (try model.UserTotalsTable.get(tx, .{one})).?;
+            totals.charged_downloaded = 10000;
+            try model.UserTotalsTable.update(tx, totals);
+        }
+    }.f);
+    var service = testService(store);
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
+    @memcpy(principal.name_buffer[0..8], "operator");
+    var global = try service.setRatioPolicy(principal, "ratio-global", @splat(0xc2), null, 7500, 500, 0, std.math.maxInt(u32), 100, true, 150);
+    defer global.deinit();
+    var output: [4096]u8 = undefined;
+    // Without a policy of their own, users have the global one.
+    try std.testing.expect(std.mem.find(u8, try service.showRatioPolicy("Alice", &output), "\"restriction_seconds\":100,") != null);
+
+    var own = try service.setRatioPolicy(principal, "ratio-own", @splat(0xc3), "Alice", 7500, 500, 0, std.math.maxInt(u32), null, true, 151);
+    defer own.deinit();
+    try std.testing.expect(std.mem.find(u8, try service.showRatioPolicy("Alice", &output), "\"restriction_seconds\":null,") != null);
+    try std.testing.expectEqual(1, (try service.evaluateRatioEnforcement(256, 200)).transitions);
+    try std.testing.expectEqual(1, try readInt(store, struct {
+        fn f(tx: *Tx) !i64 {
+            return countIn(tx, model.EnforcementActions, struct {
+                fn p(r: model.EnforcementActionRow) bool {
+                    return r.user_id == 1 and r.expires_at == null;
+                }
+            }.p);
+        }
+    }.f));
 }
 
 test "seeding obligation misses only at deadline and later recovery clears enforcement" {

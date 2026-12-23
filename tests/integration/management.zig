@@ -1,5 +1,5 @@
 //! Every management operation through the authenticated HTTP API: admins
-//! and tokens, idempotency, settings, groups, users, passkeys, limits,
+//! and tokens, idempotency, groups, users, passkeys, limits,
 //! torrents and policies, accounting, bonus, ratio, hit-and-run, client
 //! rules, bans, reload, audit and shutdown.
 //! Ported from tests/management_operations.py (+ tests/management_api.py).
@@ -56,13 +56,13 @@ test "management API operations" {
     try t.check(automation.status("GET", "health", null, null) == 401, "revoked token still valid", .{});
 
     // Idempotency: the same key replays, a different body conflicts.
-    const first = try api.post("settings", .{ .key = "ratio.minimum", .value = "0.75" }, "ops-setting");
-    const replay = try api.post("settings", .{ .key = "ratio.minimum", .value = "0.75" }, "ops-setting");
+    const first = try api.post("users", .{ .name = "replayed" }, "ops-replay");
+    const replay = try api.post("users", .{ .name = "replayed" }, "ops-replay");
     try t.check(std.mem.eql(u8, first, replay), "idempotent replay diverged", .{});
-    const conflict = try api.postStatus("settings", .{ .key = "ratio.minimum", .value = "0.5" }, "ops-setting");
+    const conflict = try api.postStatus("users", .{ .name = "other" }, "ops-replay");
     try t.check(conflict.status == 409, "conflicting idempotent replay returned {d}", .{conflict.status});
-    try t.expectContains(try api.get("settings"), "ratio.minimum");
-    const fresh = try api.postStatus("settings", .{ .key = "x", .value = "y" }, null);
+    try t.expectNotContains(try api.get("users"), "other");
+    const fresh = try api.postStatus("users", .{ .name = "fresh" }, null);
     try t.check(fresh.status >= 200 and fresh.status < 300, "fresh idempotency keys should be accepted", .{});
 
     // Groups, users, passkeys and limits.

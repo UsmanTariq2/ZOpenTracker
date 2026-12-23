@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const query = @import("query.zig");
+const passkey = @import("../core/passkey.zig");
 
 pub const max_scrape_hashes = 64;
 
@@ -142,19 +143,11 @@ fn classifyRoute(path: []const u8) ParseError!Classified {
         return .{ .class = .public, .action = .announce };
     if (std.mem.eql(u8, path, "/scrape"))
         return .{ .class = .public, .action = .scrape };
-    if (path.len != 1 + 64 + "/announce".len and path.len != 1 + 64 + "/scrape".len)
-        return error.InvalidPath;
-    if (path[0] != '/') return error.InvalidPath;
-    const token = path[1..65];
-    for (token) |byte| switch (byte) {
-        '0'...'9', 'a'...'f' => {},
-        else => return error.InvalidPath,
-    };
-    if (std.mem.eql(u8, path[65..], "/announce"))
-        return .{ .class = .{ .private = token }, .action = .announce };
-    if (std.mem.eql(u8, path[65..], "/scrape"))
-        return .{ .class = .{ .private = token }, .action = .scrape };
-    return error.InvalidPath;
+    const route = passkey.parsePath(path) orelse return error.InvalidPath;
+    return .{ .class = .{ .private = route.key }, .action = switch (route.action) {
+        .announce => .announce,
+        .scrape => .scrape,
+    } };
 }
 
 fn parseAnnounce(

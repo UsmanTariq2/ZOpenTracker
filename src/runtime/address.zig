@@ -32,10 +32,6 @@ pub fn toSocket(address: types.IpAddress, port: u16) std.Io.net.IpAddress {
     };
 }
 
-pub fn sourcePort(address: std.Io.net.IpAddress) u16 {
-    return address.getPort();
-}
-
 test "mapped socket address normalizes and reverses at boundary" {
     const mapped: std.Io.net.IpAddress = .{ .ip6 = .{
         .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1 },

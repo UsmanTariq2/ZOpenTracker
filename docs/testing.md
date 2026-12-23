@@ -11,7 +11,7 @@ again. The shared client, process and certificate code is
 | --- | --- | --- |
 | `zig build test` | Unit tests, including the harness, bench and vendor-verifier parsers | |
 | `zig build check` | Format, unit tests, and compilation of every artifact and live suite. Does not run the live suites | |
-| `zig build integration` | Listeners, management API, private tracking and accounting, remote management, WebUI and zero-argument start | Free port 6969 for the WebUI test |
+| `zig build integration` | Listeners, management API, private tracking and accounting, remote management, WebUI, zero-argument start and [local networks](local-networks.md#what-was-tested) | Free port 6969 for the WebUI test. Linux `unshare` and `ip` for the local network test, which runs in its own network namespaces |
 | `zig build integration-tls` | TLS floors, ALPN, saturation, certificate reload | `openssl` for the pinned-version requests (those checks are omitted without it) |
 | `zig build integration-http3` | HTTP/3, Alt-Svc, post-quantum groups, fallback | `openssl` 3.5+, `curl` with HTTP3, a build with `http3` |
 | `zig build storage-fault` | Interrupted migration and write, backup | |
@@ -88,10 +88,20 @@ Each case and where it lives now:
       *partial startup failure ...*
 - [x] A version 1 configuration is refused: *obsolete v1 configuration ...*
 
+### New in Zig: `refusals.zig`
+
+- [x] Imported 32-character passkeys work in both URL forms over HTTP and UDP,
+      are taken over once, and appear in no answer, log or audit entry:
+      *imported 32-character passkeys work in both URL forms and appear nowhere*
+- [x] A wrong, revoked or expired passkey and a disabled user get the same bytes
+      whether the torrent exists or not, over HTTP and UDP; a valid passkey gets
+      the reason; every refusal is counted once: *only a user learns why a
+      request was refused*
+
 ### `tests/management_operations.py`, `tests/management_api.py`, `tests/ManagementApi.ps1` → `management.zig`, `harness.zig`
 
 - [x] Administrators, token rotate, issue, revoke; idempotent replay and
-      conflict; settings, groups, users, passkeys, limits; torrents, v2 hash
+      conflict; groups, users, passkeys, limits; torrents, v2 hash
       and soft removal; accounting reads and corrections; bonus, ratio and
       hit-and-run; client rules and bans; reload, audit, shutdown:
       *management API operations*
@@ -132,6 +142,9 @@ All in *remote management over TLS*.
       *... 1.3 floor*
 - [x] Reload keeps live connections, serves the new certificate, replays
       idempotently and rejects a broken file: *TLS certificate reload*
+- [x] Renewed files are used without a request, not before they match, and at
+      once on SIGHUP: *renewed TLS certificates are picked up without a
+      request*, *SIGHUP checks the certificate files at once*
 
 ### `tests/posix_http3.py` → `http3.zig`
 

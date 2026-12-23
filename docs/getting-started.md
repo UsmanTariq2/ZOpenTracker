@@ -116,9 +116,8 @@ with a certificate for your public hostname issued by your CA. Any standard
 tool works, for example `openssl req -new -newkey ec -pkeyopt
 ec_paramgen_curve:P-256 -nodes -keyout tracker-key.pem -out tracker.csr`.
 Install the server certificate followed by its intermediates as
-`tracker-chain.pem`, then apply it without a restart with
-`POST /admin/v1/tls-reload {}` ([how to send it](#6-open-the-management-webui)).
-An invalid pair is rejected and the previous generation keeps serving.
+`tracker-chain.pem`. A running tracker uses the new pair within 15 seconds. If the
+two files do not belong together, it logs a warning and keeps the old pair.
 
 Protect the private key with filesystem permissions. Never place it in a
 shared folder or source-control repository.
@@ -165,39 +164,58 @@ names the field and its line, for example `tracker-data/zopentracker.json line
 ## 5. Start the tracker
 
 Start the binary from the directory that contains `tracker-data/`. In a
-terminal it prints readable status lines. The success message appears only
-after all configured listeners and worker groups are ready. This is the second
-start of a new installation, with a native Linux build on a machine with at
-least 8 CPUs:
+terminal it shows what you need once all configured listeners and worker groups
+are ready. This is a new installation, with a native Linux build on a machine
+with at least 8 CPUs:
 
 ```text
-•  Starting ZOpenTracker 0.3.2
-•  Configuration loaded from tracker-data/zopentracker.json
-⚠  Warning  using an ephemeral UDP connection secret; tokens reset on restart
-•  HTTP/3 tracker ready on UDP [::1]:6970 (QUIC, TLS 1.3, groups X25519MLKEM768,X25519,secp256r1,secp384r1, nghttp3 1.19.0)
-•  TCP tracker ready on [::1]:6969 using HTTPS
-•  UDP tracker ready on [::1]:6969 using BEP 15 (shared socket, mmsg I/O, batch 16)
-•  Network mode: IPv6-only; workers: 8 TCP and 8 UDP
-•  Local management ready at http://[::1]:9090
+Starting ZOpenTracker 0.4.0 with the settings in tracker-data/zopentracker.json
 
-✓  SUCCESS
-   ZOpenTracker started successfully and is ready to accept peers.
+ZOpenTracker is running. Press Ctrl+C to stop it.
+
+  Announce URLs  https://[::1]:6969/announce
+                 udp://[::1]:6969/announce
+  Open to        this computer only (network.bind is "::1")
+  Torrents       only those you add (tracker.auto_register_public is false)
+  Admin console  http://[::1]:9090/admin/
+  Admin token    in the file tracker-data/initial-admin.token
+                 Save it in a password manager, then delete the file.
+  Details        IPv6 only; 8 TCP and 8 UDP workers; UDP mmsg, batch 16, one socket; HTTP/3
 ```
 
-Symbols are colored unless `NO_COLOR` is set to a non-empty value or `TERM` is
-`dumb`.
+The admin token lines disappear when you delete the file. If `network.bind` is
+`::`, the URLs say `SERVER`: put the name or address of this computer there. With
+`local_network`, the addresses to use are listed below the overview.
 
-When standard error goes to a file or a service manager, the same messages are
-JSON, one object per line:
+Warnings and errors start with that word. Lines printed later also have the
+local time:
 
 ```text
-{"level":"info","message":"TCP tracker ready on [::1]:6969 using HTTPS"}
-{"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers."}
+22 Dec 14:03:07  Info     The new TLS certificate for the tracker is in use.
+```
+
+A warning or error that repeats is printed once a minute at most, with a count.
+Long messages wrap to the width of the window. Color only highlights; it is off
+if `NO_COLOR` is set to a non-empty value or `TERM` is `dumb`.
+
+If the start fails, the last line says so and gives the error's name, and the
+lines above it explain the cause where ZOpenTracker knows more:
+
+```text
+Error    Cannot open the TCP tracker on [::1]:6969: another program, or another ZOpenTracker, already uses this port. Stop it, or change the port in the settings.
+Error    ZOpenTracker did not start (AddressInUse).
+```
+
+When standard error goes to a file or a service manager, the log is JSON, one
+object per line, with more technical detail and the time in UTC:
+
+```text
+{"level":"info","message":"TCP tracker ready on [::1]:6969 using HTTPS","time":"2026-12-22T09:03:07Z"}
+{"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers.","time":"2026-12-22T09:03:07Z"}
 ```
 
 Builds from an untagged checkout report a longer version, such as
-`0.3.2-dev.N+gHASH`. Builds without HTTP/3 omit its line. The first start also
-logs that local setup is complete.
+`0.4.0-dev.N+gHASH`. The first start also says that it created `tracker-data`.
 
 The generated configuration opens these listeners:
 
@@ -215,6 +233,21 @@ to `::` as shown in step 4.
 Allow inbound TCP 6969 and UDP 6969 (and UDP 6970 for HTTP/3) in the host
 firewall if remote peers must reach the tracker. Do not expose port 9090; the runtime enforces `::1`
 loopback binding for that listener.
+
+### On a company or home network
+
+For a tracker that machines on the same network find by name, over IPv6 alone
+if need be, start it the first time with `ZOPENTRACKER_SETUP=lan`:
+
+```sh
+mkdir tracker && cd tracker
+ZOPENTRACKER_SETUP=lan ./zopentracker
+```
+
+It then accepts any torrent over plain HTTP and UDP from the local network
+only, answers for `zopentracker.local`, and logs the announce URLs to use.
+[Local networks](local-networks.md) explains the settings and what clients
+need.
 
 ## 6. Open the management WebUI
 
@@ -331,9 +364,17 @@ POST /admin/v1/users {"name":"alice","issue_http_passkey":true}
 POST /admin/v1/user-groups {"user":"alice","group":"members","action":"add"}
 ```
 
-If a client reports `request unavailable`, check these group steps first. The
-tracker gives the same answer for a wrong passkey, an unregistered torrent and
-a user without access, so that outsiders learn nothing.
+A client shows why the tracker refused it:
+
+| Message | Cause |
+| --- | --- |
+| `unregistered torrent` | The torrent is not registered |
+| `not permitted` | The user and the torrent share no group, or a ban applies |
+| `try again later` | Accounting cannot record the announce at the moment |
+| `request unavailable` | The passkey is wrong, revoked or expired, the user is disabled, or a limit was reached |
+
+Without a valid passkey the answer is always `request unavailable`, so that
+outsiders learn nothing about users and torrents.
 
 The raw passkey in the response is shown once. Give Alice this tracker URL
 through a confidential channel:
@@ -347,6 +388,9 @@ The private scrape URL is:
 ```text
 https://tracker.example.com:6969/<passkey>/scrape
 ```
+
+Do your users come from another tracker? They
+[can keep their passkeys](administrator-guide.md#moving-users-from-another-tracker).
 
 To use private UDP, first understand that BEP 15/41 is not encrypted. Then set
 `private.allow_udp_bep41_announce=true`, restart, and issue a separate UDP

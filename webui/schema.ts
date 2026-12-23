@@ -21,7 +21,6 @@ export const resources = {
   "heuristic-policy": {group: "Moderation", label: "Heuristics", kind: "object"},
   admins: {group: "Administration", label: "Administrators", kind: "page", field: "admins"},
   "admin-tokens": {group: "Administration", label: "Admin tokens", kind: "page", field: "tokens"},
-  settings: {group: "Administration", label: "Settings", kind: "page", field: "settings"},
   audit: {group: "Administration", label: "Audit log", kind: "page", field: "events"},
 } as const;
 
@@ -60,7 +59,6 @@ const operations = {
   torrents: {title: "Register torrent", inputs: {info_hash: "hash", size_bytes: "positive", access}},
   "torrent-access": {title: "Change access", inputs: {info_hash: "hash", access}},
   "torrent-groups": {title: "Edit torrent group", inputs: {info_hash: "hash", group: "text", action}},
-  settings: {title: "Set value", inputs: {key: "text", value: "text"}},
   "user-passkeys": {title: "Issue passkey", inputs: {user: "text", channel}},
   "user-passkey-rotate": {title: "Rotate passkey", inputs: {user: "text", channel, grace_seconds: "nonnegative"}},
   "user-passkey-expire": {title: "Set expiration", inputs: {credential_id: "positive", expires_in_seconds: "positive"}},
@@ -72,7 +70,6 @@ export const commands: Partial<Record<Route, readonly Command[]>> = {
   users: ["users", "user-state", "user-groups"],
   groups: ["groups"],
   torrents: ["torrents", "torrent-access", "torrent-groups"],
-  settings: ["settings"],
   "user-passkeys": ["user-passkeys", "user-passkey-rotate", "user-passkey-expire", "user-passkey-revoke"],
 };
 export function operation(command: Command): {title: string; inputs: Record<string, Input>} {

@@ -2,6 +2,7 @@
 //! to a running tracker: tests drive management through the HTTP API.
 //! Never imported by the tracker executable or by the embedded API.
 const std = @import("std");
+const builtin = @import("builtin");
 const zt = @import("zopentracker");
 const log = zt.logging;
 
@@ -17,6 +18,11 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "backup")) return runBackup(init.io, allocator, args);
     if (std.mem.eql(u8, args[1], "break-evaluation")) return breakEvaluation(allocator, args);
     if (std.mem.eql(u8, args[1], "tls")) return runTls(init.io, allocator, args);
+
+    if (std.mem.eql(u8, args[1], "local-network")) {
+        if (comptime builtin.os.tag != .linux) return error.LinuxOnly;
+        return @import("local_network.zig").run(init, args);
+    }
 
     var check_only = false;
     var config_path: ?[]const u8 = null;

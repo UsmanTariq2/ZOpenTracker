@@ -108,8 +108,8 @@ pub fn parse(bytes: []const u8) !Request {
     if (std.mem.findScalar(u8, target, '?')) |pos| {
         if (method != .get) return error.InvalidPage;
         path = target[0..pos];
-        const resource = paging.Resource.fromPath(path) orelse return error.InvalidPage;
-        page = try paging.Page.parse(resource, target[pos + 1 ..]);
+        if (paging.Resource.fromPath(path) == null) return error.InvalidPage;
+        page = try paging.Page.parse(target[pos + 1 ..]);
     }
 
     var authorization: ?[]const u8 = null;
@@ -237,15 +237,13 @@ test "only bounded list requests accept query parameters" {
     const page = (try parse("GET /admin/v1/audit?limit=25&cursor=92 HTTP/1.1\r\n\r\n")).page;
     try std.testing.expectEqual(25, page.limit);
     try std.testing.expectEqual(92, page.id.?);
-    const settings = try parse("GET /admin/v1/settings?cursor=ratio.a1 HTTP/1.1\r\n\r\n");
-    try std.testing.expectEqualStrings("ratio.a1", settings.page.key);
     for ([_][]const u8{
         "GET /admin/v1/users?cursor=0",
         "GET /admin/v1/users?cursor=9223372036854775808",
         "GET /admin/v1/users?limit=101",
         "GET /admin/v1/users?limit=2&limit=1",
         "GET /admin/v1/users?token=123",
-        "GET /admin/v1/settings?cursor=foo%20",
+        "GET /admin/v1/users?cursor=foo",
         "GET /admin/v1/status?limit=1",
         "POST /admin/v1/users?limit=1",
     }) |line| {

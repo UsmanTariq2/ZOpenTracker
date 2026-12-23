@@ -201,8 +201,7 @@ connection or reach announce handling.
   insecure origins.
 * **Start-up fallback:** if the QUIC listener can't start (port in use,
   certificate rejected, OpenSSL missing QUIC), the tracker logs
-  `HTTP/3 ... unavailable ...; continuing with HTTPS over TCP only` and runs
-  without h3. Alt-Svc is never published in that case.
+  `HTTP/3 is off for the tracker: ...` with the reason and runs without h3. Alt-Svc is never published in that case.
 * **Runtime fallback:** if the QUIC listener fails later, its task stops and
   clears Alt-Svc. TCP keeps serving.
 * **Blocked UDP:** clients that follow Alt-Svc fall back to TCP when QUIC
@@ -275,13 +274,14 @@ in two packets, and on TCP the cost is noise. Certificates remain classical
 (ECDSA P-256 or RSA). PQ signatures (ML-DSA) protect only against active,
 real-time attacks, and public CAs don't issue them yet.
 
-**Certificate reload.** `POST /admin/v1/tls-reload` builds and validates a
-new TCP context, then swaps it atomically (`tls_generation`). The HTTP/3
-engine notices the generation change on its own thread and loads the same
-files into a new QUIC context. New connections take their certificate from it,
-so the key type may change, for example from ECDSA to RSA; existing
+**Certificate reload.** Changed files, SIGHUP or `POST /admin/v1/tls-reload`
+make [certificates.zig](../src/runtime/certificates.zig) build and validate a
+new TCP context, then swap it atomically. The HTTP/3 engine notices the
+generation change on its own thread and loads the same files into a new QUIC
+context. New connections take their certificate from it, so the key type may
+change, for example from ECDSA to RSA; existing
 connections finish on the old one. If validation fails, the old certificate
-stays in place and the failure is logged.
+stays in place, the failure is logged and the engine tries again.
 
 **Certificate key types: RSA stays.** Both backends accept RSA and ECDSA
 certificates. Removing RSA from the Mbed TLS build would save about 15 KB
@@ -342,7 +342,7 @@ equivalents), so dual-stack and IPv6-only modes behave as they do on TCP.
   in addition to TCP and the BEP 15 UDP port. If you can't, set
   `alt_svc_max_age_seconds: 0` or `enabled: false` so clients don't keep
   trying QUIC.
-* **Logs:** `HTTP/3 tracker ready on UDP [...]:port (QUIC, TLS 1.3, groups
+* **JSON logs:** `HTTP/3 tracker ready on UDP [...]:port (QUIC, TLS 1.3, groups
   X25519MLKEM768,...)` at start. Shutdown logs per-listener connection and
   request counts. Fallback and reload failures are logged at warning or
   error level.

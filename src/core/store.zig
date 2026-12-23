@@ -3,6 +3,7 @@ const types = @import("../types.zig");
 const principal_activity = @import("principal_activity.zig");
 const session_set = @import("session_set.zig");
 const maintenance = @import("maintenance.zig");
+const locality = @import("locality.zig");
 
 pub const StoreError = error{
     SwarmNotFound,
@@ -340,6 +341,10 @@ pub const Store = struct {
     seed_count: std.atomic.Value(usize) = .init(0),
     sweep_cursor: std.atomic.Value(usize) = .init(0),
     activity: principal_activity.Manager,
+    /// Sites and links for peer selection (docs/local-networks.md); null
+    /// picks peers at random. The owner changes it only while no announce
+    /// runs: the server holds the exclusive policy gate.
+    locality: ?*const locality.Table = null,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, options: Options) !Store {
         if (!std.math.isPowerOfTwo(options.shard_count)) return error.InvalidShardCount;
@@ -737,6 +742,10 @@ pub const Store = struct {
             );
         const random_seed = if (wanted == 0) 0 else self.sampleSeed(request);
         const session_tag = session_set.deriveTag(self.session_secret, request);
+        const nearby: ?locality.View = if (self.locality) |table|
+            (if (wanted != 0) table.view(request.source) else null)
+        else
+            null;
 
         const shard = self.shardFor(request.info_hash);
         shard.mutex.lockUncancelable(self.io);
@@ -981,6 +990,7 @@ pub const Store = struct {
             if (request.response_mode == .same_family) request.source.family() else null,
             random_seed,
             replacement_cutoff,
+            if (nearby) |*view| view else null,
         );
     }
 

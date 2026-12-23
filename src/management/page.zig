@@ -6,7 +6,6 @@ pub const Resource = enum {
     users,
     @"user-passkeys",
     groups,
-    settings,
     audit,
     torrents,
     bans,
@@ -26,9 +25,8 @@ pub const Resource = enum {
 pub const Page = struct {
     limit: u8 = 100,
     id: ?i64 = null,
-    key: []const u8 = "",
 
-    pub fn parse(resource: Resource, params: []const u8) !Page {
+    pub fn parse(params: []const u8) !Page {
         var result: Page = .{};
         var limit_seen = false;
         var fields = std.mem.splitScalar(u8, params, '&');
@@ -38,20 +36,8 @@ pub const Page = struct {
                 const n = try positiveDecimal(field["limit=".len..]);
                 if (n > 100) return error.InvalidPage;
                 result.limit = @intCast(n);
-            } else if (std.mem.startsWith(u8, field, "cursor=") and
-                result.id == null and result.key.len == 0)
-            {
-                const cursor = field["cursor=".len..];
-                if (resource == .settings) {
-                    if (cursor.len == 0 or cursor.len > 64) return error.InvalidPage;
-                    for (cursor) |c| switch (c) {
-                        'a'...'z', '0'...'9', '.', '_', '-' => {},
-                        else => return error.InvalidPage,
-                    };
-                    result.key = cursor;
-                } else {
-                    result.id = try positiveDecimal(cursor);
-                }
+            } else if (std.mem.startsWith(u8, field, "cursor=") and result.id == null) {
+                result.id = try positiveDecimal(field["cursor=".len..]);
             } else return error.InvalidPage;
         }
         return result;

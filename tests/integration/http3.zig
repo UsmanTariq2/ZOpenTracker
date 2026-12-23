@@ -258,6 +258,16 @@ test "HTTP/3 and post-quantum TLS" {
             r = try curl(h, &.{}, h.fmt("{s}/healthz", .{tcp}));
             try t.check(t.contains(r.verbose, h.fmt("CN={s}", .{name})), "TCP TLS listener kept the old certificate", .{});
         }
+        // The request above is for the tracker. The regular check brings
+        // the same files to remote management, on both transports.
+        const management_deadline = t.nowMs(h.io) + 20_000;
+        while (true) {
+            r = try curl(h, &.{ "--http3-only", "-H", auth }, management_health);
+            const over_tcp = try curl(h, &.{ "-H", auth }, management_health);
+            if (t.contains(r.verbose, "CN=changed-key-type") and t.contains(over_tcp.verbose, "CN=changed-key-type")) break;
+            if (t.nowMs(h.io) > management_deadline) return t.fail("remote management kept the old certificate:\n{s}", .{r.verbose});
+            t.sleepMs(h.io, 250);
+        }
         // A pair that cannot be loaded changes nothing.
         try h.writeFile(h.path("key.pem"), "damaged");
         r = try curl(h, &.{ "-H", auth, "-X", "POST", "-H", "Content-Type: application/json", "-H", "Idempotency-Key: h3-tls-damaged", "--data", "{}" }, h.fmt("https://[::1]:{d}/admin/v1/tls-reload", .{management_port}));
@@ -267,7 +277,7 @@ test "HTTP/3 and post-quantum TLS" {
         try makeCertificate(h, "localhost", .ecdsa);
     }
     var log = try stopTracker(api, p);
-    for ([_][]const u8{ "HTTP/3 tracker ready", "HTTP/3 management ready", "HTTP/3 certificate reloaded" }) |expected| {
+    for ([_][]const u8{ "HTTP/3 tracker ready", "HTTP/3 management ready", "HTTP/3 tracker certificate reloaded", "HTTP/3 management certificate reloaded" }) |expected| {
         try t.check(t.contains(log, expected), "missing log {s}:\n{s}", .{ expected, log });
     }
 
@@ -336,7 +346,7 @@ test "HTTP/3 and post-quantum TLS" {
         r = try curl(h, &.{}, h.fmt("{s}{s}", .{ tcp, announcePath(h, peer_a, 6881) }));
         try t.check(t.contains(r.body, "8:intervali"), "fallback announce failed: {s}", .{r.body});
         log = try stopTracker(api, p);
-        try t.check(t.contains(log, "HTTP/3 tracker listener unavailable"), "no fallback warning:\n{s}", .{log});
+        try t.check(t.contains(log, "HTTP/3 is off for the tracker"), "no fallback warning:\n{s}", .{log});
     }
 
     // 3. Disabled by configuration.

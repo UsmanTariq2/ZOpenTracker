@@ -645,6 +645,38 @@ pub const IncomingDatagram = struct {
     from: std.Io.net.IpAddress,
     data: []u8,
     truncated: bool,
+    /// The local address the datagram was sent to, with
+    /// `UdpSocket.reportDestination` (Linux). A reply must come from it: a host with several addresses may
+    /// otherwise answer from another one, and clients drop that.
+    to: ?[16]u8 = null,
+};
+
+/// One IPV6_PKTINFO control message. IPv4 addresses are in mapped form, for
+/// IPv4 datagrams on a dual-stack socket too.
+pub const PacketInfo = extern struct {
+    len: usize = @offsetOf(PacketInfo, "padding"),
+    level: c_int = 41, // IPPROTO_IPV6
+    type: c_int = pktinfo,
+    address: [16]u8 = @splat(0),
+    /// 0 when sending: the routing table chooses.
+    interface: c_uint = 0,
+    padding: u32 = 0,
+
+    const pktinfo = 50; // IPV6_PKTINFO
+    const receive = 49; // IPV6_RECVPKTINFO
+
+    pub fn from(address: [16]u8) PacketInfo {
+        return .{ .address = address };
+    }
+
+    /// `length` is the control length the kernel reported. PKTINFO is the
+    /// only control message these sockets ask for.
+    pub fn destination(self: *align(1) const PacketInfo, length: usize) ?[16]u8 {
+        const expected: PacketInfo = .{};
+        if (length < expected.len or self.len != expected.len or
+            self.level != expected.level or self.type != expected.type) return null;
+        return self.address;
+    }
 };
 
 /// One instance per UDP worker. The iovecs point into this object, so
@@ -654,6 +686,7 @@ pub const LinuxBatch = struct {
     buffers: [16][2048]u8 = undefined,
     sources: [16]linux.sockaddr.in6 = undefined,
     vectors: [16]std.posix.iovec = undefined,
+    controls: [16]PacketInfo = undefined,
     messages: [16]linux.mmsghdr = undefined,
     size: u8,
 
@@ -667,8 +700,8 @@ pub const LinuxBatch = struct {
                 .namelen = @sizeOf(linux.sockaddr.in6),
                 .iov = self.vectors[i..].ptr,
                 .iovlen = 1,
-                .control = null,
-                .controllen = 0,
+                .control = &self.controls[i],
+                .controllen = @sizeOf(PacketInfo),
                 .flags = 0,
             } };
         }
@@ -689,7 +722,9 @@ pub const LinuxBatch = struct {
         const source = self.sources[i];
         const msg = &self.messages[i];
         const len = msg.hdr.namelen;
+        const control_len = msg.hdr.controllen;
         msg.hdr.namelen = @sizeOf(linux.sockaddr.in6);
+        msg.hdr.controllen = @sizeOf(PacketInfo);
         if (len < @sizeOf(linux.sockaddr.in6) or source.family != linux.AF.INET6)
             return null;
         return .{
@@ -701,6 +736,7 @@ pub const LinuxBatch = struct {
             } },
             .data = self.buffers[i][0..@min(msg.len, self.buffers[i].len)],
             .truncated = msg.len > self.buffers[i].len or msg.hdr.flags & linux.MSG.TRUNC != 0,
+            .to = self.controls[i].destination(control_len),
         };
     }
 };
@@ -753,6 +789,7 @@ pub const LinuxSendBatch = struct {
     buffers: [capacity][max_datagram]u8 = undefined,
     destinations: [capacity]linux.sockaddr.in6 = undefined,
     vectors: [capacity]std.posix.iovec = undefined,
+    controls: [capacity]PacketInfo = undefined,
     messages: [capacity]linux.mmsghdr = undefined,
     len: usize = 0,
     /// Drops from flushes inside `queue`, until the worker counts them.
@@ -780,6 +817,7 @@ pub const LinuxSendBatch = struct {
     pub fn queue(
         self: *LinuxSendBatch,
         socket: UdpSocket,
+        from: ?[16]u8,
         destination: std.Io.net.IpAddress,
         bytes: []const u8,
     ) !usize {
@@ -798,6 +836,15 @@ pub const LinuxSendBatch = struct {
             .addr = ip6.bytes,
             .scope_id = ip6.interface.index,
         };
+        const header = &self.messages[i].hdr;
+        if (from) |address| {
+            self.controls[i] = .from(address);
+            header.control = &self.controls[i];
+            header.controllen = @sizeOf(PacketInfo);
+        } else {
+            header.control = null;
+            header.controllen = 0;
+        }
         self.len += 1;
         return dropped;
     }
@@ -852,19 +899,22 @@ fn receiveLinuxTimed(
     if (comptime builtin.os.tag != .linux) unreachable;
 
     var source: std.posix.sockaddr.in6 = undefined;
-    var source_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
+    var control: PacketInfo = undefined;
+    var vector: [1]std.posix.iovec = .{.{ .base = buffer.ptr, .len = buffer.len }};
     while (true) {
-        const result = std.posix.system.recvfrom(
-            socket.handle,
-            buffer.ptr,
-            buffer.len,
-            std.posix.MSG.TRUNC | flags,
-            @ptrCast(&source),
-            &source_len,
-        );
-        switch (std.posix.errno(result)) {
+        var message: std.os.linux.msghdr = .{
+            .name = @ptrCast(&source),
+            .namelen = @sizeOf(std.posix.sockaddr.in6),
+            .iov = &vector,
+            .iovlen = 1,
+            .control = &control,
+            .controllen = @sizeOf(PacketInfo),
+            .flags = 0,
+        };
+        const result = std.os.linux.recvmsg(socket.handle, &message, std.posix.MSG.TRUNC | flags);
+        switch (std.os.linux.errno(result)) {
             .SUCCESS => {
-                if (source_len < @sizeOf(std.posix.sockaddr.in6) or
+                if (message.namelen < @sizeOf(std.posix.sockaddr.in6) or
                     source.family != std.posix.AF.INET6)
                     return error.InvalidSourceAddress;
                 const amount: usize = @intCast(result);
@@ -877,6 +927,7 @@ fn receiveLinuxTimed(
                     } },
                     .data = buffer[0..@min(amount, buffer.len)],
                     .truncated = amount > buffer.len,
+                    .to = control.destination(message.controllen),
                 };
             },
             .INTR => continue,
@@ -895,6 +946,7 @@ fn receiveLinuxTimed(
 
 fn sendLinuxNonBlocking(
     socket: std.Io.net.Socket,
+    from: ?[16]u8,
     destination: std.Io.net.IpAddress,
     bytes: []const u8,
 ) !void {
@@ -909,16 +961,24 @@ fn sendLinuxNonBlocking(
         .addr = ip6.bytes,
         .scope_id = ip6.interface.index,
     };
+    const control: PacketInfo = .from(from orelse @splat(0));
+    const vector: [1]std.posix.iovec_const = .{.{ .base = bytes.ptr, .len = bytes.len }};
+    const message: std.os.linux.msghdr_const = .{
+        .name = @ptrCast(&address),
+        .namelen = @sizeOf(std.posix.sockaddr.in6),
+        .iov = &vector,
+        .iovlen = 1,
+        .control = if (from != null) &control else null,
+        .controllen = if (from != null) @sizeOf(PacketInfo) else 0,
+        .flags = 0,
+    };
     while (true) {
-        const result = std.posix.system.sendto(
+        const result = std.os.linux.sendmsg(
             socket.handle,
-            bytes.ptr,
-            bytes.len,
+            &message,
             std.posix.MSG.DONTWAIT | std.posix.MSG.NOSIGNAL,
-            @ptrCast(&address),
-            @sizeOf(std.posix.sockaddr.in6),
         );
-        switch (std.posix.errno(result)) {
+        switch (std.os.linux.errno(result)) {
             .SUCCESS => {
                 if (result != bytes.len) return error.MessageOversize;
                 return;
@@ -1152,10 +1212,32 @@ pub const UdpSocket = struct {
         destination: *const std.Io.net.IpAddress,
         bytes: []const u8,
     ) !void {
+        return self.sendFrom(io, null, destination, bytes);
+    }
+
+    /// Whether the kernel reports `IncomingDatagram.to`. It and the reply
+    /// from that address cost about 60 ns for each datagram, so the server
+    /// turns it off while the host has only one address. Linux only; may be
+    /// called while other threads use the socket.
+    pub fn reportDestination(self: UdpSocket, enabled: bool) !void {
+        if (comptime builtin.os.tag != .linux) return;
+        const value: c_int = @intFromBool(enabled);
+        try std.posix.setsockopt(self.handle.standard.handle, std.posix.IPPROTO.IPV6, PacketInfo.receive, std.mem.asBytes(&value));
+    }
+
+    /// Sends from the local address `from` (`IncomingDatagram.to`). Only
+    /// Linux honours it.
+    pub fn sendFrom(
+        self: UdpSocket,
+        io: std.Io,
+        from: ?[16]u8,
+        destination: *const std.Io.net.IpAddress,
+        bytes: []const u8,
+    ) !void {
         switch (self.handle) {
             .standard => |socket| {
                 if (comptime builtin.os.tag == .linux)
-                    return sendLinuxNonBlocking(socket, destination.*, bytes);
+                    return sendLinuxNonBlocking(socket, from, destination.*, bytes);
                 try socket.send(io, destination, bytes);
             },
             .windows => |socket| if (comptime native_windows) {
@@ -1243,13 +1325,18 @@ fn bindUdpOptions(
         try WinSock.disableUdpConnectionReset(socket);
         return .{ .handle = .{ .windows = socket } };
     } else if (comptime builtin.os.tag == .linux) {
-        return .{ .handle = .{ .standard = try bindLinux(
+        const socket = try bindLinux(
             address,
             ipv6_only,
             std.posix.SOCK.DGRAM,
             std.posix.IPPROTO.UDP,
             reuse_port,
-        ) } };
+        );
+        errdefer socket.close(io);
+        const result: UdpSocket = .{ .handle = .{ .standard = socket } };
+        // A specific address is already the only possible reply source.
+        if (std.mem.allEqual(u8, &address.ip6.bytes, 0)) try result.reportDestination(true);
+        return result;
     } else {
         return .{ .handle = .{ .standard = try address.bind(io, .{
             .ip6_only = ipv6_only,
@@ -1393,7 +1480,7 @@ test "Linux UDP: reuse-port sockets share a port and sendmmsg batches deliver in
     var dropped: usize = 0;
     for (0..count) |i| {
         const payload = [_]u8{ 'z', @intCast(i) };
-        dropped += try batch.queue(second, destination, &payload);
+        dropped += try batch.queue(second, null, destination, &payload);
     }
     dropped += batch.flush(second);
     try std.testing.expectEqual(@as(usize, 0), dropped);
@@ -1422,7 +1509,7 @@ test "Linux sendmmsg: a partial send skips only the failing datagram" {
     // Port 0 is refused with EINVAL, so sendmmsg stops early at 0, 4 and 5.
     for (0..9) |i| {
         const target = if (i == 0 or i == 4 or i == 5) loopback else destination;
-        _ = try batch.queue(sender, target, &.{@intCast(i)});
+        _ = try batch.queue(sender, null, target, &.{@intCast(i)});
     }
     try std.testing.expectEqual(@as(usize, 3), batch.flush(sender));
     try std.testing.expectEqual(@as(usize, 0), batch.len);

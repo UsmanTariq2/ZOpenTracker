@@ -23,7 +23,7 @@ IPv4-mapped connections. In `ipv6_only` mode, they accept native IPv6 only.
 ZOpenTracker does not create parallel IPv4 sockets.
 
 Live peers are soft state and reannounce after restart. Users, passkeys,
-torrent policy, groups, bans, settings, accounting, enforcement state,
+torrent policy, groups, bans, accounting, enforcement state,
 administrator identity, idempotency records, and audit records are durable.
 
 ## 2. Files and ownership
@@ -117,8 +117,9 @@ TLS fields:
 | `minimum_version` | `tls1_2` | `tls1_2` or `tls1_3` |
 | `handshake_timeout_seconds` | `5` | Bounded TLS handshake deadline |
 | `max_concurrent_handshakes` | `512` | TLS handshake concurrency capacity |
+| `auto_reload` | `true` | Use changed certificate files without a restart |
 
-TLS failure never falls back to plaintext. Plaintext must be explicit.
+`management.tls` has the same fields. TLS failure never falls back to plaintext. Plaintext must be explicit.
 
 ### `tracker`
 
@@ -136,7 +137,7 @@ TLS failure never falls back to plaintext. Plaintext must be explicit.
 | `announce_interval_seconds` | `1800` | Client reannounce interval |
 | `peer_timeout_seconds` | `2700` | Live-peer expiry |
 | `empty_swarm_timeout_seconds` | `86400` | Empty public swarm expiry |
-| `auto_register_public` | `true` | Allow unknown public hashes to create swarms |
+| `auto_register_public` | `true` | Allow unknown public hashes to create swarms. With private torrents, set it to `false`: otherwise a public announce for one is refused while any other hash is accepted, which shows that the torrent exists |
 
 `shards` must be a power of two from 4 through 65536.
 `peer_timeout_seconds` cannot be shorter than the announce interval.
@@ -278,6 +279,28 @@ Optional private-peer TCP reachability sampling is disabled by default.
 Reachability requires both private operation and accounting. A failed probe is
 evidence, not automatic proof that a user is malicious or unreachable.
 
+### `local_network`
+
+For trackers on a company or home network. Off by default; without it the
+tracker sends nothing to a multicast address.
+[Local networks](local-networks.md) explains the setup and the reasons.
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `false` | Prefer peers on the requester's link and site, read the machine's own networks every 2 seconds, list announce URLs |
+| `sites` | `[]` | Lists of prefixes that reach each other, such as `[["fd12:3456:789a::/48", "2001:db8:1::/48"]]`. At most 16 sites and 64 prefixes; sites must not overlap |
+| `restrict` | `false` | Ignore UDP, TCP and HTTP/3 requests from global addresses in no known site |
+| `mdns` | `false` | Answer for `<mdns_name>.local` over IPv6 on Linux |
+| `mdns_name` | `zopentracker` | 1–32 lower-case letters, digits and hyphens |
+| `interfaces` | `[]` | Interface names to use; empty uses all suitable ones |
+
+`restrict` and `mdns` require `enabled`. A unique local address (`fc00::/7`)
+is only given to requesters in the same /48 or, with this block, the same
+site. Do not enable `restrict` on a tracker that serves the
+internet. While `enabled` is false, `sites`, `mdns_name` and `interfaces` do
+nothing; the log says so at the start. It also names an interface that does not
+exist.
+
 ## 4. Configuration change model
 
 There are three different update paths:
@@ -288,19 +311,25 @@ There are three different update paths:
    existing database. It does not reread `zopentracker.json`.
 3. **Static JSON changes** require a graceful process restart.
 
-Tracker certificate files are the exception:
+Certificate files are the exception. The tracker compares them with the ones in
+use every 15 seconds and switches to a new pair as soon as it is complete, for
+the tracker, remote management and HTTP/3. Open connections finish on the old
+certificate. A pair that does not match, cannot be read or has expired is
+reported once in the log, and the current one stays in use. It is tried again
+every 15 seconds, so a passing failure, such as too little memory, needs no
+action.
 
-```text
-POST /admin/v1/tls-reload {}
-```
+With `auto_reload` set to `false`, ask for it:
 
-This validates a complete candidate certificate/key generation before
-publication. Existing TLS connections finish on the old generation. If the
-candidate is invalid, the old generation remains active.
+- SIGHUP checks the files of both listeners at once, and reports a pair that is
+  still not usable again. This works for a service.
+  A tracker started in a terminal takes SIGHUP as "the terminal was closed" and
+  stops cleanly. Windows has no such signal.
+- `POST /admin/v1/tls-reload {}` loads the tracker certificate and answers with
+  the result.
 
-Remote-management certificate replacement does not have transactional live
-reload. Replace those files during a planned restart while retaining local SSH
-or console access.
+During the last 14 days of a certificate, or the last third of a shorter life,
+the log has a warning every day.
 
 ## 5. Local and remote administration
 
@@ -346,18 +375,22 @@ caps, source-prefix limits, and administrator-principal limits.
 
 The tracker logs to standard error:
 
-- **In a terminal:** readable lines with symbols, in color unless `NO_COLOR` is
-  set to a non-empty value or `TERM` is `dumb`. Control characters inside a
+- **In a terminal:** a short overview at the start, then lines with the local
+  time and a level, `Info`, `Warning` or `Error`. The same warning or error
+  appears once a minute at most, with a count. There is color unless `NO_COLOR`
+  is set to a non-empty value or `TERM` is `dumb`. Control characters inside a
   message are shown as escapes such as `\x1b`.
 - **Redirected**, for example to a file or a service manager: one bounded JSON
-  object per line, with `level` and `message`.
+  object per line, with `level`, `message` and `time` (UTC). Repeated
+  lines are all kept.
+  The embedded library writes the same lines without `time`.
 
 ```text
-{"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers."}
-{"level":"error","message":"AddressInUse"}
+{"level":"info","message":"ZOpenTracker started successfully and is ready to accept peers.","time":"2026-12-22T09:03:07Z"}
+{"level":"error","message":"ZOpenTracker did not start (AddressInUse).","time":"2026-12-22T09:05:41Z"}
 ```
 
-The first message is logged only after the configured tracker and management
+The first message is logged in JSON only after the configured tracker and management
 listeners and their worker groups have started. An error that stops startup is
 logged in the same form, after a line that names the configuration field, file
 or address behind it, and the process exits with status 1.
@@ -389,6 +422,7 @@ that does not.
 
 HTTP and UDP passkeys are distinct credential namespaces. A raw passkey is
 64 lowercase hexadecimal characters and is shown only when issued or rotated.
+Passkeys from another tracker can have 32.
 
 | Action | Request |
 |---|---|
@@ -403,6 +437,39 @@ A private user must be enabled, have a valid channel passkey, and share a group
 with the torrent. A private torrent without a group admits nobody. If everyone
 may use everything, one group for all users and torrents is enough. There can be
 64 groups. Public torrents do not require a user.
+
+### Moving users from another tracker
+
+Users can keep their torrent files and passkeys if the host name and port stay
+the same. ZOpenTracker accepts these announce URLs, over HTTP and as the path of
+a UDP URL, and the same with `scrape` over HTTP:
+
+| URL | Used by |
+|---|---|
+| `/<passkey>/announce` | ZOpenTracker; Gazelle and Ocelot |
+| `/announce/<passkey>` | UNIT3D |
+
+URLs that carry the passkey in the query, as in NexusPHP, are not supported.
+Create each user, then import the passkey:
+
+```text
+POST /admin/v1/user-passkeys {"user":"alice","channel":"http","passkey":"<32 lowercase hex>"}
+```
+
+The answer has the credential ID and does not repeat the passkey. These are
+refused:
+
+| Error | Cause |
+|---|---|
+| 422 `invalid_passkey` | Not exactly 32 characters of `0-9` and `a-f` |
+| 422 `guessable_passkey` | A made-up pattern, such as a repeated or counting one |
+| 409 `passkey_already_used` | In use or revoked, for any user on either channel |
+
+A passkey works on one channel, so users who also announce over UDP need a
+second one for that. Send the import over the local listener or TLS, from a
+script that does not print the passkeys, and delete the exported list
+afterwards. Old passkeys have 128 random bits, new ones 256. To replace one
+later, rotate it with a grace period.
 
 ## 8. Torrent lifecycle
 
@@ -525,8 +592,26 @@ human-readable uptime comment alongside numeric uptime seconds. They include:
 - local and remote management authentication, overload, and request counters;
 - reachability state when enabled.
 
+With `local_network.enabled`, status also has `announce_urls`, the URLs other
+machines can use, and `zopentracker_local_network_refused_total` counts
+requests that `local_network.restrict` ignored.
+
 No metric label contains passkeys, peer IDs, IP addresses, or torrent hashes.
 There is no public `/stats` or HTML status page.
+
+Six counters say why announces and scrapes were refused:
+
+| Metric, with `zopentracker_` in front | The request |
+|---|---|
+| `malformed_rejected_total` | was not a valid tracker request |
+| `unknown_user_rejected_total` | had a passkey that no enabled user has now |
+| `unregistered_rejected_total` | named a torrent that is not registered |
+| `not_permitted_rejected_total` | was for something this user, or the public, may not use |
+| `banned_rejected_total` | met a ban, a suspension or a client rule |
+| `accounting_unavailable_rejected_total` | came while accounting could not record it |
+
+Capacity, activity limits and rate limits have their own counters. Within one
+scrape, torrents that are left out of the answer are not counted.
 
 Core tracker metrics come first, followed by an overall-statistics section
 with version, uptime, worker counts, the last announce rates and the
@@ -544,6 +629,10 @@ Alert at minimum on:
 - capacity rejections;
 - sustained rate limiting;
 - TLS handshake or certificate reload failure;
+- a certificate near its end:
+  `zopentracker_tls_certificate_expiry_timestamp_seconds - time() < 7 * 86400`,
+  and the same with `zopentracker_management_tls_...`. Each is there only while
+  its listener uses TLS;
 - remote-management authentication or connection-capacity spikes;
 - disk space and store file growth (16 MiB steps).
 
@@ -566,16 +655,58 @@ Before upgrading:
 For disaster recovery, stop the tracker, preserve the failed directory for
 analysis, restore the backed-up `tracker-data/`, and start under supervision.
 
+### Going back to 0.3.1 or 0.3.2
+
+The storage format is the same, so the older program can use the same
+`tracker-data/`. It refuses settings it does not know. Stop the tracker, then
+remove these from `zopentracker.json`:
+
+- the whole `local_network` block, which `ZOPENTRACKER_SETUP=lan` also writes;
+- `auto_reload`, in `tracker_tcp.tls` and in `management.tls`.
+
+Older versions do not accept passkeys of 32 characters. Users whose passkeys
+were [imported](#moving-users-from-another-tracker) cannot announce until they
+get a new announce URL, or until you update again: the passkeys stay in the
+database. Older versions also do not notice renewed certificates by themselves,
+and SIGHUP stops them.
+
 ## 13. Graceful shutdown and service supervision
 
 Preferred shutdown is `POST /admin/v1/shutdown {}`.
 The process clears
 readiness, stops new admission, drains bounded work, flushes accounting, and
 closes listeners within the configured grace interval. SIGINT, SIGTERM, and
-the Windows console event path request the same lifecycle.
+Ctrl+C and Ctrl+Break in a Windows console request the same lifecycle.
 
-ZOpenTracker does not bundle a Windows-service installer or a Linux unit file.
-Use the platform service manager or an approved wrapper to:
+Closing the console window, logging off and shutting Windows down also start it,
+but Windows ends the process after about five seconds, finished or not. The
+tracker waits for open connections first, up to
+`network.shutdown_grace_seconds` (20), and saves the last accounting after
+that. To stop a private tracker on Windows, use the request above or Ctrl+C. If
+it must survive a closed window, set `shutdown_grace_seconds` to 3, and with it
+`header_timeout_seconds`, `write_timeout_seconds` and
+`handshake_timeout_seconds`, which must not be longer. Slow clients then have
+only that long at any time.
+
+For Linux, [`deploy/`](../deploy) has examples to copy and adapt. Each explains
+its setup in its first lines:
+
+- [`zopentracker.service`](../deploy/zopentracker.service), a systemd unit that
+  runs the tracker as its own user with access to nothing but its data
+  directory. `systemctl reload` checks the certificate files at once;
+- [`Containerfile`](../deploy/Containerfile), for Podman or Docker;
+- [`certbot-deploy-hook.sh`](../deploy/certbot-deploy-hook.sh), which hands a
+  renewed certificate to the tracker without a restart.
+
+**IPv6 in containers.** The tracker needs IPv6 switched on, also to serve only
+IPv4 clients, and many container networks have none. Either share the network
+of the host (`--network host`), where IPv6 must then be on, or create the
+network with `--ipv6` and start the container with
+`--sysctl net.ipv6.conf.all.disable_ipv6=0`. Sharing the host's network also
+keeps the real addresses of the clients, which the tracker hands to other peers.
+
+There is no Windows-service installer. There, and with other service managers,
+use the platform's own means or an approved wrapper to:
 
 - start the binary, without arguments, in the directory holding `tracker-data/`;
 - run as the dedicated account;

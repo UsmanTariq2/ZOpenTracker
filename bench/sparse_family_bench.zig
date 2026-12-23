@@ -34,7 +34,8 @@ fn run(io: std.Io, v4_count: usize, mode: zt.types.ResponseMode, operations: usi
     const start = std.Io.Clock.awake.now(io).nanoseconds;
     for (0..operations) |i| {
         // Vary the seed without changing endpoint-bound identity.
-        req.now_seconds = 2 + i;
+        // Time stays within the peer timeout, or everyone else expires.
+        req.now_seconds = 2 + i % 1024;
         try store.announce(req, &result);
         if (result.totalPeers() != expected or result.incomplete != population)
             return error.UnexpectedPeerCount;

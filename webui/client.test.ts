@@ -34,7 +34,7 @@ test("invalid identity, overview and detail IDs fail closed", async () => {
   const client = reply({ok: true, admin: {}, ready: "false"});
   await assert.rejects(client.identify(), /Unexpected/);
   await assert.rejects(client.read("status"), /Unexpected/);
-  await assert.rejects(client.detail(detailLinks("users")[0], "../settings"), /Invalid record/);
+  await assert.rejects(client.detail(detailLinks("users")[0], "../groups"), /Invalid record/);
   await assert.rejects(client.read("metrics", "23"), /Unexpected cursor/);
 });
 
@@ -94,4 +94,12 @@ test("integer ranges and choices are checked at the form boundary", () => {
     {user: "alice", channel: "http", grace_seconds: 0});
   values.set("channel", "other");
   assert.throws(() => serialize("user-passkey-rotate", values), /channel/);
+});
+
+test("announce URLs are optional, and must be text", async () => {
+  const status = {ok: true, ready: true, swarms: 0, peers: 0, seeds: 0, leechers: 0, accounting: {}};
+  for (const extra of [{}, {announce_urls: []}, {announce_urls: ["http://zopentracker.local:6969/announce"]}])
+    assert.equal((await reply({...status, ...extra}).read("status")).kind, "overview");
+  for (const announce_urls of [null, "x", [1]])
+    await assert.rejects(reply({...status, announce_urls}).read("status"), /Unexpected/);
 });

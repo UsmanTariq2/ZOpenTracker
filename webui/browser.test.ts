@@ -87,7 +87,7 @@ try {
   await page.locator("dialog").waitFor({state: "detached"});
 
   await page.setViewportSize({width: 390, height: 844});
-  await button("Settings").click();
+  await button("Bans").click();
   await button("Next").click();
   await page.getByText("Page 2").waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

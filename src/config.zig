@@ -1,4 +1,6 @@
 const std = @import("std");
+const locality = @import("core/locality.zig");
+const mdns = @import("runtime/mdns.zig");
 const session_max_endpoints: u8 = 4;
 
 pub const NetworkMode = enum {
@@ -59,6 +61,8 @@ pub const Tls = struct {
     minimum_version: TlsMinimumVersion = .tls1_2,
     handshake_timeout_seconds: u32 = 5,
     max_concurrent_handshakes: usize = 512,
+    /// Use renewed certificate files without a restart or a request.
+    auto_reload: bool = true,
 };
 
 pub const TrackerTcp = struct {
@@ -188,6 +192,38 @@ pub const Reachability = struct {
     max_prefixes: usize = 16_384,
 };
 
+/// Support for company and home networks (docs/local-networks.md).
+pub const LocalNetwork = struct {
+    enabled: bool = false,
+    /// Each site is a list of prefixes that can reach each other, such as
+    /// ["fd12:3456:789a::/48", "2001:db8:1::/48"]. The tracker's own networks
+    /// are added automatically.
+    sites: []const []const []const u8 = &.{},
+    /// Refuse public addresses that belong to no known network.
+    restrict: bool = false,
+    /// Answer for `<mdns_name>.local` on the local link (Linux).
+    mdns: bool = false,
+    mdns_name: []const u8 = "zopentracker",
+    /// Use only these interfaces, by name; empty uses all suitable ones.
+    interfaces: []const []const u8 = &.{},
+
+    /// The settings that have no effect because `enabled` is false.
+    /// `restrict` and `mdns` are refused then.
+    pub fn ignored(self: LocalNetwork, buffer: *[64]u8) []const u8 {
+        var writer: std.Io.Writer = .fixed(buffer);
+        if (self.enabled) return "";
+        const defaults: LocalNetwork = .{};
+        for ([_][]const u8{ "sites", "interfaces", "mdns_name" }, [_]bool{
+            self.sites.len != 0,
+            self.interfaces.len != 0,
+            !std.mem.eql(u8, self.mdns_name, defaults.mdns_name),
+        }) |name, set| {
+            if (set) writer.print("{s}{s}", .{ if (writer.end == 0) "" else ", ", name }) catch unreachable;
+        }
+        return writer.buffered();
+    }
+};
+
 pub const Config = struct {
     version: u16,
     data: Data = .{},
@@ -202,6 +238,7 @@ pub const Config = struct {
     rate_limits: RateLimits = .{},
     accounting: Accounting = .{},
     reachability: Reachability = .{},
+    local_network: LocalNetwork = .{},
 
     pub fn http3Active(self: Config) bool {
         return @import("transport_options").http3 and self.http3.enabled and self.tcpTransport() == .tls;
@@ -444,8 +481,57 @@ pub const Config = struct {
         if (self.reachability.enabled and
             (!self.private.enabled or !self.accounting.enabled))
             return error.ReachabilityRequiresPrivateAccounting;
+        _ = locality.Table.init(self.local_network.sites) catch |err| return switch (err) {
+            error.InvalidPrefix => error.InvalidLocalNetworkPrefix,
+            error.SitesOverlap => error.LocalNetworkSitesOverlap,
+            error.TooManyPrefixes => error.TooManyLocalNetworkPrefixes,
+        };
+        if (!mdns.validName(self.local_network.mdns_name))
+            return error.InvalidMdnsName;
+        if (!self.local_network.enabled and
+            (self.local_network.restrict or self.local_network.mdns))
+            return error.LocalNetworkNotEnabled;
     }
 };
+
+test "local network settings without effect are named" {
+    var buffer: [64]u8 = undefined;
+    const sites: []const []const []const u8 = &.{&.{"fd00:1::/48"}};
+    try std.testing.expectEqualStrings("", (LocalNetwork{}).ignored(&buffer));
+    try std.testing.expectEqualStrings("", (LocalNetwork{ .enabled = true, .sites = sites }).ignored(&buffer));
+    try std.testing.expectEqualStrings("sites", (LocalNetwork{ .sites = sites }).ignored(&buffer));
+    try std.testing.expectEqualStrings(
+        "sites, interfaces, mdns_name",
+        (LocalNetwork{ .sites = sites, .interfaces = &.{"eth0"}, .mdns_name = "files" }).ignored(&buffer),
+    );
+}
+
+test "local network settings are optional, checked and off by default" {
+    const allocator = std.testing.allocator;
+    const base = "{\"version\":2,\"tracker_tcp\":{\"transport\":\"plaintext\"}";
+    const Case = struct { text: []const u8, result: anyerror!void };
+    for ([_]Case{
+        .{ .text = "", .result = {} },
+        .{ .text = "{\"enabled\":true,\"restrict\":true,\"mdns\":true,\"mdns_name\":\"files\",\"interfaces\":[\"eth0\"],\"sites\":[[\"fd00:1:1::/48\",\"2001:db8:1::/48\"],[\"fd00:2:2::/48\"]]}", .result = {} },
+        .{ .text = "{\"mdns\":true}", .result = error.LocalNetworkNotEnabled },
+        .{ .text = "{\"restrict\":true}", .result = error.LocalNetworkNotEnabled },
+        .{ .text = "{\"sites\":[[\"fd00:1:1::1/48\"]]}", .result = error.InvalidLocalNetworkPrefix },
+        .{ .text = "{\"sites\":[[\"fe80::/64\"]]}", .result = error.InvalidLocalNetworkPrefix },
+        .{ .text = "{\"sites\":[[\"fd00:1:1::/48\"],[\"fd00:1:1:2::/64\"]]}", .result = error.LocalNetworkSitesOverlap },
+        .{ .text = "{\"mdns_name\":\"My Tracker\"}", .result = error.InvalidMdnsName },
+        .{ .text = "{\"mdns_name\":\"\"}", .result = error.InvalidMdnsName },
+    }) |case| {
+        const text = if (case.text.len == 0)
+            try allocator.dupe(u8, base ++ "}")
+        else
+            try std.mem.concat(allocator, u8, &.{ base, ",\"local_network\":", case.text, "}" });
+        defer allocator.free(text);
+        const parsed = try std.json.parseFromSlice(Config, allocator, text, .{ .ignore_unknown_fields = false });
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.result, parsed.value.validate());
+        if (case.text.len == 0) try std.testing.expect(!parsed.value.local_network.enabled);
+    }
+}
 
 /// The UDP data path chosen at startup from the configuration, the platform
 /// and the host (docs/udp-architecture.md).
@@ -554,7 +640,7 @@ fn plaintextTestConfig() Config {
 
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| {
-        log.err("cannot read the configuration file {s}: {s}", .{ path, @errorName(err) });
+        log.err("Cannot read the configuration file {s}: {s}.", .{ path, @errorName(err) });
         return err;
     };
     defer allocator.free(bytes);
@@ -622,7 +708,7 @@ fn secretPath(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, p
     std.Io.Dir.cwd().access(io, resolved, .{}) catch {
         if (std.Io.Dir.cwd().access(io, path, .{})) |_| {
             if (!@import("builtin").is_test) log.warn(
-                "udp.connection_secret_file: using {s} from the working directory; paths are relative to the configuration file, so move it to {s}",
+                "The file in udp.connection_secret_file, {s}, was found in the working directory. Paths in the settings are relative to the configuration file, so move it to {s}.",
                 .{ path, resolved },
             );
             return path;

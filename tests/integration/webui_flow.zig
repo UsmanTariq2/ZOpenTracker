@@ -213,8 +213,9 @@ pub fn run(h: *Harness, browser: ?Browser) !void {
     }
     try t.expectContains((try s.request("/admin/v1/metrics", .{})).body, "zopentracker_");
     for ([_][]const u8{
-        "admins",   "admin-tokens", "users",        "user-passkeys", "groups",       "settings",            "audit",
-        "torrents", "bans",         "client-rules", "anomalies",     "held-credits", "accounting/sessions", "accounting/snatches",
+        "admins",              "admin-tokens", "users",        "user-passkeys", "groups",       "audit",
+        "torrents",            "bans",         "client-rules", "anomalies",     "held-credits", "accounting/sessions",
+        "accounting/snatches",
     }) |route| _ = try field(try s.get(h.fmt("{s}?limit=2", .{route})), "next_cursor");
 
     // Idempotency and cursor paging.
@@ -246,28 +247,25 @@ pub fn run(h: *Harness, browser: ?Browser) !void {
     try t.expectNotContains((try s.request("/admin/v1/user-passkeys", .{})).body, passkey);
     _ = try s.post("user-passkey-revoke", .{ .credential_id = (try field(try field(issued, "credential"), "id")).integer }, 200);
 
-    // Settings are sorted across pages.
-    for ([_][]const u8{ "z.test", "a.test" }) |key| _ = try s.post("settings", .{ .key = key, .value = "test" }, 200);
-    first = try s.get("settings?limit=1");
-    rest = try s.get(h.fmt("settings?cursor={s}", .{try text(first, "next_cursor")}));
-    try t.check(std.mem.order(u8, try text((try rows(first, "settings"))[0], "key"), try text((try rows(rest, "settings"))[0], "key")) == .lt, "settings pages were not ordered", .{});
     // Escaping quotes doubles the row size. The byte budget should split the
     // page before 100 rows without losing the continuation.
-    const quotes: [1024]u8 = @splat('"');
-    for (0..36) |index| _ = try s.post("settings", .{ .key = h.fmt("big.{d:0>2}", .{index}), .value = @as([]const u8, &quotes) }, 200);
-    first = try s.get("settings");
-    rest = try s.get(h.fmt("settings?cursor={s}", .{try text(first, "next_cursor")}));
+    const quotes: [512]u8 = @splat('"');
+    for (0..60) |index| _ = try s.post("bans", .{ .subject_type = "ip", .subject = h.fmt("192.0.2.{d}", .{index}), .reason = @as([]const u8, &quotes) }, 201);
+    first = try s.get("bans");
+    rest = try s.get(h.fmt("bans?cursor={s}", .{try text(first, "next_cursor")}));
     {
-        var big: usize = 0;
-        var previous: []const u8 = "";
-        for ([_]Value{ first, rest }) |page| for (try rows(page, "settings")) |row| {
-            const key = try text(row, "key");
-            try t.check(std.mem.order(u8, previous, key) == .lt, "settings keys were duplicated or unsorted at {s}", .{key});
-            previous = key;
-            if (t.startsWith(key, "big.")) big += 1;
+        var seen: usize = 0;
+        var previous: i64 = 0;
+        for ([_]Value{ first, rest }) |page| for (try rows(page, "bans")) |row| {
+            const id = (try field(row, "id")).integer;
+            try t.check(id > previous, "ban {d} was duplicated or unsorted", .{id});
+            previous = id;
+            seen += 1;
         };
-        try t.check(big == 36, "byte-budget paging returned {d} of 36 large settings", .{big});
+        try t.check(seen == 60, "byte-budget paging returned {d} of 60 large rows", .{seen});
     }
+    _ = try s.request("/admin/v1/settings", .{ .expected = 404 });
+    _ = try s.request("/admin/v1/settings", .{ .expected = 405, .payload = "{\"key\":\"a\",\"value\":\"b\"}" });
     // Audit paging runs newest first and never reveals the passkey.
     first = try s.get("audit?limit=2");
     _ = try s.post("user-state", .{ .user = "two", .state = "disabled" }, 200);

@@ -42,7 +42,7 @@ pub const Server = struct {
         // the default configuration keeps working. It says so once.
         const effective: MinimumVersion = if (minimum_version == .tls1_2 and !tls12_available) effective: {
             if (!tls12_fallback_logged.swap(true, .monotonic))
-                std.log.warn("minimum_version tls1_2 requested, but this build has no TLS 1.2 (-Dtls12=false); serving TLS 1.3 only", .{});
+                std.log.warn("This build supports TLS 1.3 only. Programs that need TLS 1.2 cannot connect; the standard build accepts both.", .{});
             break :effective .tls1_3;
         } else minimum_version;
         const handle = c.zot_tls_server_create(

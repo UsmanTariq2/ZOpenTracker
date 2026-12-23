@@ -25,9 +25,9 @@ extern "C" {
  * same MINOR (docs/releasing.md, "Embedded library"). The build fails when
  * these macros differ from build.zig.zon. */
 #define ZT_VERSION_MAJOR 0
-#define ZT_VERSION_MINOR 3
-#define ZT_VERSION_PATCH 2
-#define ZT_VERSION_STRING "0.3.2"
+#define ZT_VERSION_MINOR 4
+#define ZT_VERSION_PATCH 0
+#define ZT_VERSION_STRING "0.4.0"
 
 typedef struct zt_host zt_host;
 

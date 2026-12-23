@@ -1,0 +1,37 @@
+# Container image for ZOpenTracker, for Podman or Docker. It has nothing but
+# the program, so use a static one: a linux-musl download. Put it next to this
+# file. The program runs as root inside the container; rootless Podman maps
+# that to your own user.
+#
+#   podman build -t zopentracker .
+#   podman run -d --name zopentracker --network host \
+#     -v zopentracker:/data --stop-timeout 60 zopentracker
+#
+# The first start creates the configuration in the volume, listening on the
+# machine itself only, and the first administrator token. Edit the
+# configuration and restart the container.
+#
+# Start it without a terminal, that is without -t. With one, SIGHUP means that
+# the terminal was closed and stops the tracker, instead of making it check the
+# certificate files.
+#
+# IPv6 must be on, also to serve only IPv4 clients. With --network host, as
+# above, the container has what the machine has, and the tracker sees the real
+# addresses of its clients, which it needs to hand them out. On a network of
+# its own the container needs IPv6 there:
+#
+#   podman network create --ipv6 tracker
+#   podman run -d --name zopentracker --network tracker \
+#     --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+#     -p 6969:6969/tcp -p 6969:6969/udp -v zopentracker:/data zopentracker
+#
+# Set network.bind to "::" for that, and check that the peers of an announce
+# have their public addresses and not that of a gateway. The console listens
+# on [::1] inside the container, so reach it through remote management.
+
+FROM scratch
+COPY zopentracker /zopentracker
+WORKDIR /data
+VOLUME /data
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/zopentracker"]

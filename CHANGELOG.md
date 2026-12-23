@@ -12,6 +12,76 @@ release version.
 
 ## [Unreleased]
 
+To go back to 0.3.1 or 0.3.2, stop the tracker and first remove the
+`local_network` block and `auto_reload` from `zopentracker.json`: older versions
+do not start with settings they do not know. Imported passkeys of 32 characters
+do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
+
+### Removed
+
+- **Breaking:** the settings page of the console and `GET` and `POST
+  /admin/v1/settings`. Nothing in the tracker ever read these records. Existing
+  databases open as before, and their settings are ignored.
+
+### Added
+
+- Local networks: a new optional `local_network` block for trackers on a
+  company or home network, over IPv6 alone if need be. It prefers peers on the
+  requester's own link and site, answers for `zopentracker.local` (Linux),
+  follows the machine's own prefixes, can refuse addresses from outside the
+  network, and lists the announce URLs at start, in the console and in
+  `GET /admin/v1/status`. Off by default. See
+  [local networks](docs/local-networks.md).
+- `ZOPENTRACKER_SETUP=lan` on the first start writes a configuration for a
+  local network.
+- Renewed certificates are picked up within seconds, for the tracker, remote
+  management and HTTP/3. Open connections finish on the old certificate, and a
+  pair that is incomplete or does not match is not used. Set
+  `tls.auto_reload` to `false` to keep the old behaviour.
+- The tracker warns daily when a certificate expires within 14 days.
+  `GET /admin/v1/tls-status` and the metrics show when it does, and the status
+  also covers remote management.
+- SIGHUP checks the certificate files at once. Before, it stopped the process.
+  In a terminal it still does, but cleanly.
+- Users can keep the passkeys of another tracker. `POST /admin/v1/user-passkeys`
+  takes over a 32-character hexadecimal `passkey`, and announce URLs may have
+  the passkey after the word, as in UNIT3D: `/announce/<passkey>`. A resolver
+  in a program that embeds the tracker can now get 32 characters as well as 64.
+- Examples for Linux in `deploy/`: a hardened systemd unit, a container file and
+  a certbot hook. The Linux downloads include them.
+- Metrics count refused requests by reason: malformed, unknown user, unregistered
+  torrent, not permitted, banned and accounting unavailable. For
+  `local_network.restrict` there is `zopentracker_local_network_refused_total`.
+
+### Changed
+
+- The terminal output is new. The start shows the announce URLs, who can reach
+  the tracker, the admin console and, until you delete it, the file with the
+  first admin token. Messages are in plain language, without symbols. Later lines
+  have the time and a level, long ones wrap, and a repeated warning appears once a
+  minute with a count.
+- JSON log lines have a `time` field (UTC), except in the embedded library.
+  Most warnings and errors are worded differently, so check any alerts that match
+  their text. A failed start ends with `ZOpenTracker did not start (NAME).`
+  instead of the bare error name. The notes about the temporary UDP connection
+  secret and a UDP port that is released late are now `info`.
+- A user with a valid passkey learns why a request was refused: `unregistered
+  torrent`, `not permitted`, or `try again later` while accounting is
+  unavailable. Everyone else still gets `request unavailable` for everything.
+
+### Fixed
+
+- On a Linux machine with several addresses, UDP replies come from the address the
+  client asked. Before, they could come from another one, and libtorrent
+  clients such as qBittorrent ignored them. This applies when the tracker
+  listens on `::`. A machine with one address per family does no extra work.
+- A client announcing from several IPv6 addresses keeps one of each kind
+  (unique local and global). Before, two unique local addresses could push out
+  the global one, hiding the client from part of the network.
+- `GET /admin/v1/ratio-policy/users/<user>` showed the global
+  `restriction_seconds` for a user whose own policy has none. It now shows
+  `null`, which is what was enforced all along.
+
 ## [0.3.2] - 2026-12-23
 
 This release only fixes faults, some of them serious. **Private trackers should

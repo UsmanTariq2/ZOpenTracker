@@ -211,7 +211,7 @@ pub const Pipeline = struct {
                 allocator,
                 path,
             ) catch |err| {
-                log.err("cannot use the accounting history key {s}: {s}", .{ path, @errorName(err) });
+                log.err("Cannot use the accounting history key {s}: {s}. If the file was lost or damaged, restore it from a backup.", .{ path, @errorName(err) });
                 return err;
             }
         else
@@ -549,10 +549,10 @@ pub const Pipeline = struct {
         ));
         if (previous == next) return;
         switch (next) {
-            .degraded => log.warn("private accounting cannot save announces and is retrying; private announces are refused until it can: {s}", .{reason}),
-            .failed => log.err("private accounting stopped before every announce was saved: {s}", .{reason}),
+            .degraded => log.warn("Announces for private torrents cannot be saved, so they are refused for now: {s}. ZOpenTracker keeps trying. Check the free disk space and the database file.", .{reason}),
+            .failed => log.err("The last announces for private torrents could not be saved before the stop and are not counted: {s}.", .{reason}),
             .healthy, .draining => if (previous == .degraded)
-                log.info("private accounting is saving announces again", .{}),
+                log.info("Announces for private torrents are saved again.", .{}),
             .stopped => {},
         }
     }
@@ -574,9 +574,9 @@ pub const Pipeline = struct {
         if (now < due.* and !stopping) return;
         due.* = now + Rejections.interval;
         if (last.damaged)
-            log.err("the tracker database is damaged: {s}. {d} announces were left out of private accounting, one of them from user {d} for torrent {d}. Restore a backup", .{ last.reason, rejections.count, last.user_id, last.torrent_id })
+            log.err("The tracker database is damaged: {s}. {d} announces for private torrents could not be counted, one of them from user {d} for torrent {d}. Restore a backup.", .{ last.reason, rejections.count, last.user_id, last.torrent_id })
         else
-            log.warn("{d} announces were left out of private accounting; the last came from user {d} for torrent {d}: {s}", .{ rejections.count, last.user_id, last.torrent_id, last.reason });
+            log.warn("{d} announces for private torrents could not be counted. The last came from user {d} for torrent {d}: {s}.", .{ rejections.count, last.user_id, last.torrent_id, last.reason });
         writer.recordRejections(
             &self.store,
             last,
@@ -584,7 +584,7 @@ pub const Pipeline = struct {
             std.Io.Clock.real.now(self.io).toSeconds(),
         ) catch |err| {
             _ = self.incident_persist_failure_total.fetchAdd(1, .monotonic);
-            log.warn("cannot add these announces to the audit log: {s}", .{@errorName(err)});
+            log.warn("These announces could not be added to the audit log: {s}.", .{@errorName(err)});
         };
         rejections.last = null;
         rejections.count = 0;

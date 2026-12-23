@@ -5,7 +5,9 @@ comptime {
     _ = @import("network.zig");
     _ = @import("management.zig");
     _ = @import("policy.zig");
+    _ = @import("refusals.zig");
     _ = @import("remote_management.zig");
+    _ = @import("local_network.zig");
 }
 
 test "embedded WebUI and zero-argument bootstrap" {

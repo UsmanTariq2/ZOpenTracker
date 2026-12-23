@@ -346,7 +346,7 @@ test "a key of another certificate is refused at start" {
     try h.writeJsonValue(m.config_path, m.config);
     const p = try h.startTracker("tls-mismatch-start", m.config_path);
     try t.check(p.waitFor(10_000) != null, "the tracker started with a mismatched pair", .{});
-    try t.expectContains(p.log(), "TLS configuration failed");
+    try t.expectContains(p.log(), "The TLS certificate for the tracker cannot be used");
 }
 
 test "a key of another certificate is refused on reload" {
@@ -435,4 +435,98 @@ test "TLS certificate reload" {
     try t.expectContains(invalid.body, "tls_reload_validation_failed");
     try t.check(try verified(h, m.tracker_port, next_certificate), "failed TLS reload damaged the live certificate", .{});
     try t.expectContains(try api.get("tls-status"), "\"generation\":2");
+}
+
+fn waitGeneration(h: *Harness, api: t.Api, generation: u32, limit_ms: i64) !void {
+    const deadline = t.nowMs(h.io) + limit_ms;
+    while (!t.contains(try api.get("tls-status"), h.fmt("\"generation\":{d}", .{generation}))) {
+        if (t.nowMs(h.io) > deadline) return t.fail("certificate generation {d} did not arrive: {s}", .{ generation, try api.get("tls-status") });
+        t.sleepMs(h.io, 100);
+    }
+}
+
+test "renewed TLS certificates are picked up without a request" {
+    const h = try Harness.create("tls-auto-reload");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-auto-admin");
+    const certificate = h.path("chain.pem");
+    const private_key = h.path("key.pem");
+    const next_certificate = h.path("next-chain.pem");
+    const next_key = h.path("next-key.pem");
+    try h.selfSigned("localhost", "2", certificate, private_key);
+    try h.selfSigned("localhost", "3", next_certificate, next_key);
+    m.set("network.mode", "ipv6_only");
+    m.set("network.bind", "::1");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    // One network may use a quarter of them, and the held connection takes one.
+    m.set("network.tcp_workers", 8);
+    m.set("tracker_tcp.transport", "tls");
+    m.set("tracker_tcp.tls", .{ .certificate_chain_file = certificate, .private_key_file = private_key });
+    // Long enough to hold a silent connection across the renewal.
+    m.set("network.header_timeout_seconds", 60);
+    m.set("network.shutdown_grace_seconds", 60);
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+    const p = try m.start("tls-auto-reload");
+    const api = m.api();
+    const status = try t.expectFind(try api.get("tls-status"), "\"auto_reload\":true,\"certificate_expires_at\":#}");
+    const expires = status.int(0);
+    try t.expectContains(try api.get("tls-status"), "\"management_tls\":{\"enabled\":false,\"generation\":0}");
+    try t.expectContains(try api.get("metrics"), h.fmt("zopentracker_tls_certificate_expiry_timestamp_seconds {d}\n", .{expires}));
+
+    const held = try t.TlsSession.open(h, m.tracker_port, certificate, 5000);
+    defer held.close();
+    // Half of a renewal: the live pair stays in use, with one warning.
+    try h.copyFile(next_certificate, certificate);
+    const warning = "The changed TLS certificate for the tracker was not accepted";
+    const deadline = t.nowMs(h.io) + 20_000;
+    while (!t.contains(p.log(), warning)) {
+        if (t.nowMs(h.io) > deadline) return t.fail("the mismatched pair was not reported", .{});
+        t.sleepMs(h.io, 200);
+    }
+    try waitGeneration(h, api, 1, 0);
+    // The other half completes it.
+    try h.copyFile(next_key, private_key);
+    try waitGeneration(h, api, 2, 20_000);
+    try t.check(try verified(h, m.tracker_port, next_certificate), "the renewed certificate is not served", .{});
+    held.setDeadline(8000);
+    const response = try t.Response.parse(try held.exchange(healthz));
+    try t.check(response.status == 404, "the open connection did not survive", .{});
+    try t.check(std.mem.count(u8, p.log(), warning) == 1, "the mismatched pair was reported more than once", .{});
+    const renewed = try t.expectFind(try api.get("tls-status"), "\"certificate_expires_at\":#}");
+    try t.check(renewed.int(0) > expires, "the shown expiry did not change", .{});
+    try t.stopGraceful(api, p);
+}
+
+test "SIGHUP checks the certificate files at once" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const h = try Harness.create("tls-sighup");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-hup-admin");
+    const certificate = h.path("chain.pem");
+    const private_key = h.path("key.pem");
+    try h.selfSigned("localhost", "2", certificate, private_key);
+    m.set("network.mode", "ipv6_only");
+    m.set("network.bind", "::1");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    m.set("tracker_tcp.transport", "tls");
+    // Without the regular check, only the signal can have done it.
+    m.set("tracker_tcp.tls", .{ .certificate_chain_file = certificate, .private_key_file = private_key, .auto_reload = false });
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+    const p = try m.start("tls-sighup");
+    const api = m.api();
+    try h.selfSigned("localhost", "3", h.path("next-chain.pem"), h.path("next-key.pem"));
+    try h.copyFile(h.path("next-chain.pem"), certificate);
+    try h.copyFile(h.path("next-key.pem"), private_key);
+    p.signal(.HUP);
+    try waitGeneration(h, api, 2, 4000);
+    try t.check(try verified(h, m.tracker_port, certificate), "the new certificate is not served", .{});
+    // Nothing changed: nothing happens, and the tracker keeps running.
+    p.signal(.HUP);
+    t.sleepMs(h.io, 1500);
+    try waitGeneration(h, api, 2, 0);
+    try t.stopGraceful(api, p);
 }

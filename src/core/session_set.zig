@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const TagIndex = @import("tag_index.zig").TagIndex;
+const locality = @import("locality.zig");
 
 pub const SessionTag = [16]u8;
 pub const max_endpoints_per_session: usize = 4;
@@ -367,7 +368,7 @@ pub const SessionSet = struct {
             inspection.preview = .insert_endpoint;
         } else if (findReplacement(
             record,
-            address.family(),
+            address,
             replace_before_seconds,
             max_per_family,
         )) |index_value| {
@@ -516,7 +517,7 @@ pub const SessionSet = struct {
 
             const replacement = findReplacement(
                 record,
-                endpoint.address.family(),
+                endpoint.address,
                 replace_before_seconds,
                 max_per_family,
             );
@@ -981,7 +982,7 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
     ) usize {
-        return self.sampleInto(output, output.len, exclude, requester, required_family, random_seed, 0);
+        return self.sampleInto(output, output.len, exclude, requester, required_family, random_seed, 0, null);
     }
 
     /// Write peers directly into an announce result, preserving its statistics.
@@ -994,11 +995,12 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
     ) void {
-        self.sampleLive(result, wanted, exclude, requester, required_family, random_seed, 0);
+        self.sampleLive(result, wanted, exclude, requester, required_family, random_seed, 0, null);
     }
 
     /// `sampleCompact` without endpoints last seen before `cutoff_seconds`,
-    /// which clean-up has not removed yet.
+    /// which clean-up has not removed yet. With `nearby`, peers near the
+    /// requester come first (`sampleNear`).
     pub fn sampleLive(
         self: *const SessionSet,
         result: *types.AnnounceResult,
@@ -1008,10 +1010,11 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
         cutoff_seconds: u64,
+        nearby: ?*const locality.View,
     ) void {
         result.peers_v4_len = 0;
         result.peers_v6_len = 0;
-        _ = self.sampleInto(result, @min(wanted, types.max_numwant), exclude, requester, required_family, random_seed, cutoff_seconds);
+        _ = self.sampleInto(result, @min(wanted, types.max_numwant), exclude, requester, required_family, random_seed, cutoff_seconds, nearby);
     }
 
     // At most one returned peer per eligible endpoint. Hidden sessions,
@@ -1050,10 +1053,12 @@ pub const SessionSet = struct {
         required_family: ?types.AddressFamily,
         random_seed: u64,
         cutoff_seconds: u64,
+        nearby: ?*const locality.View,
     ) usize {
         if (self.visible_count == 0 or limit == 0) return 0;
         const wanted = if (required_family) |family| self.familyLimit(limit, exclude, family) else limit;
         if (wanted == 0) return 0;
+        if (nearby) |view| return self.sampleNear(output, @min(wanted, types.max_numwant), exclude, requester, view, required_family, random_seed, cutoff_seconds);
         const requester_scope = requester.scope();
         if (self.filter) |filter| {
             const bits = Filter.requested(requester_scope, required_family);
@@ -1107,13 +1112,7 @@ pub const SessionSet = struct {
         bits: u8,
     ) usize {
         const count_value = self.records.items.len;
-        var stride: usize = @intCast((random_seed >> 32) % count_value);
-        stride |= 1;
-        if (stride >= count_value) stride = 1;
-        while (greatestCommonDivisor(stride, count_value) != 1) {
-            stride += 2;
-            if (stride >= count_value) stride = 1;
-        }
+        const stride = walkStride(random_seed, count_value);
         var cursor: usize = @intCast(random_seed % count_value);
         var visited: usize = 0;
         var written: usize = 0;
@@ -1152,7 +1151,121 @@ pub const SessionSet = struct {
         }
         return written;
     }
+
+    /// Sessions examined after enough peers are found, in search of nearer
+    /// ones. Bounds the time under the shard lock in large swarms.
+    const near_search = 1024;
+    /// Limits that also hold when too few peers were found: sessions examined,
+    /// and sessions passed over in total. The filter skips most of the
+    /// unusable ones, which costs far less than examining them. In a larger
+    /// swarm where few of the examined ones can be used, a reply can be
+    /// shorter than it could be, and the next one looks elsewhere.
+    const near_examined = 4096;
+    const near_visited = 65_536;
+
+    /// Like `walk`, but up to half the peers share the requester's link, up
+    /// to three quarters its link or site, and the rest come from elsewhere,
+    /// so that a swarm does not split into islands. Shares that cannot be
+    /// filled go to whatever is available, nearest first. Not inlined, so that
+    /// its size does not slow down `walk`.
+    noinline fn sampleNear(
+        self: *const SessionSet,
+        output: anytype,
+        wanted: usize,
+        exclude: ?SessionTag,
+        requester: types.IpAddress,
+        view: *const locality.View,
+        required_family: ?types.AddressFamily,
+        random_seed: u64,
+        cutoff_seconds: u64,
+    ) usize {
+        const Pick = struct { record: u32, endpoint: u8 };
+        const requester_scope = requester.scope();
+        const distances = std.enums.values(locality.Distance).len;
+        // Indexed by distance. The picks are in random order.
+        var picks: [distances][types.max_numwant]Pick = undefined;
+        var found: [distances]usize = @splat(0);
+        const elsewhere = wanted / 4;
+        const site = wanted - elsewhere - (wanted + 1) / 2;
+        const shares = [distances]usize{ elsewhere, site, (wanted + 1) / 2 };
+
+        // A site may show unique local addresses to other kinds of requester.
+        const bits = Filter.requested(requester_scope, required_family) |
+            if (view.site != null and required_family != .v4) Filter.ula else 0;
+        if (self.filter) |filter| {
+            var members: usize = 0;
+            var remaining = bits;
+            while (remaining != 0) : (remaining &= remaining - 1) members += filter.bins[@ctz(remaining)].count;
+            if (members == 0) return 0;
+        }
+        const count_value = self.records.items.len;
+        const stride = walkStride(random_seed, count_value);
+        var cursor: usize = @intCast(random_seed % count_value);
+        var expired: usize = 0;
+        var examined: usize = 0;
+        for (0..@min(count_value, near_visited)) |visited| {
+            const total = found[0] + found[1] + found[2];
+            // Distant peers are not searched for: if they are rare, a reply
+            // has at least as many as a random choice would.
+            if (total >= wanted and (visited >= near_search or
+                (found[2] >= shares[2] and found[2] + found[1] >= shares[2] + shares[1])))
+                break;
+            defer {
+                cursor += stride;
+                if (cursor >= count_value) cursor -= count_value;
+            }
+            if (self.filter) |filter| if (filter.masks[cursor] & bits == 0) continue;
+            if (examined == near_examined) break;
+            examined += 1;
+            const record = &self.records.items[cursor];
+            if (record.last_seen_seconds < cutoff_seconds) {
+                expired += 1;
+                if (expired == max_expired_skips) break;
+                continue;
+            }
+            if (!record.visible) continue;
+            if (exclude) |tag| if (std.mem.eql(u8, &record.tag, &tag)) continue;
+            const choice = chooseNearest(record, requester, requester_scope, view, required_family, cutoff_seconds) orelse continue;
+            const tier = @backingInt(choice.distance);
+            if (found[tier] == wanted) continue;
+            picks[tier][found[tier]] = .{ .record = @intCast(cursor), .endpoint = choice.endpoint };
+            found[tier] += 1;
+        }
+
+        var take: [distances]usize = undefined;
+        var left = wanted;
+        for (&take, found, shares) |*amount, have, share| {
+            amount.* = @min(have, share);
+            left -= amount.*;
+        }
+        var written: usize = 0;
+        var tier: usize = distances;
+        while (tier != 0) {
+            tier -= 1;
+            const extra = @min(left, found[tier] - take[tier]);
+            left -= extra;
+            for (picks[tier][0 .. take[tier] + extra]) |pick| {
+                const record = &self.records.items[pick.record];
+                emit(output, written, record, endpointAt(record, pick.endpoint));
+                written += 1;
+            }
+        }
+        return written;
+    }
 };
+
+/// A step that visits every one of `count` records once, in an order that
+/// depends on the seed.
+inline fn walkStride(random_seed: u64, count: usize) usize {
+    var stride: usize = @intCast((random_seed >> 32) % count);
+    stride |= 1;
+    if (stride >= count) stride = 1;
+    while (greatestCommonDivisor(stride, count) != 1) {
+        stride += 2;
+        if (stride >= count) stride = 1;
+    }
+    return stride;
+}
 
 inline fn emit(output: anytype, written: usize, record: *const Record, endpoint: EndpointRecord) void {
     if (@TypeOf(output) == *types.AnnounceResult) {
@@ -1260,12 +1373,42 @@ fn familyCount(record: *const Record, family: types.AddressFamily) usize {
     return count_value;
 }
 
+/// An endpoint that may give way although it is recent. Clients announce from
+/// every address they have, in any order: keeping two ULAs and dropping the
+/// GUA would hide the peer from half the network, and a link-local address can
+/// never be handed out. So a new kind of address replaces an unusable one, or
+/// the older of two of one kind. IPv4 hosts rarely have two kinds.
+fn findRedundant(record: *const Record, address: types.IpAddress) ?usize {
+    if (address == .v4) return null;
+    const new_scope = address.scope();
+    if (!new_scope.publishable()) return null;
+    var selected: ?usize = null;
+    var selected_time: u64 = std.math.maxInt(u64);
+    for (0..record.endpoint_count) |i| {
+        const current = endpointAt(record, i);
+        if (current.address.family() != address.family()) continue;
+        if (current.scope == new_scope) return null;
+        var replaceable = !current.scope.publishable();
+        for (0..record.endpoint_count) |other_index| {
+            const other = endpointAt(record, other_index);
+            if (other_index != i and other.scope == current.scope and
+                other.address.family() == address.family()) replaceable = true;
+        }
+        if (replaceable and current.last_seen_seconds < selected_time) {
+            selected = i;
+            selected_time = current.last_seen_seconds;
+        }
+    }
+    return selected;
+}
+
 fn findReplacement(
     record: *const Record,
-    new_family: types.AddressFamily,
+    address: types.IpAddress,
     replace_before_seconds: u64,
     max_per_family: usize,
 ) ?usize {
+    const new_family = address.family();
     const family_full =
         familyCount(record, new_family) >= max_per_family;
     var selected: ?usize = null;
@@ -1281,6 +1424,7 @@ fn findReplacement(
             selected_time = endpoint.last_seen_seconds;
         }
     }
+    if (selected == null and family_full) return findRedundant(record, address);
     return selected;
 }
 
@@ -1396,6 +1540,49 @@ inline fn chooseEndpoint(
         }
     }
     return chosen;
+}
+
+/// The session's address nearest to the requester. Then the requester's
+/// family, its kind of address (which its routing already favours), and the
+/// most recent one decide.
+fn chooseNearest(
+    record: *const Record,
+    requester: types.IpAddress,
+    requester_scope: types.AddressScope,
+    view: *const locality.View,
+    required_family: ?types.AddressFamily,
+    cutoff_seconds: u64,
+) ?struct { distance: locality.Distance, endpoint: u8 } {
+    const Rank = struct { distance: u2, family: bool, scope: bool, seen: u64 };
+    var best: ?Rank = null;
+    var chosen: u8 = 0;
+    for (0..record.endpoint_count) |i| {
+        const endpoint = endpointAt(record, i);
+        if (endpoint.last_seen_seconds < cutoff_seconds) continue;
+        if (required_family) |family| if (endpoint.address.family() != family) continue;
+        const distance = view.reach(requester, requester_scope, endpoint.address, endpoint.scope) orelse continue;
+        const rank: Rank = .{
+            .distance = @backingInt(distance),
+            .family = endpoint.address.family() == requester.family(),
+            .scope = endpoint.scope == requester_scope,
+            .seen = endpoint.last_seen_seconds,
+        };
+        if (best) |current| {
+            const better = if (rank.distance != current.distance)
+                rank.distance > current.distance
+            else if (rank.family != current.family)
+                rank.family
+            else if (rank.scope != current.scope)
+                rank.scope
+            else
+                rank.seen > current.seen;
+            if (!better) continue;
+        }
+        best = rank;
+        chosen = @intCast(i);
+    }
+    const rank = best orelse return null;
+    return .{ .distance = @fromBackingInt(@intCast(rank.distance)), .endpoint = chosen };
 }
 
 fn greatestCommonDivisor(a_value: usize, b_value: usize) usize {
@@ -2149,4 +2336,264 @@ test "family counts follow cross-family stale replacement, expiry swap and overf
     try std.testing.expectEqual(@as(usize, 1), set.endpointCount());
     _ = set.expireBefore(std.testing.allocator, 4, 4);
     try std.testing.expectEqual(@as(usize, 0), set.endpointCount());
+}
+
+fn testIp(text: []const u8) types.IpAddress {
+    return switch (std.Io.net.IpAddress.parse(text, 0) catch unreachable) {
+        .ip4 => |ip4| .{ .v4 = ip4.bytes },
+        .ip6 => |ip6| .{ .v6 = ip6.bytes },
+    };
+}
+
+fn testAdd(set: *SessionSet, id: usize, address: types.IpAddress, now: u64) !Update {
+    var tag: SessionTag = @splat(0);
+    std.mem.writeInt(u64, tag[0..8], id, .little);
+    return set.upsert(std.testing.allocator, tag, .{ .address = address, .port = 6881 }, now, false, false, false, 0);
+}
+
+test "nearby peers come first, but a quarter comes from elsewhere" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const table: locality.Table = .{};
+    const requester = testIp("2001:db8:1:1::ffff");
+    const view = table.view(requester);
+    // 600 sessions: 60 on the link, 60 on the site, 480 elsewhere.
+    for (0..600) |i| {
+        var address = testIp("2001:db8:2:1::");
+        if (i % 10 == 0) address = testIp("2001:db8:1:1::");
+        if (i % 10 == 1) address = testIp("2001:db8:1:2::");
+        std.mem.writeInt(u32, address.v6[12..16], @intCast(i), .big);
+        _ = try testAdd(&set, i, address, 1);
+    }
+    try std.testing.expect(set.filter != null);
+    var output: [200]Sample = undefined;
+    for (0..50) |seed| {
+        const random = sessionRandom(seed);
+        const count = set.sampleInto(&output, 40, null, requester, .v6, random, 0, &view);
+        try std.testing.expectEqual(@as(usize, 40), count);
+        var by_distance: [3]usize = @splat(0);
+        for (output[0..count], 0..) |sample, i| {
+            by_distance[@backingInt(view.distance(sample.endpoint.address))] += 1;
+            for (output[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, &other.tag, &sample.tag));
+        }
+        try std.testing.expectEqual(@as(usize, 10), by_distance[0]);
+        try std.testing.expect(by_distance[2] >= 20);
+        // The nearest come first, for clients that only use the start.
+        try std.testing.expectEqual(locality.Distance.link, view.distance(output[0].endpoint.address));
+        // More wanted than the near ones can fill.
+        try std.testing.expectEqual(@as(usize, 200), set.sampleInto(&output, 200, null, requester, .v6, random, 0, &view));
+    }
+    // Nobody near: the reply is as full as it is without the preference.
+    const far = testIp("2001:db8:9::1");
+    const far_view = table.view(far);
+    try std.testing.expectEqual(@as(usize, 50), set.sampleInto(&output, 50, null, far, .v6, 7, 0, &far_view));
+    // A single request still gets a peer, and the family is respected.
+    try std.testing.expectEqual(@as(usize, 1), set.sampleInto(&output, 1, null, requester, null, 7, 0, &view));
+    try std.testing.expectEqual(@as(usize, 0), set.sampleInto(&output, 50, null, requester, .v4, 7, 0, &view));
+}
+
+test "the preference changes who comes first, not who is eligible" {
+    const table = try locality.Table.init(&.{&.{ "fd00:1:1::/48", "2001:db8:1::/48" }});
+    const kinds = [_][]const u8{ "192.168.1.0", "10.1.0.0", "198.51.100.0", "fd00:1:1:1::", "fd00:9:9:1::", "2001:db8:1:1::", "2001:db8:9:1::", "fe80::" };
+    // Below and above the size that has a filter.
+    for ([_]usize{ 80, 1200 }) |total| {
+        var set: SessionSet = .{};
+        defer set.deinit(std.testing.allocator);
+        for (0..total) |i| {
+            var address = testIp(kinds[i % kinds.len]);
+            const last: [2]u8 = .{ @intCast(i / kinds.len / 200), @intCast(i / kinds.len % 200 + 1) };
+            switch (address) {
+                .v4 => |*bytes| bytes[3] = last[1],
+                .v6 => |*bytes| bytes[14..16].* = last,
+            }
+            _ = try testAdd(&set, i, address, 1);
+        }
+        try std.testing.expectEqual(total >= Filter.threshold, set.filter != null);
+        const each = total / kinds.len;
+        const Case = struct { requester: []const u8, kinds: usize, near: bool = true };
+        for ([_]Case{
+            // Its own private range and public IPv4; global IPv6 (two kinds).
+            .{ .requester = "192.168.1.250", .kinds = 4 },
+            .{ .requester = "198.51.100.250", .kinds = 3 },
+            .{ .requester = "fd00:1:1:2::1", .kinds = 4 },
+            // A member of the site sees its ULAs, an outsider does not.
+            .{ .requester = "2001:db8:1:2::1", .kinds = 4 },
+            .{ .requester = "2001:db8:8::1", .kinds = 3, .near = false },
+        }) |case| {
+            const requester = testIp(case.requester);
+            const view = table.view(requester);
+            var output: [types.max_numwant]Sample = undefined;
+            const count = set.sampleInto(&output, output.len, null, requester, null, 7, 0, &view);
+            try std.testing.expectEqual(@min(case.kinds * each, output.len), count);
+            var own: usize = 0;
+            for (output[0..count]) |sample| own += @intFromBool(view.distance(sample.endpoint.address) != .elsewhere);
+            // Half of a full reply, as there are enough near ones.
+            try std.testing.expect(if (case.near) own >= @min(each, output.len / 2) else own == 0);
+        }
+        // The same set without the site: nothing changes but the order.
+        const plain: locality.Table = .{};
+        for (kinds) |text| {
+            const requester = testIp(text);
+            const view = plain.view(requester);
+            for ([_]?types.AddressFamily{ null, .v4, .v6 }) |family| {
+                var near: [types.max_numwant]Sample = undefined;
+                var random: [types.max_numwant]Sample = undefined;
+                try std.testing.expectEqual(
+                    set.sampleInto(&random, random.len, null, requester, family, 7, 0, null),
+                    set.sampleInto(&near, near.len, null, requester, family, 7, 0, &view),
+                );
+            }
+        }
+    }
+}
+
+test "the search for nearer peers is bounded in a large swarm" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const table: locality.Table = .{};
+    const requester = testIp("2001:db8:1:1::ffff");
+    const view = table.view(requester);
+    for (0..20_000) |i| {
+        var address = testIp(if (i % 100 == 0) "2001:db8:1:1::" else "2001:db8:2:1::");
+        std.mem.writeInt(u32, address.v6[12..16], @intCast(i), .big);
+        _ = try testAdd(&set, i, address, 1);
+    }
+    var near: usize = 0;
+    var output: [50]Sample = undefined;
+    for (0..40) |seed| {
+        const count = set.sampleInto(&output, 50, null, requester, .v6, sessionRandom(seed), 0, &view);
+        try std.testing.expectEqual(@as(usize, 50), count);
+        for (output[0..count]) |sample| near += @intFromBool(view.distance(sample.endpoint.address) == .link);
+    }
+    // 1% of 1,024 examined is about 10 for each reply; random picks give 0.5.
+    try std.testing.expect(near > 40 * 5 and near < 40 * 25);
+}
+
+test "the search for nearer peers is bounded when few peers can be used" {
+    const table = try locality.Table.init(&.{&.{ "fd00:1:1::/48", "2001:db8:1::/48" }});
+    const requester = testIp("2001:db8:1:1::ffff");
+    const view = table.view(requester);
+    var output: [50]Sample = undefined;
+
+    // One usable peer in 1,000; the rest have unique local addresses of
+    // other sites, which the filter cannot tell from those of this site.
+    var foreign: SessionSet = .{};
+    defer foreign.deinit(std.testing.allocator);
+    // One IPv4 peer in 500, which the filter finds.
+    var rare: SessionSet = .{};
+    defer rare.deinit(std.testing.allocator);
+    for (0..20_000) |i| {
+        var address = testIp(if (i % 1000 == 0) "2001:db8:1:1::" else "fd00:9:9:1::");
+        std.mem.writeInt(u32, address.v6[12..16], @intCast(i), .big);
+        _ = try testAdd(&foreign, i, address, 1);
+        address = testIp("2001:db8:2:1::");
+        std.mem.writeInt(u32, address.v6[12..16], @intCast(i), .big);
+        if (i % 500 == 0) address = .{ .v4 = .{ 198, 51, 100, @intCast(i / 500 + 1) } };
+        _ = try testAdd(&rare, i, address, 1);
+    }
+    var total: usize = 0;
+    for (0..40) |seed| {
+        const count = foreign.sampleInto(&output, 50, null, requester, .v6, sessionRandom(seed), 0, &view);
+        try std.testing.expect(count < 20);
+        total += count;
+    }
+    // 20 of them in 20,000, so 4,096 examined ones hold about 4.
+    try std.testing.expect(total > 40 * 2 and total < 40 * 7);
+    const other = testIp("198.51.101.1");
+    const other_view = table.view(other);
+    try std.testing.expectEqual(@as(usize, 40), rare.sampleInto(&output, 50, null, other, .v4, 7, 0, &other_view));
+}
+
+test "a site hands out the nearest usable address, and its ULAs to nobody else" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const table = try locality.Table.init(&.{&.{ "fd00:1:1::/48", "2001:db8:1::/48" }});
+    // One peer with both kinds of address, one with a ULA only.
+    _ = try testAdd(&set, 1, testIp("2001:db8:1:5::1"), 1);
+    _ = try testAdd(&set, 1, testIp("fd00:1:1:1::1"), 1);
+    _ = try testAdd(&set, 2, testIp("fd00:1:1:1::2"), 1);
+    const Case = struct { requester: []const u8, peers: []const []const u8 };
+    for ([_]Case{
+        // Same ULA /64: the ULA, although the GUA is just as recent.
+        .{ .requester = "fd00:1:1:1::9", .peers = &.{ "fd00:1:1:1::1", "fd00:1:1:1::2" } },
+        // GUA requester of the site: same GUA /64 first, and the ULA-only peer.
+        .{ .requester = "2001:db8:1:5::9", .peers = &.{ "2001:db8:1:5::1", "fd00:1:1:1::2" } },
+        // Both addresses are equally far: prefer the requester's own kind.
+        .{ .requester = "2001:db8:1:6::9", .peers = &.{ "2001:db8:1:5::1", "fd00:1:1:1::2" } },
+        .{ .requester = "2001:db8:9::1", .peers = &.{"2001:db8:1:5::1"} },
+        .{ .requester = "fd00:9:9::1", .peers = &.{"2001:db8:1:5::1"} },
+    }) |case| {
+        const requester = testIp(case.requester);
+        const view = table.view(requester);
+        var output: [10]Sample = undefined;
+        for (0..4) |seed| {
+            const count = set.sampleInto(&output, 10, null, requester, .v6, seed, 0, &view);
+            try std.testing.expectEqual(case.peers.len, count);
+            for (case.peers) |expected| {
+                for (output[0..count]) |sample| {
+                    if (sample.endpoint.address.eql(testIp(expected))) break;
+                } else return error.PeerMissing;
+            }
+        }
+    }
+}
+
+test "a session keeps one address of each kind, in whatever order they arrive" {
+    const ula = [_][]const u8{ "fd00:1:1:1::1", "fd00:1:1:1::2" };
+    const gua = [_][]const u8{ "2001:db8:1:1::1", "2001:db8:1:1::2" };
+    for ([_][5][]const u8{
+        .{ ula[0], ula[1], gua[0], gua[1], "fe80::1" },
+        .{ gua[0], gua[1], "fe80::1", ula[0], ula[1] },
+        .{ "fe80::1", "fe80::2", gua[0], gua[1], ula[0] },
+        .{ "fe80::1", ula[0], ula[1], gua[0], gua[1] },
+    }) |order| {
+        var set: SessionSet = .{};
+        defer set.deinit(std.testing.allocator);
+        for (order) |text| _ = try testAdd(&set, 1, testIp(text), 10);
+        const record = &set.records.items[0];
+        try std.testing.expectEqual(@as(u8, 2), record.endpoint_count);
+        try std.testing.expect(endpointAt(record, 0).scope != endpointAt(record, 1).scope);
+        try std.testing.expect(endpointAt(record, 0).scope.publishable() and endpointAt(record, 1).scope.publishable());
+        // Once both kinds are held, further announces change nothing.
+        const held = [2]types.IpAddress{ endpointAt(record, 0).address, endpointAt(record, 1).address };
+        for (order) |text| try std.testing.expect(!(try testAdd(&set, 1, testIp(text), 11)).replaced_stale_endpoint);
+        for (held, 0..) |address, i| try std.testing.expect(endpointAt(record, i).address.eql(address));
+        try std.testing.expectEqual(@as(usize, 2), set.endpointCount());
+    }
+}
+
+test "nearby sampling never returns expired peers, and stops skipping them" {
+    var set: SessionSet = .{};
+    defer set.deinit(std.testing.allocator);
+    const table = try locality.Table.init(&.{&.{ "fd00:1:1::/48", "2001:db8:1::/48" }});
+    const requester = testIp("2001:db8:1:1::ffff");
+    const view = table.view(requester);
+    // The nearest peers vanished: last seen at 10, with a cutoff of 100.
+    for (0..100) |i| {
+        var address = testIp(if (i < 60) "2001:db8:1:1::" else "2001:db8:9:1::");
+        std.mem.writeInt(u32, address.v6[12..16], @intCast(i), .big);
+        _ = try testAdd(&set, i, address, if (i < 60) 10 else 100);
+    }
+    // Present by its ULA only: its nearer address is out of date.
+    _ = try testAdd(&set, 200, testIp("2001:db8:1:1::200"), 10);
+    _ = try testAdd(&set, 200, testIp("fd00:1:1:1::200"), 100);
+    var output: [200]Sample = undefined;
+    for (0..20) |seed| {
+        const count = set.sampleInto(&output, 200, null, requester, .v6, sessionRandom(seed), 100, &view);
+        try std.testing.expectEqual(@as(usize, 41), count);
+        for (output[0..count]) |sample| try std.testing.expect(sample.endpoint.last_seen_seconds >= 100);
+        try std.testing.expect(output[0].endpoint.address.eql(testIp("fd00:1:1:1::200")));
+    }
+
+    // After most of a large swarm vanished at once, the walk gives up after
+    // `max_expired_skips` instead of passing over all of it.
+    for (1000..21_000) |i| {
+        var address = testIp("2001:db8:1:1::");
+        std.mem.writeInt(u32, address.v6[12..16], @intCast(i), .big);
+        _ = try testAdd(&set, i, address, 10);
+    }
+    var total: usize = 0;
+    for (0..20) |seed| total += set.sampleInto(&output, 200, null, requester, .v6, sessionRandom(seed), 100, &view);
+    // 41 live ones in 20,101: 512 skips meet about one.
+    try std.testing.expect(total < 20 * 10);
 }

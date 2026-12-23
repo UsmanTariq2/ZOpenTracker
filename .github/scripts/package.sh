@@ -101,6 +101,14 @@ if [ "$variant" = standard ] || [ "$variant" = minimal ]; then
   cp zopentracker.json "$stage/$name/zopentracker.example.json"
 fi
 
+case "$target" in
+  *linux*)
+    for file in zopentracker.service Containerfile certbot-deploy-hook.sh; do
+      add "deploy/$file" "deploy/$file"
+    done
+    ;;
+esac
+
 epoch=$(git log -1 --format=%ct 2>/dev/null || echo 0)
 find "$stage/$name" -exec touch -h -d "@$epoch" {} +
 dist_abs=$(cd "$dist" && pwd)

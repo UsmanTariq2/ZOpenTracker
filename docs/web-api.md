@@ -118,7 +118,6 @@ a short page.
 | users | users | ID ascending |
 | user-passkeys | credentials | ID ascending |
 | groups | groups | Active group ID ascending |
-| settings | settings | Key ascending |
 | torrents | torrents | ID ascending |
 | bans | bans | ID ascending |
 | client-rules | client_rules | ID ascending |
@@ -149,19 +148,17 @@ outcome is unclear. A publication failure can follow a committed transaction.
 | user-state | `{"user":"alice","state":"disabled"}` |
 | groups | `{"name":"members"}` |
 | user-groups | `{"user":"alice","group":"members","action":"add"}` |
-| user-passkeys | `{"user":"alice","channel":"http"}` |
+| user-passkeys | `{"user":"alice","channel":"http"}`, or with `"passkey"` to import one |
 | user-passkey-rotate | `{"user":"alice","channel":"http","grace_seconds":60}` |
 | user-passkey-expire | `{"credential_id":7,"expires_in_seconds":3600}` |
 | user-passkey-revoke | `{"credential_id":7}` |
 | torrents | `{"info_hash":"0123456789abcdef0123456789abcdef01234567","size_bytes":2048,"access":"private"}` |
 | torrent-access | `{"info_hash":"0123456789abcdef0123456789abcdef01234567","access":"denied"}` |
 | torrent-groups | `{"info_hash":"0123456789abcdef0123456789abcdef01234567","group":"members","action":"add"}` |
-| settings | `{"key":"example.label","value":"lab"}` |
 
 A private torrent with no permitted groups is inaccessible. Membership
 actions accept `add` or `remove`. Torrent access accepts `private`, `public`
-or `denied`. Arbitrary setting keys are durable records. They have no
-runtime effect unless a subsystem reads them.
+or `denied`.
 
 Rotation issues a replacement. The grace period limits how long the previous
 passkey stays valid, with zero selecting immediate expiry. If two passkeys
@@ -202,15 +199,15 @@ The service mutex serializes control database work. Additional network workers
 can make concurrent progress on handshakes and sockets, while SQL and snapshot
 construction still contend for that mutex. Keep a single list query bounded.
 A page uses a key range and a one-row lookahead. The response writer reserves
-4 KiB before beginning another row, which accommodates the currently bounded
-escaped settings values. When adding wider rows, test worst-case encoded size
+4 KiB before beginning another row, which accommodates the longest escaped
+reasons. When adding wider rows, test worst-case encoded size
 and revisit this reserve. Never hold the gate during socket writes.
 
 ### Coverage and outstanding work
 
-The browser offers 22 navigation entries. Fourteen use the paged lists above.
+The browser offers 21 navigation entries. Thirteen use the paged lists above.
 The remaining entries cover status, metrics, TLS status and five policy
-views. Login reads `whoami`. The editor exposes the twelve POST examples above.
+views. Login reads `whoami`. The editor exposes the eleven POST examples above.
 This is a subset of the management API.
 
 | Area | Available through the API | Remaining browser or API work |

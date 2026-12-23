@@ -60,6 +60,7 @@ shared between independently created trackers.
 | Peer state | [core/store.zig](../src/core/store.zig) owns shards, swarms and activity manager. [session_set.zig](../src/core/session_set.zig) owns records, optional index and overflow | Registration, announce, scrape, sampling, expiry |
 | Accounting | [pipeline.zig](../src/accounting/pipeline.zig) owns queues, batch buffer and accounting database connection | Admission, reconciliation, drain, commit failure and recovery |
 | Administration | [management](../src/management/) and server handlers serve browser and API operations. [storage](../src/storage/) owns the format record, migrate-on-open and transactions | Keep authority and validation at the server boundary |
+| Local networks | [runtime/local_network.zig](../src/runtime/local_network.zig) owns the address poll, the site table ([core/locality.zig](../src/core/locality.zig)) and the mDNS responder ([runtime/mdns.zig](../src/runtime/mdns.zig)) as one background task, only with `local_network.enabled`. The table is replaced under the exclusive policy gate. See [local networks](local-networks.md) | Peer preference, sites, admission, names |
 | Embedded host | [embedded.zig](../src/embedded.zig) wraps a store, connection tokens, optional limiter and private resolver | No implicit files, listeners, worker threads or SQL |
 
 The standalone build links libmdbx and a TLS backend: system OpenSSL 4 on
@@ -289,7 +290,9 @@ limiter with a global reply ceiling. Announces and scrapes are validated
 before the per-prefix limiter charges them. [UDP architecture](udp-architecture.md)
 has the per-platform table, knobs, automatic rules, the security notes
 (reuseport same-UID hijack, amplification), io_uring design and sizing, and
-the measurements.
+the measurements. On a wildcard bind (Linux), datagrams carry `IPV6_PKTINFO`
+both ways while the host has more than one address of a family, so a reply
+leaves from the address the client asked. The sweep task checks every second.
 
 The [store-only tests](core-review.md) saw 16-worker medians of 24.07 million
 announces/s across dispersed swarms and 1.21 million/s on one hot swarm.

@@ -1,5 +1,6 @@
 const std = @import("std");
 const log = @import("logging.zig");
+const startup_screen = @import("runtime/startup_screen.zig");
 const types = @import("types.zig");
 const config_mod = @import("config.zig");
 const store_mod = @import("core/store.zig");
@@ -10,17 +11,22 @@ const udp = @import("protocol/udp.zig");
 const connection_token = @import("protocol/connection_token.zig");
 const address_boundary = @import("runtime/address.zig");
 const listener = @import("runtime/listener.zig");
+const interfaces = @import("runtime/interfaces.zig");
+const local_network = @import("runtime/local_network.zig");
 const transport = @import("runtime/transport.zig");
 const startup_error = @import("startup_error.zig");
 const tls = @import("tls/mbedtls.zig");
+const certificates = @import("runtime/certificates.zig");
 const shutdown = @import("runtime/shutdown.zig");
 const metrics_mod = @import("metrics.zig");
 const Metrics = metrics_mod.Metrics;
+const Refusal = @import("metrics.zig").Refusal;
 const management_protocol = @import("management/protocol.zig");
 const management_service = @import("management/service.zig");
 const accounting_observation = @import("accounting/observation.zig");
 const accounting_pipeline = @import("accounting/pipeline.zig");
 const control_cache = @import("control/cache.zig");
+const passkey = @import("core/passkey.zig");
 const rate_limit = @import("rate_limit.zig");
 const RateLimiter = rate_limit.RateLimiter;
 const reachability = @import("reachability.zig");
@@ -54,7 +60,14 @@ const AltSvc = struct {
     }
 };
 
-const Http3Kind = enum { tracker, management };
+const Http3Kind = enum {
+    tracker,
+    management,
+
+    fn name(self: Http3Kind) []const u8 {
+        return if (self == .tracker) "the tracker" else "remote management";
+    }
+};
 
 /// One QUIC listener: owned and driven by its http3Task.
 const Http3Listener = struct {
@@ -73,6 +86,8 @@ const expiry_rotation_seconds = 30;
 /// stays at most about four minutes longer than `rate_limit_idle_seconds`.
 const prune_interval_seconds = 4;
 const rate_limit_idle_seconds = 600;
+/// How often the certificate files are compared with the ones in use.
+const certificate_check_seconds = 15;
 /// Clean-up work between two looks at cancellation: a few milliseconds.
 const expiry_step = 16 * 1024;
 
@@ -110,6 +125,8 @@ pub const Server = struct {
     management: ?*management_service.Service = null,
     accounting: ?*accounting_pipeline.Pipeline = null,
     reachability: ?*reachability.Manager = null,
+    local_network: ?*local_network.Manager = null,
+    reply_source: ?*ReplySource = null,
     rate_limiter: ?*RateLimiter,
     /// Lossy BEP 15 connect limiter (count-min); see rate_limit.zig.
     connect_limiter: ?*rate_limit.ConnectLimiter = null,
@@ -148,91 +165,20 @@ pub const Server = struct {
     active_tls_handshakes: std.atomic.Value(usize) = .init(0),
     active_management_connections: std.atomic.Value(usize) = .init(0),
     active_management_tls_handshakes: std.atomic.Value(usize) = .init(0),
-    tls_gate: std.Io.RwLock = .init,
-    tls_server: ?*tls.SharedServer = null,
-    tls_generation: std.atomic.Value(u64) = .init(0),
+    tracker_certificate: certificates.Slot = .{ .name = "the tracker" },
+    management_certificate: certificates.Slot = .{ .name = "remote management" },
     started_at_seconds: u64 = 0,
     tracker_alt_svc: AltSvc = .{},
     management_alt_svc: AltSvc = .{},
 
     pub fn run(self: *Server) !void {
         self.started_at_seconds = nowSeconds(self.io);
-        var configured_tls: ?*tls.SharedServer = null;
-        if (self.config.tcpTransport() == .tls) {
-            const tls_config = self.config.tracker_tcp.tls.?;
-            const certificate_path = try self.allocator.dupeSentinel(
-                u8,
-                tls_config.certificate_chain_file,
-                0,
-            );
-            defer self.allocator.free(certificate_path);
-            const private_key_path = try self.allocator.dupeSentinel(
-                u8,
-                tls_config.private_key_file,
-                0,
-            );
-            defer self.allocator.free(private_key_path);
-            var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
-            configured_tls = tls.SharedServer.create(
-                self.allocator,
-                certificate_path,
-                private_key_path,
-                switch (tls_config.minimum_version) {
-                    .tls1_2 => .tls1_2,
-                    .tls1_3 => .tls1_3,
-                },
-                &error_buffer,
-            ) catch |err| {
-                log.err(
-                    "TLS configuration failed: {s}: {s} (certificate {s}, key {s})",
-                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0), certificate_path, private_key_path },
-                );
-                return err;
-            };
-            self.tls_server = configured_tls.?;
-            self.tls_generation.store(1, .release);
-        }
-        defer {
-            self.tls_gate.lockUncancelable(self.io);
-            const active_tls = self.tls_server;
-            self.tls_server = null;
-            self.tls_gate.unlock(self.io);
-            if (active_tls) |server| server.release();
-        }
-        var management_tls_server: ?*tls.SharedServer = null;
-        if (self.config.management.remote_enabled) {
-            const tls_config = self.config.management.tls.?;
-            const certificate_path = try self.allocator.dupeSentinel(
-                u8,
-                tls_config.certificate_chain_file,
-                0,
-            );
-            defer self.allocator.free(certificate_path);
-            const private_key_path = try self.allocator.dupeSentinel(
-                u8,
-                tls_config.private_key_file,
-                0,
-            );
-            defer self.allocator.free(private_key_path);
-            var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
-            management_tls_server = tls.SharedServer.create(
-                self.allocator,
-                certificate_path,
-                private_key_path,
-                switch (tls_config.minimum_version) {
-                    .tls1_2 => .tls1_2,
-                    .tls1_3 => .tls1_3,
-                },
-                &error_buffer,
-            ) catch |err| {
-                log.err(
-                    "remote management TLS configuration failed: {s}: {s} (certificate {s}, key {s})",
-                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0), certificate_path, private_key_path },
-                );
-                return err;
-            };
-        }
-        defer if (management_tls_server) |server| server.release();
+        defer self.tracker_certificate.install(self.io, null);
+        defer self.management_certificate.install(self.io, null);
+        if (self.config.tcpTransport() == .tls)
+            try self.openCertificate(&self.tracker_certificate, self.config.tracker_tcp.tls.?);
+        if (self.config.management.remote_enabled)
+            try self.openCertificate(&self.management_certificate, self.config.management.tls.?);
         const bind_address = try std.Io.net.IpAddress.parseIp6(
             self.config.network.bind,
             self.config.trackerTcpPort(),
@@ -255,6 +201,16 @@ pub const Server = struct {
             for (udp_sockets) |socket| socket.close(self.io);
             self.allocator.free(udp_sockets);
         }
+        // Binding turned it on for wildcard addresses.
+        var reply_source: ReplySource = .{
+            .sockets = udp_sockets,
+            .on = @import("builtin").os.tag == .linux and std.mem.allEqual(u8, &udp_address.ip6.bytes, 0),
+        };
+        if (reply_source.on) {
+            reply_source.update(self);
+            self.reply_source = &reply_source;
+        }
+        defer self.reply_source = null;
 
         var admin_server: ?listener.TcpServer = if (self.config.admin.enabled) blk: {
             const address = try std.Io.net.IpAddress.parseIp6(
@@ -327,6 +283,7 @@ pub const Server = struct {
         // HTTP/3 is opportunistic: a failed QUIC start logs a warning and the
         // tracker keeps serving HTTP/1.1 over TLS without advertising h3.
         var http3_tasks: usize = 0;
+        var tracker_http3 = false;
         if (self.config.http3Active()) {
             if (self.startHttp3(.tracker)) |state| {
                 self.background_tasks.concurrent(self.io, http3Task, .{ self, state }) catch |err| {
@@ -334,6 +291,7 @@ pub const Server = struct {
                     return err;
                 };
                 http3_tasks += 1;
+                tracker_http3 = true;
             }
         }
         if (self.config.managementHttp3Active()) {
@@ -366,6 +324,11 @@ pub const Server = struct {
                 );
         try self.background_tasks.concurrent(self.io, sweepTask, .{self});
         try self.background_tasks.concurrent(self.io, expiryTask, .{self});
+        const watch_certificates = self.config.tcpTransport() == .tls or self.config.management.remote_enabled;
+        if (watch_certificates)
+            try self.background_tasks.concurrent(self.io, certificateTask, .{self});
+        if (self.local_network != null)
+            try self.background_tasks.concurrent(self.io, localNetworkTask, .{self});
         if (admin_server) |*admin|
             try self.background_tasks.concurrent(self.io, adminTask, .{ self, admin });
         if (management_server) |*remote|
@@ -373,7 +336,7 @@ pub const Server = struct {
                 try self.management_handshake_tasks.concurrent(
                     self.io,
                     remoteManagementHandshakeTask,
-                    .{ self, remote, management_tls_server.?, worker_index },
+                    .{ self, remote, worker_index },
                 );
                 try self.management_connection_tasks.concurrent(
                     self.io,
@@ -386,8 +349,10 @@ pub const Server = struct {
             handshake_workers +
             self.config.network.tcp_workers +
             self.config.udp.workers + 2 + http3_tasks +
+            @intFromBool(watch_certificates) +
             self.config.reachability.workers *
                 @intFromBool(self.reachability != null) +
+            @intFromBool(self.local_network != null) +
             @intFromBool(admin_server != null) +
             @as(usize, self.config.management.workers) * 2 *
                 @intFromBool(management_server != null);
@@ -403,7 +368,7 @@ pub const Server = struct {
         self.ready.store(true, .release);
         defer self.ready.store(false, .release);
 
-        log.info(
+        log.record(
             "TCP tracker ready on [{s}]:{d} using {s}",
             .{
                 self.config.network.bind,
@@ -411,7 +376,7 @@ pub const Server = struct {
                 if (self.config.tcpTransport() == .tls) "HTTPS" else "HTTP",
             },
         );
-        log.info(
+        log.record(
             "UDP tracker ready on [{s}]:{d} using BEP 15 ({s} socket{s}, {s} I/O, batch {d})",
             .{
                 self.config.network.bind,
@@ -422,7 +387,7 @@ pub const Server = struct {
                 self.udp_plan.batch_size,
             },
         );
-        log.info(
+        log.record(
             "Network mode: {s}; workers: {d} TCP and {d} UDP",
             .{
                 if (self.config.network.mode == .dual_stack)
@@ -434,7 +399,7 @@ pub const Server = struct {
             },
         );
         if (admin_server != null)
-            log.info(
+            log.record(
                 "Local management ready at http://[{s}]:{d}",
                 .{
                     self.config.admin.bind,
@@ -442,7 +407,7 @@ pub const Server = struct {
                 },
             );
         if (management_server != null)
-            log.info(
+            log.record(
                 "Remote management ready at https://[{s}]:{d} ({s}, {d} workers)",
                 .{
                     self.config.management.bind,
@@ -455,15 +420,16 @@ pub const Server = struct {
                 },
             );
         self.warnUnexpectedPrivate();
-        log.success(
-            "ZOpenTracker started successfully and is ready to accept peers.",
-            .{},
-        );
+        log.record("ZOpenTracker started successfully and is ready to accept peers.", .{});
+        startup_screen.show(self.io, self.config, self.udp_plan, tracker_http3);
+        log.startupDone();
 
         while (!self.shouldStop()) {
             try self.io.sleep(.fromMilliseconds(10), .awake);
         }
 
+        log.gap(); // Ctrl+C leaves "^C" on the line.
+        log.screen("Stopping. Open connections get up to {d} seconds to finish.", .{self.config.network.shutdown_grace_seconds});
         self.ready.store(false, .release);
         // Everything below waits for connections, so slow clients get their
         // deadline first.
@@ -491,7 +457,8 @@ pub const Server = struct {
         }
 
         self.logUdpWorkerSpread();
-        log.info("tracker stopped cleanly", .{});
+        log.record("tracker stopped cleanly", .{});
+        log.screen("ZOpenTracker has stopped.", .{});
     }
 
     /// Passkeys work whatever `private.enabled` says, and without it nothing
@@ -504,12 +471,12 @@ pub const Server = struct {
         self.policy.unlockShared();
         if (passkeys == 0 and torrents == 0) return;
         log.warn(
-            "private.enabled is false, but private tracking is active: the database has {d} passkeys and {d} private torrents{s}. Set private.enabled to true if you use them, or remove them",
+            "Private tracking is active although private.enabled is false: the database has {d} passkeys and {d} private torrents{s}. Set private.enabled to true if you use them, or remove them.",
             .{
                 passkeys,
                 torrents,
                 if (self.config.tcpTransport() == .plaintext)
-                    ", and HTTP sends passkeys unencrypted"
+                    ", and passkeys travel unencrypted over HTTP"
                 else
                     "",
             },
@@ -526,7 +493,7 @@ pub const Server = struct {
             const count = self.metrics.udpWorker(first + i).datagrams.load(.monotonic);
             writer.print("{s}{d}", .{ if (i == 0) "" else " ", count }) catch break;
         }
-        log.info("UDP datagrams per worker: {s}", .{writer.buffered()});
+        log.record("UDP datagrams per worker: {s}", .{writer.buffered()});
     }
 
     fn startHttp3(self: *Server, kind: Http3Kind) ?*Http3Listener {
@@ -588,8 +555,8 @@ pub const Server = struct {
             },
         }, &state.handler, &error_buffer) catch |err| {
             log.warn(
-                "HTTP/3 {s} listener unavailable on UDP [{s}]:{d}: {s}: {s}; continuing with HTTPS over TCP only",
-                .{ @tagName(kind), bind, port, @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+                "HTTP/3 is off for {s}: UDP port {d} on [{s}] could not be opened ({s}: {s}). Clients use HTTPS over TCP instead. If another program uses the port, change {s} and restart.",
+                .{ kind.name(), port, bind, @errorName(err), std.mem.sliceTo(&error_buffer, 0), if (kind == .tracker) "http3.port" else "management.port" },
             );
             self.allocator.free(state.certificate_chain_file);
             self.allocator.free(state.private_key_file);
@@ -600,7 +567,7 @@ pub const Server = struct {
             .tracker => self.tracker_alt_svc.publish(port, self.config.http3.alt_svc_max_age_seconds),
             .management => self.management_alt_svc.publish(port, self.config.http3.alt_svc_max_age_seconds),
         }
-        log.info(
+        log.record(
             "HTTP/3 {s} ready on UDP [{s}]:{d} (QUIC, TLS 1.3, groups {s}, nghttp3 {s})",
             .{ @tagName(kind), bind, port, tls.keyExchangeGroups(), http3.nghttp3Version() },
         );
@@ -621,30 +588,36 @@ pub const Server = struct {
     fn http3Task(self: *Server, state: *Http3Listener) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         defer self.destroyHttp3(state);
-        var generation = self.tls_generation.load(.acquire);
+        const slot = switch (state.kind) {
+            .tracker => &self.tracker_certificate,
+            .management => &self.management_certificate,
+        };
+        var generation = slot.generation.load(.acquire);
+        var retry_at: u64 = 0;
         while (!self.stopping.load(.acquire)) {
             state.engine.poll(50) catch |err| {
                 // Runtime fallback: stop advertising h3; HTTPS keeps serving.
-                log.err("HTTP/3 {s} listener failed: {s}; falling back to HTTPS over TCP", .{ @tagName(state.kind), @errorName(err) });
+                log.err("HTTP/3 for {s} stopped working: {s}. Clients use HTTPS over TCP instead. Restart ZOpenTracker to turn HTTP/3 on again.", .{ state.kind.name(), @errorName(err) });
                 return;
             };
-            if (state.kind != .tracker) continue;
-            const current = self.tls_generation.load(.acquire);
-            if (current == generation) continue;
-            generation = current;
+            const current = slot.generation.load(.acquire);
+            if (current == generation or nowSeconds(self.io) < retry_at) continue;
             var error_buffer: [http3.error_buffer_length]u8 = @splat(0);
             state.engine.reload(
                 state.certificate_chain_file,
                 state.private_key_file,
                 &error_buffer,
             ) catch |err| {
-                log.err("HTTP/3 certificate reload failed: {s}: {s}", .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) });
+                // The files are read a second time here and may have changed since.
+                log.err("HTTP/3 for {s} still uses the previous TLS certificate, because the new one was not accepted ({s}: {s}). HTTPS over TCP uses the new one. ZOpenTracker tries again in {d} seconds.", .{ state.kind.name(), @errorName(err), std.mem.sliceTo(&error_buffer, 0), certificate_check_seconds });
+                retry_at = nowSeconds(self.io) + certificate_check_seconds;
                 continue;
             };
-            log.info("HTTP/3 certificate reloaded (generation {d})", .{current});
+            generation = current;
+            log.record("HTTP/3 {s} certificate reloaded (generation {d})", .{ @tagName(state.kind), current });
         }
         const stats = state.engine.stats();
-        log.info(
+        log.record(
             "HTTP/3 {s} stopped: {d} connections accepted, {d} refused, {d} requests, {d} request errors",
             .{ @tagName(state.kind), stats.connections_accepted, stats.connections_refused, stats.requests, stats.request_errors },
         );
@@ -654,6 +627,7 @@ pub const Server = struct {
         const state: *Http3Listener = @ptrCast(@alignCast(context));
         const self = state.server;
         if (self.stopping.load(.acquire)) return false;
+        if (state.kind == .tracker and !self.admits(peer)) return false;
         const limiter = switch (state.kind) {
             .tracker => self.handshake_rate_limiter,
             .management => self.management_rate_limiter,
@@ -771,11 +745,15 @@ pub const Server = struct {
             self.tcp_accept_mutex.unlock(self.io);
             if (self.stopping.load(.acquire)) return null;
             if (err == error.Canceled) return error.Canceled;
-            log.err("TCP accept failed: {s}", .{@errorName(err)});
+            log.err("A new TCP connection could not be accepted: {s}. If this repeats, raise the limit on open files for ZOpenTracker.", .{@errorName(err)});
             return null;
         };
         self.tcp_accept_mutex.unlock(self.io);
         const plain = accepted orelse return null;
+        if (!self.admits(plain.source_address)) {
+            plain.close(self.io);
+            return null;
+        }
         const source = address_boundary.fromSocket(plain.source_address);
         if (self.handshake_rate_limiter) |limiter| {
             if (!limiter.allow(source, nowSeconds(self.io))) {
@@ -825,6 +803,40 @@ pub const Server = struct {
         stream.network = network;
         stream.stop_at = &self.connections_end;
         return stream;
+    }
+
+    /// UDP sockets on a wildcard address. Replies name their source address
+    /// while the host has more than one to choose from. Checked every second:
+    /// addresses come and go.
+    const ReplySource = struct {
+        sockets: []const listener.UdpSocket,
+        on: bool,
+
+        fn update(source: *ReplySource, self: *Server) void {
+            const needed = interfaces.severalAddresses(self.io, self.config.network.mode == .dual_stack);
+            if (needed == source.on) return;
+            for (source.sockets) |socket| socket.reportDestination(needed) catch return;
+            source.on = needed;
+            log.debug("UDP replies name their source address: {}", .{needed});
+        }
+    };
+
+    fn localNetworkTask(self: *Server) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        // Its first lines belong below the start-up screen.
+        while (!log.isRunning()) {
+            if (self.stopping.load(.acquire)) return;
+            try self.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return self.local_network.?.run(&self.stopping);
+    }
+
+    /// False for a source that `local_network.restrict` keeps out.
+    fn admits(self: *Server, source: std.Io.net.IpAddress) bool {
+        const manager = self.local_network orelse return true;
+        if (manager.admits(address_boundary.fromSocket(source))) return true;
+        _ = self.metrics.local_network_refused.fetchAdd(1, .monotonic);
+        return false;
     }
 
     fn shouldStop(self: *Server) bool {
@@ -932,16 +944,15 @@ pub const Server = struct {
                 defer _ = self.active_tls_handshakes.fetchSub(1, .monotonic);
                 stream.limitReading(tls_config.handshake_timeout_seconds, &self.handshake_queue);
                 {
-                    self.tls_gate.lockSharedUncancelable(self.io);
-                    defer self.tls_gate.unlockShared(self.io);
-                    const tls_server = self.tls_server orelse return false;
+                    const tls_server = self.tracker_certificate.acquire(self.io) orelse return false;
+                    defer tls_server.release();
                     stream.prepareTls(tls_server) catch |err| {
                         _ = self.metrics.tls_handshake_failures.fetchAdd(
                             1,
                             .monotonic,
                         );
                         log.err(
-                            "TLS session setup failed: {s}: {s}",
+                            "An HTTPS connection could not be set up, and the client was turned away: {s}: {s}",
                             .{ @errorName(err), stream.tlsError() },
                         );
                         _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
@@ -1068,6 +1079,7 @@ pub const Server = struct {
 
     fn refuseMalformed(self: *Server, stream: *transport.Stream) !void {
         try self.sendTrackerHttp(stream, "400 Bad Request", "text/plain", "bad request\n");
+        _ = self.metrics.http_refused.getPtr(.malformed).fetchAdd(1, .monotonic);
         // A failed send is counted by the caller.
         _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
     }
@@ -1095,11 +1107,9 @@ pub const Server = struct {
                         )
                     else
                         self.policy.identifyHttpLocked(token) orelse
-                            return self.sendTrackerFailure(
-                                stream,
-                                "request unavailable",
-                            ),
+                            return self.refuseTracker(stream, .unknown_user, false),
                 };
+            const is_user = identity != null;
             const decision = self.policy.decideLocked(identity, .{
                 .source = source,
                 .torrent = parsed.info_hash,
@@ -1108,7 +1118,7 @@ pub const Server = struct {
                 .stopped = parsed.event == .stopped,
             });
             if (!decision.allowed)
-                return self.sendTrackerFailure(stream, "request unavailable");
+                return self.refuseTracker(stream, .banned, is_user);
             leech_restricted = decision.leech_restricted and
                 parsed.left != 0 and parsed.event != .stopped;
             const class: types.RequestClass = if (identity) |value|
@@ -1146,24 +1156,15 @@ pub const Server = struct {
                 const context = self.policy.accountingContextLocked(
                     private_identity,
                     parsed.info_hash,
-                ) orelse return self.sendTrackerFailure(
-                    stream,
-                    "request unavailable",
-                );
+                ) orelse return self.refuseTracker(stream, .unregistered, is_user);
                 var reservation_optional = (if (parsed.event == .stopped)
                     pipeline.reserveCleanup(worker_index)
                 else
                     pipeline.reserve(worker_index)) catch
-                    return self.sendTrackerFailure(
-                        stream,
-                        "request unavailable",
-                    );
+                    return self.refuseTracker(stream, .accounting_unavailable, is_user);
                 if (reservation_optional == null and
                     parsed.event != .stopped)
-                    return self.sendTrackerFailure(
-                        stream,
-                        "request unavailable",
-                    );
+                    return self.refuseTracker(stream, .accounting_unavailable, is_user);
                 var transition: ?store_mod.AnnounceTransition = null;
                 self.store.announceWithTransition(
                     announce_request,
@@ -1181,11 +1182,7 @@ pub const Server = struct {
                         ))
                             reservation.cancel();
                     }
-                    self.recordStoreRejection(err);
-                    return self.sendTrackerFailure(
-                        stream,
-                        "request unavailable",
-                    );
+                    return self.refuseTracker(stream, self.recordStoreRejection(err), is_user);
                 };
                 if (reservation_optional == null and transition != null)
                     _ = pipeline.unpersisted_stops_total.fetchAdd(
@@ -1233,11 +1230,7 @@ pub const Server = struct {
                     announce_request,
                     &result,
                 ) catch |err| {
-                    self.recordStoreRejection(err);
-                    return self.sendTrackerFailure(
-                        stream,
-                        "request unavailable",
-                    );
+                    return self.refuseTracker(stream, self.recordStoreRejection(err), is_user);
                 };
             }
         }
@@ -1274,18 +1267,16 @@ pub const Server = struct {
                         )
                     else
                         self.policy.identifyHttpLocked(token) orelse
-                            return self.sendTrackerFailure(
-                                stream,
-                                "request unavailable",
-                            ),
+                            return self.refuseTracker(stream, .unknown_user, false),
                 };
             const overall_decision = self.policy.decideLocked(identity, .{
                 .source = source,
                 .user_agent = parsed.user_agent,
             });
-            if (!overall_decision.allowed or
-                overall_decision.leech_restricted)
-                return self.sendTrackerFailure(stream, "request unavailable");
+            if (!overall_decision.allowed)
+                return self.refuseTracker(stream, .banned, identity != null);
+            if (overall_decision.leech_restricted)
+                return self.refuseTracker(stream, .not_permitted, identity != null);
             const class: types.RequestClass = if (identity) |value|
                 .{ .private = value.principal }
             else
@@ -1294,7 +1285,7 @@ pub const Server = struct {
                 if (class != .public or
                     !self.config.tracker.full_scrape.enabled or
                     self.policy.hasTorrentBansLocked())
-                    return self.sendTrackerFailure(stream, "request unavailable");
+                    return self.refuseTracker(stream, .not_permitted, identity != null);
                 break :scrape;
             }
             for (parsed.hashes[0..parsed.hashes_len], 0..) |hash, i| {
@@ -1426,6 +1417,19 @@ pub const Server = struct {
         try self.sendTrackerHttp(stream, "200 OK", "text/plain", body);
     }
 
+    /// Counts and answers a refusal. Null has a counter of its own already.
+    /// `is_user`: the request carried a valid passkey.
+    fn refuseTracker(
+        self: *Server,
+        stream: *transport.Stream,
+        refusal: ?Refusal,
+        is_user: bool,
+    ) !void {
+        const reason = refusal orelse return self.sendTrackerFailure(stream, "request unavailable");
+        _ = self.metrics.http_refused.getPtr(reason).fetchAdd(1, .monotonic);
+        return self.sendTrackerFailure(stream, reason.reason(is_user));
+    }
+
     fn sendTrackerHttp(
         self: *Server,
         stream: *transport.Stream,
@@ -1471,16 +1475,16 @@ pub const Server = struct {
             "io_uring is Linux-only"
         else if (wants_uring) udp_io.probeUring() else "not requested";
         if (self.config.udp.io_backend == .uring) if (uring_unavailable) |reason| {
-            log.err("udp.io_backend is \"uring\" but {s}", .{reason});
+            log.err("udp.io_backend is \"uring\", but {s}. Set it to \"auto\".", .{reason});
             return error.UdpIoUringUnavailable;
         };
         const usable_cpus = runtime_cpus.usable(self.io);
         const all_workers = @as(usize, self.config.network.tcp_workers) + self.config.udp.workers;
         if (all_workers > usable_cpus) {
-            const format = "{d} TCP + {d} UDP workers exceed {d} usable CPUs; workers will share cores";
+            const format = "{d} TCP and {d} UDP workers share {d} CPUs, which can be slower. Set network.tcp_workers and udp.workers to 0 to let ZOpenTracker choose.";
             const args = .{ self.config.network.tcp_workers, self.config.udp.workers, usable_cpus };
             // The automatic counts overlap by design on small hosts.
-            if (self.explicit_workers) log.warn(format, args) else log.info(format, args);
+            if (self.explicit_workers) log.warn(format, args) else log.record("{d} TCP and {d} UDP workers share {d} CPUs", args);
         }
         const plan = config_mod.planUdp(self.config.udp, .{
             .linux = is_linux,
@@ -1492,7 +1496,7 @@ pub const Server = struct {
         });
         if (self.config.udp.io_backend == .auto and plan.io_backend != .uring and
             udp_prefer_uring and is_linux and uring_unavailable != null)
-            log.info("UDP io_uring unavailable ({s}); using recvmmsg/sendmmsg", .{uring_unavailable.?});
+            log.record("UDP io_uring unavailable ({s}); using recvmmsg/sendmmsg", .{uring_unavailable.?});
         return plan;
     }
 
@@ -1512,8 +1516,8 @@ pub const Server = struct {
             return err;
         };
         if (bound.waited_milliseconds >= 5)
-            log.warn(
-                "UDP port {d} was still held by an exiting process; bound after {d} ms",
+            log.record(
+                "UDP port {d} was still in use by a program that was closing; opened after {d} ms",
                 .{ address.getPort(), bound.waited_milliseconds },
             );
         return bound.socket;
@@ -1542,7 +1546,7 @@ pub const Server = struct {
                     listener.bindUdpReusePort(self.io, address, ipv6_only);
                 const socket = bound catch |err| {
                     if (self.config.udp.socket_mode == .reuseport or sockets.items.len == 0) return err;
-                    log.warn("UDP SO_REUSEPORT group refused ({s}); using one shared socket", .{@errorName(err)});
+                    log.warn("The system refused a UDP socket for each worker ({s}). The workers share one instead; the tracker works normally.", .{@errorName(err)});
                     for (sockets.items) |open_socket| open_socket.close(self.io);
                     sockets.clearRetainingCapacity();
                     plan.socket_mode = .shared;
@@ -1565,7 +1569,7 @@ pub const Server = struct {
                 if (applied.receive < self.config.udp.receive_buffer_bytes or
                     applied.send < self.config.udp.send_buffer_bytes)
                     log.warn(
-                        "UDP socket buffers clamped to {d}/{d} bytes (requested {d}/{d}); raise net.core.rmem_max/wmem_max",
+                        "The system limits the UDP buffers to {d} bytes for receiving and {d} for sending; the settings ask for {d} and {d}. A busy tracker can lose requests. On Linux, raise net.core.rmem_max and net.core.wmem_max.",
                         .{ applied.receive, applied.send, self.config.udp.receive_buffer_bytes, self.config.udp.send_buffer_bytes },
                     );
             } else |_| {};
@@ -1622,6 +1626,7 @@ pub const Server = struct {
             return;
         };
         if (datagram.truncated) {
+            _ = counters.refused.getPtr(.malformed).fetchAdd(1, .monotonic);
             _ = counters.errors.fetchAdd(1, .monotonic);
             return;
         }
@@ -1637,12 +1642,16 @@ pub const Server = struct {
         packet: []const u8,
         worker_index: usize,
     ) !void {
+        if (!self.admits(source_socket)) return;
         const source = address_boundary.fromSocket(source_socket);
         const now = nowSeconds(self.io);
-        const source_port = address_boundary.sourcePort(source_socket);
-        const destination = address_boundary.toSocket(source, source_port);
+        // Unchanged: a link-local client needs its interface in the reply.
+        const destination = source_socket;
         var scratch: udp.Scratch = undefined;
-        const request = try udp.parse(packet, &scratch);
+        const request = udp.parse(packet, &scratch) catch |err| {
+            _ = self.metrics.udpWorker(worker_index).refused.getPtr(.malformed).fetchAdd(1, .monotonic);
+            return err;
+        };
         var output: [udp.max_response_datagram]u8 = undefined;
 
         switch (request) {
@@ -1686,14 +1695,12 @@ pub const Server = struct {
                 {
                     self.policy.lockShared();
                     defer self.policy.unlockShared();
-                    const identity = self.udpIdentity(
-                        announce_request.url_data,
-                    ) orelse return self.sendUdpError(
-                        socket,
-                        &destination,
-                        announce_request.header.transaction_id,
-                        "request unavailable",
-                    );
+                    const identity = self.udpIdentity(announce_request.url_data) catch |err| return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, switch (err) {
+                        error.UnknownUser => .unknown_user,
+                        error.InvalidPath => .malformed,
+                        error.NotReady => null,
+                    }, false);
+                    const is_user = !identity.public;
                     const decision = self.policy.decideLocked(
                         if (identity.public) null else identity.private,
                         .{
@@ -1703,12 +1710,7 @@ pub const Server = struct {
                             .stopped = announce_request.event == .stopped,
                         },
                     );
-                    if (!decision.allowed) return self.sendUdpError(
-                        socket,
-                        &destination,
-                        announce_request.header.transaction_id,
-                        "request unavailable",
-                    );
+                    if (!decision.allowed) return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, .banned, is_user);
                     leech_restricted = decision.leech_restricted and
                         announce_request.left != 0 and
                         announce_request.event != .stopped;
@@ -1747,31 +1749,16 @@ pub const Server = struct {
                         const context = self.policy.accountingContextLocked(
                             private_identity,
                             announce_request.info_hash,
-                        ) orelse return self.sendUdpError(
-                            socket,
-                            &destination,
-                            announce_request.header.transaction_id,
-                            "request unavailable",
-                        );
+                        ) orelse return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, .unregistered, is_user);
                         var reservation_optional =
                             (if (announce_request.event == .stopped)
                                 pipeline.reserveCleanup(worker_index)
                             else
                                 pipeline.reserve(worker_index)) catch
-                                return self.sendUdpError(
-                                    socket,
-                                    &destination,
-                                    announce_request.header.transaction_id,
-                                    "request unavailable",
-                                );
+                                return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, .accounting_unavailable, is_user);
                         if (reservation_optional == null and
                             announce_request.event != .stopped)
-                            return self.sendUdpError(
-                                socket,
-                                &destination,
-                                announce_request.header.transaction_id,
-                                "request unavailable",
-                            );
+                            return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, .accounting_unavailable, is_user);
                         var transition: ?store_mod.AnnounceTransition = null;
                         self.store.announceWithTransition(
                             tracker_request,
@@ -1789,13 +1776,7 @@ pub const Server = struct {
                                 ))
                                     reservation.cancel();
                             }
-                            self.recordStoreRejection(err);
-                            return self.sendUdpError(
-                                socket,
-                                &destination,
-                                announce_request.header.transaction_id,
-                                "request unavailable",
-                            );
+                            return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, self.recordStoreRejection(err), is_user);
                         };
                         if (reservation_optional == null and transition != null)
                             _ = pipeline.unpersisted_stops_total.fetchAdd(
@@ -1844,13 +1825,7 @@ pub const Server = struct {
                             tracker_request,
                             &result,
                         ) catch |err| {
-                            self.recordStoreRejection(err);
-                            return self.sendUdpError(
-                                socket,
-                                &destination,
-                                announce_request.header.transaction_id,
-                                "request unavailable",
-                            );
+                            return self.refuseUdp(worker_index, socket, &destination, announce_request.header.transaction_id, self.recordStoreRejection(err), is_user);
                         };
                     }
                 }
@@ -1888,12 +1863,7 @@ pub const Server = struct {
                     defer self.policy.unlockShared();
                     if (!self.policy.decideLocked(null, .{
                         .source = source,
-                    }).allowed) return self.sendUdpError(
-                        socket,
-                        &destination,
-                        scrape_request.header.transaction_id,
-                        "request unavailable",
-                    );
+                    }).allowed) return self.refuseUdp(worker_index, socket, &destination, scrape_request.header.transaction_id, .banned, false);
                     for (
                         scrape_request.hashes,
                         0..,
@@ -1937,17 +1907,32 @@ pub const Server = struct {
         private: ?policy_mod.Policy.TrackerIdentity = null,
     };
 
-    fn udpIdentity(self: *Server, url_data: []const u8) ?UdpIdentity {
+    fn udpIdentity(self: *Server, url_data: []const u8) error{ InvalidPath, UnknownUser, NotReady }!UdpIdentity {
         if (url_data.len == 0 or std.mem.eql(u8, url_data, "/announce"))
             return .{ .public = true };
-        if (!self.config.private.allow_udp_bep41_announce) return null;
-        if (url_data.len != 1 + 64 + "/announce".len or url_data[0] != '/') return null;
-        if (!std.mem.eql(u8, url_data[65..], "/announce")) return null;
-        if (!self.control_ready.load(.acquire)) return null;
-        const identity = self.policy.identifyUdpLocked(
-            url_data[1..65],
-        ) orelse return null;
+        if (!self.config.private.allow_udp_bep41_announce) return error.InvalidPath;
+        const route = passkey.parsePath(url_data) orelse return error.InvalidPath;
+        if (route.action != .announce) return error.InvalidPath;
+        if (!self.control_ready.load(.acquire)) return error.NotReady;
+        const identity = self.policy.identifyUdpLocked(route.key) orelse
+            return error.UnknownUser;
         return .{ .public = false, .private = identity };
+    }
+
+    /// The same as `refuseTracker`, counted by the worker itself.
+    fn refuseUdp(
+        self: *Server,
+        worker_index: usize,
+        socket: udp_io.Sink,
+        destination: *const std.Io.net.IpAddress,
+        transaction_id: u32,
+        refusal: ?Refusal,
+        is_user: bool,
+    ) !void {
+        const reason = refusal orelse
+            return self.sendUdpError(socket, destination, transaction_id, "request unavailable");
+        _ = self.metrics.udpWorker(worker_index).refused.getPtr(reason).fetchAdd(1, .monotonic);
+        return self.sendUdpError(socket, destination, transaction_id, reason.reason(is_user));
     }
 
     fn sendUdpError(
@@ -1962,7 +1947,8 @@ pub const Server = struct {
         try socket.send(self.io, destination, body);
     }
 
-    fn recordStoreRejection(self: *Server, err: store_mod.StoreError) void {
+    /// Counts limits that have their own counter; returns the reason otherwise.
+    fn recordStoreRejection(self: *Server, err: store_mod.StoreError) ?Refusal {
         switch (err) {
             error.CapacityExceeded,
             error.ActivityCapacityExceeded,
@@ -1984,8 +1970,12 @@ pub const Server = struct {
                 if (err == error.PrincipalRateLimit)
                     _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
             },
+            error.SwarmNotFound => return .unregistered,
+            error.AccessDenied => return .not_permitted,
+            error.InvalidPort, error.InvalidCompletion => return .malformed,
             else => {},
         }
+        return null;
     }
 
     fn publishRejectedAccountingEvidence(
@@ -2038,13 +2028,13 @@ pub const Server = struct {
     ) bool {
         switch (contention.note(err)) {
             .started => log.warn(
-                name ++ " postponed: another process or thread holds the database writer; retrying every tick",
+                name ++ " has to wait: something else is writing to the database. It is retried until it succeeds.",
                 .{},
             ),
             .ongoing => {},
             .unrelated => {
                 _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
-                log.err(name ++ " failed: {s}", .{@errorName(err)});
+                log.err(name ++ " failed: {s}. It is retried.", .{@errorName(err)});
                 return false;
             },
         }
@@ -2088,6 +2078,81 @@ pub const Server = struct {
         }
     }
 
+    fn openCertificate(self: *Server, slot: *certificates.Slot, tls_config: config_mod.Tls) !void {
+        var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
+        slot.install(self.io, certificates.open(self.io, self.allocator, tls_config, &error_buffer) catch |err| {
+            log.err("The TLS certificate for {s} cannot be used ({s}: {s}). Check {s} and {s}.", .{
+                slot.name,
+                @errorName(err),
+                std.mem.sliceTo(&error_buffer, 0),
+                tls_config.certificate_chain_file,
+                tls_config.private_key_file,
+            });
+            return err;
+        });
+    }
+
+    /// Picks up renewed certificates, and warns before one expires.
+    fn certificateTask(self: *Server) std.Io.Cancelable!void {
+        _ = self.background_started.fetchAdd(1, .release);
+        var tick: u32 = 0;
+        while (true) : (tick = (tick + 1) % certificate_check_seconds) {
+            const now = realNowSeconds(self.io);
+            const requested = shutdown.takeReload();
+            if (requested) log.info("Checking the TLS certificate files, as SIGHUP asked.", .{});
+            if (self.config.tcpTransport() == .tls)
+                try self.watchCertificate(&self.tracker_certificate, self.config.tracker_tcp.tls.?, requested, tick == 0, now);
+            if (self.config.management.remote_enabled)
+                try self.watchCertificate(&self.management_certificate, self.config.management.tls.?, requested, tick == 0, now);
+            try self.io.sleep(.fromSeconds(1), .awake);
+        }
+    }
+
+    fn watchCertificate(
+        self: *Server,
+        slot: *certificates.Slot,
+        tls_config: config_mod.Tls,
+        requested: bool,
+        due: bool,
+        now: i64,
+    ) std.Io.Cancelable!void {
+        if (requested or (due and tls_config.auto_reload)) {
+            switch (try slot.check(self.io, self.allocator, tls_config, now, requested)) {
+                .installed => {
+                    _ = self.metrics.reload_success.fetchAdd(1, .monotonic);
+                    log.info("The new TLS certificate for {s} is in use.", .{slot.name});
+                },
+                .refused => _ = self.metrics.reload_failure.fetchAdd(1, .monotonic),
+                .unchanged => {},
+            }
+        }
+        if (due) _ = slot.warnExpiry(self.io, now);
+    }
+
+    fn writeTlsStatus(
+        self: *Server,
+        writer: *std.Io.Writer,
+        slot: *certificates.Slot,
+        configured: ?config_mod.Tls,
+    ) !void {
+        const tls_config = configured orelse
+            return writer.writeAll("{\"enabled\":false,\"generation\":0}");
+        try writer.print(
+            "{{\"enabled\":true,\"minimum_version\":\"{s}\",\"generation\":{d}," ++
+                "\"library\":\"{s}\",\"auto_reload\":{},\"certificate_expires_at\":",
+            .{
+                @tagName(tls_config.minimum_version),
+                slot.generation.load(.acquire),
+                tls.version(),
+                tls_config.auto_reload,
+            },
+        );
+        if (slot.lifetime(self.io)) |life|
+            try writer.print("{d}}}", .{life.ends})
+        else
+            try writer.writeAll("null}");
+    }
+
     fn sweepTask(self: *Server) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         var previous_time = nowSeconds(self.io);
@@ -2096,6 +2161,7 @@ pub const Server = struct {
         var contention: WriterContention = .{};
         while (!self.stopping.load(.acquire)) {
             try self.io.sleep(.fromSeconds(1), .awake);
+            if (self.reply_source) |source| source.update(self);
             const now = nowSeconds(self.io);
             const elapsed = @max(now -| previous_time, 1);
             const current_http = self.metrics.http_announces.load(.monotonic);
@@ -2122,13 +2188,13 @@ pub const Server = struct {
                     @as(u64, self.config.tracker.announce_interval_seconds) +
                         self.config.accounting.seed_grace_seconds,
                 ) catch |err| {
-                    _ = self.retryEvaluation(&contention, "bonus accrual evaluation", err);
+                    _ = self.retryEvaluation(&contention, "Updating bonus points", err);
                 };
                 _ = service.evaluateSeedObligations(
                     256,
                     wall_now,
                 ) catch |err| {
-                    _ = self.retryEvaluation(&contention, "seeding obligation evaluation", err);
+                    _ = self.retryEvaluation(&contention, "Checking seeding obligations", err);
                 };
                 const heuristic_generation: ?u64 =
                     if (service.evaluateHeuristicResponses(
@@ -2136,7 +2202,7 @@ pub const Server = struct {
                         256,
                         wall_now,
                     )) |evaluation| evaluation.generation else |err| busy: {
-                        _ = self.retryEvaluation(&contention, "heuristic response evaluation", err);
+                        _ = self.retryEvaluation(&contention, "Checking for suspicious activity", err);
                         break :busy null;
                     };
                 const ratio_generation: ?u64 =
@@ -2144,11 +2210,11 @@ pub const Server = struct {
                         256,
                         wall_now,
                     )) |evaluation| evaluation.generation else |err| busy: {
-                        _ = self.retryEvaluation(&contention, "ratio enforcement evaluation", err);
+                        _ = self.retryEvaluation(&contention, "Checking ratios", err);
                         break :busy null;
                     };
                 if (contention.finish())
-                    log.info("database writer contention cleared; evaluations resumed", .{});
+                    log.info("The database is free again. The waiting checks are done.", .{});
                 if (heuristic_generation != null or
                     ratio_generation != null or
                     !self.control_ready.load(.acquire))
@@ -2161,7 +2227,7 @@ pub const Server = struct {
                             .monotonic,
                         );
                         log.err(
-                            "enforcement generation could not be published: {s}",
+                            "New restrictions were saved but are not in effect yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                             .{@errorName(err)},
                         );
                         continue;
@@ -2178,7 +2244,7 @@ pub const Server = struct {
                     self.ready.store(false, .release);
                     _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
                     log.err(
-                        "expired control generation could not be republished: {s}",
+                        "An expired permission or restriction could not be removed yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                         .{@errorName(err)},
                     );
                     continue;
@@ -2213,13 +2279,12 @@ pub const Server = struct {
     fn remoteManagementHandshakeTask(
         self: *Server,
         management_server: *listener.TcpServer,
-        tls_server: *tls.SharedServer,
         worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         while (!self.stopping.load(.acquire)) {
             if (self.management_handshake_queue.tryTake(self.io, worker_index)) |stream| {
-                if (self.establishManagementTls(stream, tls_server) and
+                if (self.establishManagementTls(stream) and
                     !self.management_connection_queue.put(self.io, stream))
                     self.destroyManagementConnection(stream);
                 continue;
@@ -2300,7 +2365,6 @@ pub const Server = struct {
     fn establishManagementTls(
         self: *Server,
         stream: *transport.Stream,
-        tls_server: *tls.SharedServer,
     ) bool {
         const tls_config = self.config.management.tls.?;
         stream.limitReading(tls_config.handshake_timeout_seconds, &self.management_handshake_queue);
@@ -2315,6 +2379,8 @@ pub const Server = struct {
                 1,
                 .monotonic,
             );
+            const tls_server = self.management_certificate.acquire(self.io) orelse return false;
+            defer tls_server.release();
             stream.enableTls(tls_server) catch {
                 _ = self.metrics.management_tls_handshake_failures.fetchAdd(
                     1,
@@ -2658,7 +2724,7 @@ pub const Server = struct {
                 self.control_ready.store(false, .release);
                 self.ready.store(false, .release);
                 log.err(
-                    "committed management generation could not be published: {s}",
+                    "A change made by an administrator was saved but is not in effect yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                     .{@errorName(err)},
                 );
                 return self.sendManagementError(
@@ -2686,6 +2752,8 @@ pub const Server = struct {
             const IssueBody = struct {
                 user: []const u8,
                 channel: management_service.CredentialChannel,
+                /// One that the user already has, from another tracker.
+                passkey: ?[]const u8 = null,
             };
             const parsed = std.json.parseFromSlice(
                 IssueBody,
@@ -2714,12 +2782,28 @@ pub const Server = struct {
                 request_digest,
                 parsed.value.user,
                 parsed.value.channel,
+                parsed.value.passkey,
                 realNowSeconds(self.io),
             ) catch |err| switch (err) {
                 error.IdempotencyConflict => return self.sendManagementError(
                     stream,
                     "409 Conflict",
                     "idempotency_conflict",
+                ),
+                error.InvalidPasskey => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "invalid_passkey",
+                ),
+                error.GuessablePasskey => return self.sendManagementError(
+                    stream,
+                    "422 Unprocessable Entity",
+                    "guessable_passkey",
+                ),
+                error.PasskeyAlreadyUsed => return self.sendManagementError(
+                    stream,
+                    "409 Conflict",
+                    "passkey_already_used",
                 ),
                 error.UserNotFoundOrDisabled => return self.sendManagementError(
                     stream,
@@ -2742,7 +2826,7 @@ pub const Server = struct {
                 self.control_ready.store(false, .release);
                 self.ready.store(false, .release);
                 log.err(
-                    "committed management generation could not be published: {s}",
+                    "A change made by an administrator was saved but is not in effect yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                     .{@errorName(err)},
                 );
                 return self.sendManagementError(
@@ -3033,7 +3117,7 @@ pub const Server = struct {
                 self.control_ready.store(false, .release);
                 self.ready.store(false, .release);
                 log.err(
-                    "committed management generation could not be published: {s}",
+                    "A change made by an administrator was saved but is not in effect yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                     .{@errorName(err)},
                 );
                 return self.sendManagementError(
@@ -3170,7 +3254,7 @@ pub const Server = struct {
                 self.control_ready.store(false, .release);
                 self.ready.store(false, .release);
                 log.err(
-                    "committed management generation could not be published: {s}",
+                    "A change made by an administrator was saved but is not in effect yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                     .{@errorName(err)},
                 );
                 return self.sendManagementError(
@@ -3233,67 +3317,6 @@ pub const Server = struct {
                     stream,
                     "404 Not Found",
                     "group_not_found",
-                ),
-                else => return self.sendManagementError(
-                    stream,
-                    "503 Service Unavailable",
-                    "mutation_failed",
-                ),
-            };
-            defer response.deinit();
-            return self.publishAndSendMutation(stream, &response);
-        }
-        if (request.method == .post and
-            std.mem.eql(u8, request.path, "/admin/v1/settings"))
-        {
-            const request_id = request.idempotency_key orelse
-                return self.sendManagementError(
-                    stream,
-                    "428 Precondition Required",
-                    "idempotency_key_required",
-                );
-            const Body = struct {
-                key: []const u8,
-                value: []const u8,
-            };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
-            defer parsed.deinit();
-            var request_digest: [32]u8 = undefined;
-            var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            request_hasher.update("POST\x00");
-            request_hasher.update(request.path);
-            request_hasher.update("\x00");
-            request_hasher.update(request.body);
-            request_hasher.final(&request_digest);
-            var response = service.setSetting(
-                principal,
-                request_id,
-                request_digest,
-                parsed.value.key,
-                parsed.value.value,
-                realNowSeconds(self.io),
-            ) catch |err| switch (err) {
-                error.IdempotencyConflict => return self.sendManagementError(
-                    stream,
-                    "409 Conflict",
-                    "idempotency_conflict",
-                ),
-                error.InvalidSetting => return self.sendManagementError(
-                    stream,
-                    "422 Unprocessable Entity",
-                    "invalid_setting",
                 ),
                 else => return self.sendManagementError(
                     stream,
@@ -3856,21 +3879,22 @@ pub const Server = struct {
             return self.sendHttp(stream, "200 OK", "application/json", body);
         }
         if (std.mem.eql(u8, request.path, "/admin/v1/tls-status")) {
-            var body_buffer: [512]u8 = undefined;
-            const body = if (self.config.tracker_tcp.tls) |tls_config|
-                try std.fmt.bufPrint(
-                    &body_buffer,
-                    "{{\"ok\":true,\"tls\":{{\"enabled\":true," ++
-                        "\"minimum_version\":\"{s}\",\"generation\":{d}," ++
-                        "\"library\":\"{s}\"}}}}",
-                    .{
-                        @tagName(tls_config.minimum_version),
-                        self.tls_generation.load(.acquire),
-                        tls.version(),
-                    },
-                )
-            else
-                "{\"ok\":true,\"tls\":{\"enabled\":false,\"generation\":0}}";
+            var body_buffer: [1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&body_buffer);
+            try writer.writeAll("{\"ok\":true,\"tls\":");
+            try self.writeTlsStatus(
+                &writer,
+                &self.tracker_certificate,
+                if (self.config.tcpTransport() == .tls) self.config.tracker_tcp.tls else null,
+            );
+            try writer.writeAll(",\"management_tls\":");
+            try self.writeTlsStatus(
+                &writer,
+                &self.management_certificate,
+                if (self.config.management.remote_enabled) self.config.management.tls else null,
+            );
+            try writer.writeAll("}");
+            const body = writer.buffered();
             return self.sendHttp(
                 stream,
                 "200 OK",
@@ -3959,7 +3983,7 @@ pub const Server = struct {
                 .{ logical_counts.seeds, logical_counts.leechers },
             );
             const build_version = @import("version.zig");
-            var body_buffer: [1536]u8 = undefined;
+            var body_buffer: [1536 + local_network.max_urls_json]u8 = undefined;
             const body = try std.fmt.bufPrint(
                 &body_buffer,
                 "{{\"ok\":true,\"version\":\"{s}\"," ++
@@ -3988,7 +4012,7 @@ pub const Server = struct {
                     "\"last_checkpoint_age_seconds\":{d}," ++
                     "\"evidence_pruned\":{d}," ++
                     "\"evidence_prune_failures\":{d}," ++
-                    "\"last_evidence_prune_age_seconds\":{d}}}}}",
+                    "\"last_evidence_prune_age_seconds\":{d}}}{f}}}",
                 .{
                     @import("version.zig").string,
                     nowSeconds(self.io) -| self.started_at_seconds,
@@ -4095,6 +4119,7 @@ pub const Server = struct {
                                 0,
                             )));
                     } else 0,
+                    local_network.UrlsField{ .manager = self.local_network },
                 },
             );
             return self.sendHttp(
@@ -4299,6 +4324,8 @@ pub const Server = struct {
                     )
                 else
                     0,
+                .tracker_certificate_expires_at = if (self.tracker_certificate.lifetime(self.io)) |life| life.ends else null,
+                .management_certificate_expires_at = if (self.management_certificate.lifetime(self.io)) |life| life.ends else null,
                 .management_workers = if (self.config.management.remote_enabled)
                     self.config.management.workers
                 else
@@ -5971,33 +5998,17 @@ pub const Server = struct {
             .miss => {},
         }
 
-        const certificate_path = try self.allocator.dupeSentinel(
-            u8,
-            tls_config.certificate_chain_file,
-            0,
-        );
-        defer self.allocator.free(certificate_path);
-        const private_key_path = try self.allocator.dupeSentinel(
-            u8,
-            tls_config.private_key_file,
-            0,
-        );
-        defer self.allocator.free(private_key_path);
         var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
-        const candidate = tls.SharedServer.create(
+        const candidate = certificates.open(
+            self.io,
             self.allocator,
-            certificate_path,
-            private_key_path,
-            switch (tls_config.minimum_version) {
-                .tls1_2 => .tls1_2,
-                .tls1_3 => .tls1_3,
-            },
+            tls_config,
             &error_buffer,
         ) catch |err| {
             _ = self.metrics.reload_failure.fetchAdd(1, .monotonic);
             log.err(
-                "TLS reload candidate rejected: {s}: {s}",
-                .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
+                "The new TLS certificate for the tracker was not accepted, so the current one stays in use ({s}: {s}). Check {s} and {s}.",
+                .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0), tls_config.certificate_chain_file, tls_config.private_key_file },
             );
             return self.sendManagementError(
                 stream,
@@ -6006,7 +6017,7 @@ pub const Server = struct {
             );
         };
         var candidate_owned = true;
-        defer if (candidate_owned) candidate.release();
+        defer if (candidate_owned) candidate.server.release();
         var response = service.recordOperationalMutation(
             principal,
             request_id,
@@ -6027,14 +6038,10 @@ pub const Server = struct {
         };
         defer response.deinit();
         if (!response.replayed) {
-            self.tls_gate.lockUncancelable(self.io);
-            const old = self.tls_server;
-            self.tls_server = candidate;
-            _ = self.tls_generation.fetchAdd(1, .acq_rel);
-            self.tls_gate.unlock(self.io);
+            self.tracker_certificate.install(self.io, candidate);
             candidate_owned = false;
-            if (old) |generation| generation.release();
             _ = self.metrics.reload_success.fetchAdd(1, .monotonic);
+            log.info("The new TLS certificate for {s} is in use.", .{self.tracker_certificate.name});
         }
         return self.sendHttp(
             stream,
@@ -6193,7 +6200,7 @@ pub const Server = struct {
             self.control_ready.store(false, .release);
             self.ready.store(false, .release);
             log.err(
-                "committed management generation could not be published: {s}",
+                "A change made by an administrator was saved but is not in effect yet: {s}. ZOpenTracker reports \"not ready\" and tries again.",
                 .{@errorName(err)},
             );
             return self.sendManagementError(

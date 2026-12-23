@@ -7,6 +7,8 @@ pub const Options = struct {
     admin_name: []const u8 = "admin",
     plaintext: bool = false,
     local_only: bool = false,
+    /// Plain HTTP and UDP for the whole local network, found by name.
+    lan: bool = false,
     /// Loopback plaintext tracker on ephemeral ports with no management
     /// listener, for applications that manage the service in-process.
     embedded: bool = false,
@@ -85,7 +87,7 @@ pub fn initialize(
     } else "";
     try cwd.writeFile(io, .{
         .sub_path = output_config,
-        .data = if (options.embedded) embedded_text else if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
+        .data = if (options.embedded) embedded_text else if (options.lan) lan_config else if (options.local_only) local_config else if (options.plaintext) plaintext_config else tls_config,
         .flags = .{ .exclusive = true },
     });
     return .{
@@ -504,9 +506,36 @@ const local_config =
     \\}
 ;
 
+/// `ZOPENTRACKER_SETUP=lan` (docs/local-networks.md). The rate limits count
+/// each IPv6 /64 as one client, and here that is everybody.
+const lan_config =
+    \\{
+    \\  "version": 2,
+    \\  "data": {"database_file": "zopentracker.db"},
+    \\  "network": {"mode": "dual_stack", "bind": "::", "tracker_tcp_port": 6969, "tracker_udp_port": 6969},
+    \\  "tracker": {"auto_register_public": true, "announce_interval_seconds": 300, "peer_timeout_seconds": 900},
+    \\  "tracker_tcp": {"transport": "plaintext"},
+    \\  "local_network": {"enabled": true, "restrict": true, "mdns": true, "mdns_name": "zopentracker", "sites": []},
+    \\  "rate_limits": {"requests_per_second": 2000, "burst": 10000},
+    \\  "private": {"enabled": false},
+    \\  "admin": {"enabled": true, "bind": "::1", "port": 9090},
+    \\  "management": {"remote_enabled": false},
+    \\  "accounting": {"enabled": true, "history_key_file": "accounting-history.key"}
+    \\}
+    \\
+;
+
+test "the LAN configuration is valid" {
+    const config = @import("../config.zig");
+    const parsed = try std.json.parseFromSlice(config.Config, std.testing.allocator, lan_config, .{ .ignore_unknown_fields = false });
+    defer parsed.deinit();
+    try parsed.value.validate();
+    try std.testing.expect(parsed.value.local_network.mdns and parsed.value.local_network.restrict);
+}
+
 /// Create only an entirely new workspace. An incomplete existing workspace
 /// must be recovered by the operator. Never replace it or reissue credentials.
-pub fn ensureLocal(io: std.Io, allocator: std.mem.Allocator) !bool {
+pub fn ensureLocal(io: std.Io, allocator: std.mem.Allocator, lan: bool) !bool {
     const cwd = std.Io.Dir.cwd();
     if (cwd.statFile(io, "tracker-data", .{ .follow_symlinks = false })) |stat| {
         if (stat.kind != .directory) return error.InvalidDataDirectory;
@@ -524,9 +553,19 @@ pub fn ensureLocal(io: std.Io, allocator: std.mem.Allocator) !bool {
     errdefer cwd.deleteTree(io, staging) catch {};
     const seconds = std.Io.Clock.real.now(io).toSeconds();
     if (seconds < 0) return error.InvalidCertificateTime;
-    var result = try initialize(io, allocator, .{ .data_dir = staging, .local_only = true }, seconds);
+    var result = try initialize(io, allocator, .{ .data_dir = staging, .local_only = true, .lan = lan, .plaintext = lan }, seconds);
     defer std.crypto.secureZero(u8, &result.credential.token);
-    const now: u64 = @intCast(seconds);
+    if (!lan) try generateCertificate(io, allocator, @intCast(seconds));
+    try cwd.writeFile(io, .{
+        .sub_path = staging ++ "/initial-admin.token",
+        .data = &result.credential.token,
+        .flags = .{ .exclusive = true, .permissions = privateKeyPermissions() },
+    });
+    try cwd.renamePreserve(staging, cwd, "tracker-data", io);
+    return true;
+}
+
+fn generateCertificate(io: std.Io, allocator: std.mem.Allocator, now: u64) !void {
     const start = try formatCertificateTime(now -| 60);
     const end = try formatCertificateTime(now + 365 * std.time.s_per_day);
     const tls = @import("../tls/mbedtls.zig");
@@ -536,13 +575,6 @@ pub fn ensureLocal(io: std.Io, allocator: std.mem.Allocator) !bool {
     var diagnostic: [tls.error_buffer_length]u8 = @splat(0);
     const pair = try tls.generateSelfSigned(allocator, "localhost", &start, &end, &cert, &key, &diagnostic);
     try writeGeneratedPair(io, staging ++ "/tls/tracker-chain.pem", pair.certificate, staging ++ "/tls/tracker-key.pem", pair.private_key);
-    try cwd.writeFile(io, .{
-        .sub_path = staging ++ "/initial-admin.token",
-        .data = &result.credential.token,
-        .flags = .{ .exclusive = true, .permissions = privateKeyPermissions() },
-    });
-    try cwd.renamePreserve(staging, cwd, "tracker-data", io);
-    return true;
 }
 
 fn createPrivateWindowsDirectory() !void {
