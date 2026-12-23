@@ -321,11 +321,12 @@ fn takePlace(io: std.Io, allocator: std.mem.Allocator, names: Names, expected: S
             try new.setPermissions(io, permissions);
         }
     }
+    // Before the last step, so that nothing is left when it is the last.
     try remove(io, names.lock);
-    try cwd.rename(names.new, cwd, names.database, io);
-    syncFolder(io, names.database);
     remove(io, names.new_lock) catch {};
     remove(io, names.kept_lock) catch {};
+    try cwd.rename(names.new, cwd, names.database, io);
+    syncFolder(io, names.database);
 }
 
 extern fn zot_free_space(folder: [*:0]const if (builtin.os.tag == .windows) u16 else u8, bytes: *u64) c_int;
