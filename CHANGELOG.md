@@ -85,6 +85,12 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Fixed
 
+- A client that cancels a full scrape over HTTP/3 no longer keeps others from
+  getting one.
+- An HTTP/3 request that is refused for its headers is dropped at once, not
+  when its client has finished sending.
+- `http3.idle_timeout_seconds` was ignored. It now closes connections that have
+  had no request for that long.
 - The screen after a start only points to `initial-admin.token` while the token in
   it works.
 - A failed first write while opening the database is reported as an error. Before,
