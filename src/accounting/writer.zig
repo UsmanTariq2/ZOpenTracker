@@ -370,7 +370,7 @@ const UserWriter = struct {
         var totals: model.UserTorrentTotals = stored orelse
             .{ .user_id = user_id, .torrent_id = torrent_id, .last_activity_at = 0 };
         pair.amounts.addTo(&totals);
-        totals.last_activity_at = @max(totals.last_activity_at, pair.last_activity_at);
+        totals.last_activity_at = pair.last_activity_at;
         totals.last_completion = @max(totals.last_completion, pair.last_completion);
         totals.seeding_epoch = pair.seeding_epoch;
         totals.seeding = pair.seeding.items;
@@ -1657,6 +1657,21 @@ test "the time the tracker has run goes on after a start and never back" {
         defer tx.deinit();
         try std.testing.expectEqual(expected, try runningSeconds(&tx));
         try std.testing.expectEqual(expected, (try model.Clients.collect(&tx, .{}))[0].seen_running);
+    }
+}
+
+test "the time of the last activity follows a clock that was set back" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "clock");
+    for ([_]i64{ 4_000_000_000, 1_800_000_000 }, 1..) |wall, number| {
+        var item = fixture(number, number);
+        item.observed_wall_seconds = wall;
+        _ = try applyBatch(store, &.{item}, testing_options, wall);
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(wall, (try model.UserTorrentTotalsTable.get(&tx, .{ 1, 1 })).?.last_activity_at);
     }
 }
 
