@@ -408,7 +408,9 @@ pub const Pipeline = struct {
         const wall = std.Io.Clock.real.now(self.io).toSeconds() - arrival_margin_seconds;
         var received_until: ?i64 = wall;
         const kept = shard.waiting.items.len;
-        if (crowded) {
+        // While the store cannot be read, they wait in the queues. Those become
+        // full, and announces are refused.
+        if (crowded or kept != 0) {
             received_until = null;
         } else for (shard.queues) |*queue| {
             const share = self.options.maximum_batch / shard.queues.len + 1;
@@ -1085,6 +1087,42 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
     pipeline.requestStop();
     try tasks.await(std.testing.io);
     try std.testing.expectEqual(State.failed, pipeline.state());
+}
+
+test "announces wait in the queues while the store cannot be read" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    try seedTestIdentity(&database.store, "Alice", true);
+    var pipeline = try Pipeline.init(std.testing.io, std.testing.allocator, database.path, .{ .queue_capacity = 256, .maximum_batch = 16 });
+    defer pipeline.deinit();
+    const Policy = storage.model.AnomalyPolicies;
+    const policy = policy: {
+        var tx = try pipeline.store.write();
+        defer tx.deinit();
+        const row = (try Policy.get(&tx, .{@as(i64, 1)})).?;
+        try Policy.deleteRow(&tx, row);
+        try tx.commit();
+        break :policy row;
+    };
+    for (0..200) |i| {
+        var place = (try pipeline.reserve(1)).?;
+        var item = fixture(place.observation_id);
+        item.session_sequence = i + 1;
+        place.publish(item);
+    }
+    const shard = &pipeline.shards[0];
+    for (0..50) |_| try std.testing.expectError(error.AnomalyPolicyNotFound, pipeline.reduce(shard, false));
+    try std.testing.expect(shard.waiting.items.len <= 16);
+    try std.testing.expectEqual(200, pipeline.pendingApprox());
+    {
+        var tx = try pipeline.store.write();
+        defer tx.deinit();
+        _ = try Policy.insert(&tx, policy);
+        try tx.commit();
+    }
+    while (pipeline.queues[0].countApprox() + pipeline.queues[1].countApprox() != 0) _ = try pipeline.reduce(shard, false);
+    _ = try pipeline.reduce(shard, true);
+    try std.testing.expectEqual(0, shard.waiting.items.len);
 }
 
 test "bad records at shutdown neither block nor lose the others" {
