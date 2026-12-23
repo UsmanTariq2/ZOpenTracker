@@ -33,7 +33,8 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 - **Breaking:** in `GET /admin/v1/accounting/reconcile`, the fields `ledger_rows`,
   `bonus_source_mismatches` and `completion_rows`, in `bonus-policy` the field
   `accrue_after_ledger_id`, and in the status `reconciliation_rejected`. They
-  described that history.
+  described that history. The metric
+  `zopentracker_accounting_reconciliation_rejected_total` is gone too.
 
 ### Added
 
