@@ -6,7 +6,8 @@
 //! write, as on a site whose announce interval is far longer than the commit
 //! interval. `--merging` waits the usual five seconds instead, in which the same
 //! sessions announce many times. That shows the cost of the code, not the speed
-//! of a real tracker.
+//! of a real tracker. `--rate N` sends N announces a second and commits every five
+//! seconds, as a tracker does.
 const std = @import("std");
 const zt = @import("zopentracker");
 
@@ -50,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
             .queue_capacity = 16_384,
             .maximum_batch = 4096,
             .commit_interval_milliseconds = 5000,
-            .pending_limit = if (options.merging) limit else @min(limit, try countPairs(allocator, options)),
+            .pending_limit = if (options.merging or options.rate != 0) limit else @min(limit, try countPairs(allocator, options)),
             .database_busy_timeout_milliseconds = 100,
             .wal_checkpoint_bytes = 16 * 1024 * 1024,
             .wal_checkpoint_interval_seconds = 60,
@@ -106,11 +107,18 @@ pub fn main(init: std.process.Init) !void {
         if (pipeline.state() != .healthy) return error.AccountingPipelineDegraded;
         try init.io.sleep(.fromMilliseconds(1), .awake);
     }
+    std.debug.print("all sessions exist\n", .{});
     const written_before = writtenBytes(init.io);
     const batches_before = pipeline.batches_total.load(.monotonic);
     const started = std.Io.Clock.awake.now(init.io).nanoseconds;
-    for (preload..preload + options.operations) |operation|
+    for (preload..preload + options.operations, 1..) |operation, number| {
+        if (options.rate != 0) {
+            const due = started + @divFloor(@as(i96, number) * std.time.ns_per_s, @as(i96, options.rate));
+            const early = due - std.Io.Clock.awake.now(init.io).nanoseconds;
+            if (early > std.time.ns_per_ms) try init.io.sleep(.fromNanoseconds(early), .awake);
+        }
         try publish(init.io, &pipeline, options, operation, wall_seconds);
+    }
     const admitted = std.Io.Clock.awake.now(init.io).nanoseconds;
     const memory = residentBytes(init.io);
     pipeline.requestStop();
@@ -148,7 +156,7 @@ pub fn main(init: std.process.Init) !void {
         \\scope: queue, reducer, libmdbx transactions and durable drain; excludes network parsing, TLS, and in-memory swarm lookup
         \\
     , .{
-        if (options.merging) "private tracker, announces of a session share writes" else "private tracker, nothing merges",
+        if (options.rate != 0) "private tracker, steady" else if (options.merging) "private tracker, announces of a session share writes" else "private tracker, nothing merges",
         if (options.bonus) " with bonus" else "",
         options.operations,
         options.sessions,
@@ -254,6 +262,8 @@ const Options = struct {
     /// Turns a bonus policy on and settles the points as well.
     bonus: bool = false,
     merging: bool = false,
+    /// Announces per second. Zero is as fast as possible.
+    rate: usize = 0,
 };
 
 fn parseOptions(args: []const []const u8) !Options {
@@ -275,6 +285,7 @@ fn parseOptions(args: []const []const u8) !Options {
             .{ "--users", "users" },
             .{ "--torrents", "torrents" },
             .{ "--seeder-percent", "seeder_percent" },
+            .{ "--rate", "rate" },
         }) |flag| {
             if (std.mem.eql(u8, args[index], flag[0])) {
                 index += 1;
