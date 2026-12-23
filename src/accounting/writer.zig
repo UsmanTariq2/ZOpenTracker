@@ -178,6 +178,8 @@ pub const Target = struct {
     /// The main file, which has the policies, anomalies and evidence. The same
     /// store unless the site is split.
     main: *storage.Store,
+    /// Which of the files `records` is, on a split site.
+    partition: u8 = 0,
 
     fn split(self: Target) bool {
         return self.records.shared != self.main.shared;
@@ -188,7 +190,11 @@ const number_key = [_]u8{ 0, 0, 'b' };
 
 /// The number of the last batch in the file.
 pub fn lastBatch(tx: *Tx) !u64 {
-    const raw = try tx.getRaw(&number_key) orelse return 0;
+    return readNumber(tx, &number_key);
+}
+
+fn readNumber(tx: *Tx, key: []const u8) !u64 {
+    const raw = try tx.getRaw(key) orelse return 0;
     if (raw.len != 8) return error.CorruptRecord;
     return std.mem.readInt(u64, raw[0..8], .little);
 }
@@ -219,9 +225,16 @@ pub fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Resu
     const result = try writeAll(target, batch, pairs, number, time, false) orelse
         try writeAll(target, batch, pairs, number, time, true) orelse unreachable;
     if (target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0)) {
-        // The accounts are safe already. Evidence may be lost, never credit.
+        // The accounts are safe already. Evidence may be lost, never credit. The
+        // main file has a number for each partition too, so that a batch that is
+        // tried again does not count its anomalies twice.
         var tx = try target.main.write();
         defer tx.deinit();
+        const key = number_key ++ [_]u8{target.partition};
+        if (try readNumber(&tx, &key) >= number) return result;
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, number, .little);
+        try tx.putRaw(&key, &raw);
         var records = try target.records.read();
         defer records.deinit();
         try writeEvidence(target.main, &tx, &records, batch, true);
@@ -1741,6 +1754,49 @@ test "one member with thousands of clients keeps every one, and they count" {
     try std.testing.expectEqual(clients, try model.Clients.count(&tx));
     try std.testing.expectEqual(clients, try model.Snatches.count(&tx));
     try std.testing.expectEqual(clients * (clients - 1) / 2, (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.raw_uploaded);
+}
+
+test "a batch that is tried again is recognised in both files" {
+    var main_fixture = try storage.TestStore.init(std.testing.allocator);
+    defer main_fixture.deinit(std.testing.allocator);
+    var records_fixture = try storage.TestStore.init(std.testing.allocator);
+    defer records_fixture.deinit(std.testing.allocator);
+    const main = &main_fixture.store;
+    const records = &records_fixture.store;
+    try seedIdentity(main, "Alice");
+    const target: Target = .{ .records = records, .main = main, .partition = 1 };
+    var batch: Batch = .{ .allocator = std.testing.allocator };
+    defer batch.deinit();
+    var rejections: Rejections = .{};
+    {
+        var tx = try records.read();
+        defer tx.deinit();
+        var main_tx = try main.read();
+        defer main_tx.deinit();
+        var first = fixture(1, 1);
+        first.client_classification = .warned;
+        const policy = try batch_mod.Policy.load(&main_tx);
+        _ = try reduce(&batch, .{ .records = &tx, .main = &main_tx }, policy, testing_options, first, &rejections);
+        var second = fixture(2, 2);
+        second.uploaded += 50;
+        _ = try reduce(&batch, .{ .records = &tx, .main = &main_tx }, policy, testing_options, second, &rejections);
+    }
+    // As after a commit whose outcome was not known, to one file or both.
+    for (0..3) |_| try std.testing.expectEqual(2, (try write(target, &batch, 1, .{ .now = 1100, .running = 1 })).committed);
+    {
+        var tx = try main.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(1, try anomalyCount(&tx, "client_claim_warning"));
+        var part = try records.read();
+        defer part.deinit();
+        try std.testing.expectEqual(50, (try model.UserTotalsTable.get(&part, .{@as(i64, 1)})).?.raw_uploaded);
+        try std.testing.expectEqual(null, try model.UserTotalsTable.get(&tx, .{@as(i64, 1)}));
+    }
+    // Another partition counts on its own.
+    _ = try write(.{ .records = records, .main = main, .partition = 2 }, &batch, 1, .{ .now = 1100, .running = 1 });
+    var tx = try main.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(2, try anomalyCount(&tx, "client_claim_warning"));
 }
 
 test "evidence that cannot be written is left out" {
