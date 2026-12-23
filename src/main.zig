@@ -4,8 +4,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zt = @import("zopentracker");
 
-/// `std.log` output takes the same form as every other log line.
-pub const std_options: std.Options = .{ .logFn = stdLog };
+pub const std_options: std.Options = .{
+    // `std.log` output takes the same form as every other log line.
+    .logFn = stdLog,
+    // 256 KiB in every thread, which only the crash handler of builds with
+    // safety checks uses.
+    .signal_stack_size = if (std.debug.default_enable_segfault_handler) 1 << 18 else null,
+};
 
 fn stdLog(
     comptime level: std.log.Level,
