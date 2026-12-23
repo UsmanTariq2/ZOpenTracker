@@ -338,6 +338,18 @@ test "HTTP/3 and post-quantum TLS" {
             [_][]const u8{ "-H", large_header, health, "--next", "-sk" } ++ report), health);
         for ([_][]const u8{ "0 404 1\n", "95 000 0\n", "0 404 0\n" }) |line|
             try t.check(std.mem.find(u8, mixed.verbose, line) != null, "no \"{s}\" around oversized header fields: {s}", .{ line, mixed.verbose });
+
+        // The allocator finds the memory of earlier requests again. The one in
+        // std did not on 3 CPUs and more, and took about 14 KiB for each.
+        if ((std.Thread.getCpuCount() catch 1) >= 3) {
+            var memory: [2]u64 = undefined;
+            for (&memory, [_][]const u8{ "?[1-200]", "?[1-1500]" }) |*rss, requests| {
+                const refused = try curl(h, &.{ "--http3-only", "-H", large_header }, h.fmt("{s}{s}", .{ health, requests }));
+                try t.check(refused.code == 95, "oversized header fields: {s}", .{refused.verbose[refused.verbose.len -| 2000..]});
+                rss.* = (try p.memoryKib()).rss;
+            }
+            try t.check(memory[1] <= memory[0] + 8 * 1024, "1500 requests grew memory from {d} to {d} KiB", .{ memory[0], memory[1] });
+        }
         _ = try stopTracker(api, p);
     }
 
