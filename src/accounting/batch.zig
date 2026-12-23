@@ -288,7 +288,7 @@ pub const Batch = struct {
         const pairs = try allocator.alloc(*Pair, self.pairs.count());
         var it = self.pairs.valueIterator();
         for (pairs) |*slot| slot.* = it.next().?.*;
-        std.mem.sort(*Pair, pairs, {}, struct {
+        std.mem.sortUnstable(*Pair, pairs, {}, struct {
             fn lessThan(_: void, a: *Pair, b: *Pair) bool {
                 if (a.key.user_id != b.key.user_id) return a.key.user_id < b.key.user_id;
                 return a.key.torrent_id < b.key.torrent_id;

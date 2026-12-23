@@ -87,7 +87,7 @@ pub fn pruneEvidence(
             try candidates.append(tx.allocator(), row);
         }
     }
-    std.mem.sort(model.Anomaly, candidates.items, {}, struct {
+    std.mem.sortUnstable(model.Anomaly, candidates.items, {}, struct {
         fn lessThan(_: void, a: model.Anomaly, b: model.Anomaly) bool {
             if (a.last_seen_at != b.last_seen_at) return a.last_seen_at < b.last_seen_at;
             return a.id < b.id;

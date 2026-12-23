@@ -423,7 +423,7 @@ pub const Pipeline = struct {
         if (shard.waiting.items.len != 0) {
             const items = shard.waiting.items;
             // Workers can overtake each other on the way here.
-            std.mem.sort(observation.Observation, items, {}, observationLessThan);
+            std.mem.sortUnstable(observation.Observation, items, {}, observationLessThan);
             var records = try shard.store.read();
             defer records.deinit();
             var separate: ?storage.Tx = if (self.shards.len > 1) try self.store.read() else null;

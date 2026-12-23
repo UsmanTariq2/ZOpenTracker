@@ -179,7 +179,7 @@ fn settleUser(
         while (later <= last_period) : (later += 1) {
             for (try Lists.collect(tx, .{ later, user_id })) |list| try others.appendSlice(allocator, list.intervals);
         }
-        std.mem.sort(model.SeedingInterval, others.items, {}, struct {
+        std.mem.sortUnstable(model.SeedingInterval, others.items, {}, struct {
             fn lessThan(_: void, a: model.SeedingInterval, b: model.SeedingInterval) bool {
                 return a.torrent_id < b.torrent_id;
             }
