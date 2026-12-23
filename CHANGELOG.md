@@ -96,7 +96,7 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 - Ratio rules, obligations and points use what is saved. A restriction can come
   later by up to that interval, and points up to about 30 minutes later.
 - Automatic points make one entry per user and day in the bonus history.
-- A client that was away for more than 30 days starts from its new counters. Its
+- A client that was away while the tracker ran for more than 30 days starts from its new counters. Its
   record is kept as long as it has an open or missed obligation.
 - The terminal output is new. The start shows the announce URLs, who can reach
   the tracker, the admin console and, until you delete it, the file with the

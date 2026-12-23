@@ -547,8 +547,8 @@ An error that is in both numbers cannot be found.
   30 minutes later. They are calculated for half hours, so that a late announce
   can still count. The bonus history has one entry per user and day for them.
 
-**What is deleted.** The record of a client goes 30 days after its last announce,
-but never while it has an open or missed obligation. If it returns later, it starts
+**What is deleted.** The record of a client goes when the tracker has run for 30 days
+since its last announce, but never while it has an open or missed obligation. If it returns later, it starts
 from its new counters. This time is fixed. Totals, completions, adjustments and
 held credits are never deleted.
 
