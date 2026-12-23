@@ -98,6 +98,68 @@ fn expectPrivate(h: *Harness, path: []const u8) !void {
     try t.check(mode == 0o600, "{s} has mode {o}", .{ path, mode });
 }
 
+/// The database of a small site that the released 0.3.2 made: users alice, bob
+/// and eve, who is banned, completions by `completed` and `stopped`, seeding,
+/// points and an adjustment.
+fn database032(h: *Harness) ![]const u8 {
+    var packed_bytes: std.Io.Reader = .fixed(@embedFile("database-0.3.2"));
+    var unpacker: std.compress.flate.Decompress = .init(&packed_bytes, .gzip, try h.gpa.alloc(u8, std.compress.flate.max_window_len));
+    return unpacker.reader.allocRemaining(h.gpa, .unlimited);
+}
+
+test "commands: a database of 0.3.2 is converted at the start, and is still there" {
+    const h = try Harness.create("upgrade");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var site = try Site.init(h);
+    const old = try database032(h);
+    try h.writeFile(h.path(Site.database), old);
+
+    // The commands leave it alone.
+    try expect(try command(h, &.{"check"}), 0, &.{ "from an older version", "The new file needs up to", "The tracker can start" });
+    try expect(try command(h, &.{ "backup", "b.db" }), 1, &.{"from an older version"});
+    try expect(try command(h, &.{ "reset-admin", "admin" }), 1, &.{"from an older version"});
+    try t.check(std.mem.eql(u8, old, try h.readFile(h.path(Site.database))), "a command changed the old database", .{});
+
+    const first = try h.spawn("first", &.{h.tracker}, .{ .cwd = h.root });
+    for (0..600) |_| {
+        if (t.contains(first.log(), "ready to accept peers") or first.exited()) break;
+        t.sleepMs(h.io, 50);
+    }
+    try t.expectContains(first.log(), "Converting the database");
+    try t.expectContains(first.log(), "The database was converted in");
+    first.stop(10_000);
+    const kept = h.path(Site.database ++ ".format1");
+    try t.check(std.mem.eql(u8, old, try h.readFile(kept)), "the upgrade changed the old database", .{});
+    for ([_][]const u8{ ".upgrade", ".upgrade-lck", ".format1-lck" }) |suffix|
+        try t.check(!h.exists(h.fmt("{s}{s}", .{ h.path(Site.database), suffix })), "{s} is left", .{suffix});
+
+    // Its administrator, with a new token.
+    try expect(try command(h, &.{ "reset-admin", "admin" }), 0, &.{});
+    site = site.with(try h.readFile(h.path(Site.token_file)));
+    const second = try site.start();
+    try t.expectNotContains(second.log(), "Converting");
+    for ([_][]const u8{
+        "\"raw_uploaded\":970",       "\"raw_downloaded\":1000",
+        "\"credited_uploaded\":1055", "\"charged_downloaded\":1005",
+        "\"seed_seconds\":5",         "\"snatches\":1",
+    }) |text| try t.expectContains(try site.api.get("accounting/users/alice"), text);
+    try t.expectContains(try site.api.get("accounting/users/bob"), "\"credited_uploaded\":600");
+    try t.expectContains(try site.api.get("bonus/users/alice"), "\"current_micropoints\":25");
+    try t.expectContains(try site.api.get("bans"), "\"subject_type\":\"user\",\"subject\":\"3\"");
+    try t.expectContains(try site.api.get("audit"), "\"operation\":\"database.upgrade\"");
+    // 0.3.2 found a difference here: bob's download ended with `stopped`.
+    try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
+    second.stop(10_000);
+
+    // An old file in the way is never replaced.
+    try h.writeFile(h.path(Site.database), old);
+    const refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
+    try t.check(refused.waitFor(20_000) != null, "the tracker started", .{});
+    try t.expectContains(refused.log(), "that file exists already. It is never replaced");
+    try t.check(std.mem.eql(u8, old, try h.readFile(kept)) and std.mem.eql(u8, old, try h.readFile(h.path(Site.database))), "a file was changed", .{});
+}
+
 test "commands: help, version and wrong command lines" {
     const h = try Harness.create("commands");
     defer h.destroy();
