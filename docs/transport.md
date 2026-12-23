@@ -330,7 +330,7 @@ The default build keeps TLS 1.2, for the reasons above.
 | `http3.enabled` | `true` | Run the QUIC listener when the build has `-Dhttp3` and `tracker_tcp.transport` is `tls`. Otherwise it's ignored |
 | `http3.port` | derived | UDP port. If omitted: `tracker_tcp_port` when it differs from `tracker_udp_port`, else `tracker_tcp_port + 1`. QUIC can't share the BEP 15 UDP port, because the protocols can't be demultiplexed reliably |
 | `http3.max_connections` | `64` | 1–256 live QUIC connections per listener |
-| `http3.idle_timeout_seconds` | `30` | 1–600 |
+| `http3.idle_timeout_seconds` | `30` | 1–600. A connection without a request for this long is closed. Silent connections end after 30 seconds in any case, which OpenSSL does not let a server change; longer values only help clients that send keep-alives |
 | `http3.alt_svc_max_age_seconds` | `86400` | `0` stops advertising (h3 is still served for clients that know the port) |
 | `http3.management` | `true` | Also serve remote management over HTTP/3 on UDP `management.port` when `management.remote_enabled` is set. It uses the management certificate |
 

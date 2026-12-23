@@ -48,6 +48,8 @@ pub const Options = struct {
     max_connections: u32,
     /// Connections one network may have at a time.
     max_network_connections: u32 = std.math.maxInt(u32),
+    /// How long a connection may stay without a request. OpenSSL refuses to
+    /// change QUIC's own limit of 30 seconds of silence on the server side.
     idle_timeout_milliseconds: u32 = 30_000,
     max_request_bytes: usize,
 };
@@ -186,6 +188,9 @@ const Connection = struct {
     network: u64,
     /// When the latest request arrived, or the connection itself.
     active_ns: u64,
+    /// When a request was last under way, for the idle timeout. An unfinished
+    /// one does not count for `active_ns`, so it can't hold a place.
+    busy_ns: u64,
     dead: bool = false,
 
     fn find(self: *Connection, id: i64) ?*Stream {
@@ -229,6 +234,18 @@ const Connection = struct {
         ng.nghttp3_conn_del(self.h3);
         c.SSL_free(self.ssl);
         self.engine.allocator.destroy(self);
+    }
+
+    fn idleTooLong(self: *Connection) bool {
+        const now = monotonicNanoseconds();
+        for (self.streams.items) |entry| {
+            // A request, or an answer still on its way.
+            if (!entry.flags.local and isBidi(entry.id)) {
+                self.busy_ns = now;
+                return false;
+            }
+        }
+        return now - self.busy_ns >= @as(u64, self.engine.options.idle_timeout_milliseconds) * std.time.ns_per_ms;
     }
 
     fn beginClose(self: *Connection, code: u64, reason: [*:0]const u8) void {
@@ -708,6 +725,7 @@ fn processConnection(conn: *Connection) void {
             conn.dead = true;
         return;
     }
+    if (conn.idleTooLong()) return conn.beginClose(ng.NGHTTP3_H3_NO_ERROR, "idle");
     if (conn.h3 == null) {
         if (c.SSL_is_init_finished(conn.ssl) != 1) {
             _ = c.SSL_handle_events(conn.ssl);
@@ -923,6 +941,7 @@ const Engine = struct {
                 .ssl = incoming,
                 .network = network,
                 .active_ns = monotonicNanoseconds(),
+                .busy_ns = monotonicNanoseconds(),
             };
             _ = c.SSL_set_blocking_mode(incoming, 0);
             _ = c.SSL_set_default_stream_mode(incoming, c.SSL_DEFAULT_STREAM_MODE_NONE);
@@ -1046,6 +1065,7 @@ const TestConnection = struct {
             .ssl = c.SSL_new(context) orelse return error.OutOfMemory,
             .network = 0,
             .active_ns = 0,
+            .busy_ns = 0,
         };
         // Opening the server's own streams needs QUIC; the rest is ready.
         try std.testing.expect(!startH3(conn));
@@ -1400,4 +1420,22 @@ test "a cancelled answer is dropped at once" {
     t.answer = 1000;
     c.SSL_free(try t.get(1000));
     try std.testing.expectEqual(1, t.server.stats().connections_accepted);
+}
+
+test "a connection without requests is closed after the idle timeout" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try LiveTest.create(300);
+    defer t.destroy();
+    t.answer = 4 * 1024 * 1024;
+    // An answer that is not finished keeps the connection.
+    const stream = try t.get(1);
+    const started = monotonicNanoseconds();
+    while (monotonicNanoseconds() - started < 600 * std.time.ns_per_ms) try t.turn();
+    try std.testing.expectEqual(1, t.server.stats().active_connections);
+    c.SSL_free(stream);
+    for (0..5000) |_| {
+        try t.turn();
+        if (t.server.stats().active_connections == 0) break;
+    } else return error.StillOpen;
+    try std.testing.expect(monotonicNanoseconds() - started >= 300 * std.time.ns_per_ms);
 }
