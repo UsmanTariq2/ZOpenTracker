@@ -99,8 +99,8 @@ pub const Private = struct {
 
 /// How UDP workers share the tracker port (docs/udp-architecture.md).
 pub const UdpSocketMode = enum {
-    /// The measured best: `shared` today (docs/udp-architecture.md,
-    /// `UdpHost.prefer_reuseport`).
+    /// One socket for up to 8 workers, and one for every 4 if there are more
+    /// (Linux; elsewhere always one).
     auto,
     /// One socket and receive queue for all workers (every platform).
     shared,
@@ -536,7 +536,7 @@ test "local network settings are optional, checked and off by default" {
 /// The UDP data path chosen at startup from the configuration, the platform
 /// and the host (docs/udp-architecture.md).
 pub const UdpPlan = struct {
-    socket_mode: UdpSocketMode,
+    sockets: usize,
     io_backend: UdpIoBackend,
     batch_size: u8,
 };
@@ -551,22 +551,18 @@ pub const UdpHost = struct {
     /// Whether `auto` prefers io_uring over recvmmsg/sendmmsg (from the A/B
     /// in docs/udp-architecture.md).
     prefer_uring: bool,
-    /// Whether `auto` prefers per-worker SO_REUSEPORT sockets over one
-    /// shared socket (from the same A/B).
-    prefer_reuseport: bool = true,
 };
 
-/// Resolves every `auto`. `reuseport` is still subject to a successful bind
-/// of the second socket at startup.
+/// Resolves every `auto`. Several sockets are still subject to a successful
+/// bind of the second one at startup.
 pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
     const workers: usize = @max(udp.workers, 1);
-    const socket_mode: UdpSocketMode = switch (udp.socket_mode) {
-        .auto => if (host.prefer_reuseport and host.linux and workers >= 2 and
-            workers <= host.usable_cpus)
-            .reuseport
-        else
-            .shared,
-        else => |mode| mode,
+    const sockets = switch (udp.socket_mode) {
+        // Workers on one socket wait for its locks, but share the work evenly.
+        // Measured in docs/udp-architecture.md.
+        .auto => if (host.linux and workers > 8) (workers + 3) / 4 else 1,
+        .shared => 1,
+        .reuseport => workers,
     };
     const io_backend: UdpIoBackend = switch (udp.io_backend) {
         .auto => if (!host.linux or host.constrained)
@@ -585,33 +581,33 @@ pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
         4
     else
         16;
-    return .{ .socket_mode = socket_mode, .io_backend = io_backend, .batch_size = batch_size };
+    return .{ .sockets = sockets, .io_backend = io_backend, .batch_size = batch_size };
 }
 
 test "UDP plan: automatic choices per platform" {
     const server: UdpHost = .{ .linux = true, .usable_cpus = 16, .constrained = false, .uring_unavailable = null, .prefer_uring = true };
     var udp: Udp = .{ .workers = 8 };
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .reuseport, .io_backend = .uring, .batch_size = 16 }, planUdp(udp, server));
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .uring, .batch_size = 16 }, planUdp(udp, server));
     var blocked = server;
     blocked.uring_unavailable = "seccomp";
     try std.testing.expectEqual(UdpIoBackend.mmsg, planUdp(udp, blocked).io_backend);
-    // More workers than usable CPUs: a descheduled worker's queue would drop.
+    for ([_][2]u16{ .{ 1, 1 }, .{ 8, 1 }, .{ 9, 3 }, .{ 16, 4 }, .{ 132, 33 }, .{ 1024, 256 } }) |case| {
+        const many: Udp = .{ .workers = case[0] };
+        try std.testing.expectEqual(case[1], planUdp(many, server).sockets);
+        try std.testing.expectEqual(1, planUdp(.{ .workers = case[0], .socket_mode = .shared }, server).sockets);
+        try std.testing.expectEqual(case[0], planUdp(.{ .workers = case[0], .socket_mode = .reuseport }, server).sockets);
+    }
     var small = server;
     small.usable_cpus = 2;
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .uring, .batch_size = 4 }, planUdp(udp, small));
-    udp.workers = 1;
-    try std.testing.expectEqual(UdpSocketMode.shared, planUdp(udp, server).socket_mode);
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .uring, .batch_size = 4 }, planUdp(udp, small));
     const embedded: UdpHost = .{ .linux = true, .usable_cpus = 4, .constrained = true, .uring_unavailable = null, .prefer_uring = true };
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, embedded));
-    var measured = server;
-    measured.prefer_reuseport = false;
-    try std.testing.expectEqual(UdpSocketMode.shared, planUdp(udp, measured).socket_mode);
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, embedded));
     const windows: UdpHost = .{ .linux = false, .usable_cpus = 8, .constrained = false, .uring_unavailable = "Linux-only", .prefer_uring = true };
-    udp.workers = 8;
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, windows));
+    udp.workers = 64;
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, windows));
     udp.io_backend = .mmsg;
     udp.receive_batch_size = 8;
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .mmsg, .batch_size = 8 }, planUdp(udp, windows));
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .mmsg, .batch_size = 8 }, planUdp(udp, windows));
 }
 
 /// The most TCP workers, and the most UDP workers.

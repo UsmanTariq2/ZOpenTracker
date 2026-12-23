@@ -403,6 +403,30 @@ test "IPv6-only listener rejects IPv4 and stops through the API" {
     try t.apiShutdown(f.api(), p, 6000);
 }
 
+test "hundreds of workers share the ports" {
+    const h = try Harness.create("many-workers");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const f = try Fixture.init(h, .dual_stack);
+    var config = try h.loadJson(f.config);
+    h.setJson(&config, "network.tcp_workers", 100);
+    h.setJson(&config, "network.max_connections", 1000);
+    h.setJson(&config, "udp.workers", 150);
+    try h.writeJsonValue(f.config, config);
+    const p = try f.start("many-workers");
+    try checkHttpFamily(h, .ip4, f.tracker_port, 0x35);
+    try checkHttpFamily(h, .ip6, f.tracker_port, 0x36);
+    // Many clients, so that many sockets and workers get some of them.
+    for (0..100) |marker| try checkUdpFamily(h, if (marker % 2 == 0) .ip4 else .ip6, f.tracker_port, @intCast(marker));
+    try checkUdpBurst(h, f.tracker_port);
+    const metrics = try f.api().get("metrics");
+    const announces = t.metric(metrics, "zopentracker_udp_announces_total") orelse 0;
+    try t.check(announces == 200, "{d} of 200 UDP announces were counted", .{announces});
+    if (t.is_linux and h.udpOverride(.socket_mode) == null)
+        try t.check(t.contains(p.log(), "BEP 15 (38 sockets, "), "the UDP workers do not have one socket for every four", .{});
+    try t.stopGraceful(f.api(), p);
+}
+
 test "graceful stop and restart on the same ports" {
     const h = try Harness.create("restart");
     defer h.destroy();

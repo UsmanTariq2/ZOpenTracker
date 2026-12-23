@@ -100,11 +100,6 @@ const runtime_cpus = @import("runtime/cpus.zig");
 /// where both work. Set from the A/B in docs/udp-architecture.md: io_uring
 /// was not >= 5% faster at 1, 4 and 8 workers.
 const udp_prefer_uring = false;
-/// Whether `udp.socket_mode = auto` prefers per-worker SO_REUSEPORT
-/// sockets. Set from the same A/B: one shared socket was faster at 4 and 8
-/// workers on loopback, where reuseport's 4-tuple hash left workers up to
-/// 20% apart. Re-measure on NIC hardware with RSS before changing.
-const udp_prefer_reuseport = false;
 
 /// Listeners and the workers that serve their connections.
 const ConnectionGroup = struct {
@@ -151,7 +146,7 @@ pub const Server = struct {
     management_principal_rate_limiter: ?*RateLimiter = null,
     connection_tokens: connection_token.ConnectionTokens,
     metrics: Metrics = .{},
-    udp_plan: config_mod.UdpPlan = .{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 },
+    udp_plan: config_mod.UdpPlan = .{ .sockets = 1, .io_backend = .blocking, .batch_size = 1 },
     background_tasks: std.Io.Group = .init,
     connection_tasks: std.Io.Group = .init,
     full_scrape_tasks: std.Io.Group = .init,
@@ -409,12 +404,12 @@ pub const Server = struct {
             },
         );
         log.record(
-            "UDP tracker ready on [{s}]:{d} using BEP 15 ({s} socket{s}, {s} I/O, batch {d})",
+            "UDP tracker ready on [{s}]:{d} using BEP 15 ({d} socket{s}, {s} I/O, batch {d})",
             .{
                 self.config.network.bind,
                 self.config.trackerUdpPort(),
-                @tagName(self.udp_plan.socket_mode),
-                if (self.udp_plan.socket_mode == .reuseport) " per worker" else "",
+                self.udp_plan.sockets,
+                if (self.udp_plan.sockets == 1) "" else "s",
                 @tagName(self.udp_plan.io_backend),
                 self.udp_plan.batch_size,
             },
@@ -1491,7 +1486,6 @@ pub const Server = struct {
             .constrained = features.embedded or memory_constrained,
             .uring_unavailable = uring_unavailable,
             .prefer_uring = udp_prefer_uring,
-            .prefer_reuseport = udp_prefer_reuseport,
         });
         if (self.config.udp.io_backend == .auto and plan.io_backend != .uring and
             udp_prefer_uring and is_linux and uring_unavailable != null)
@@ -1522,40 +1516,38 @@ pub const Server = struct {
         return bound.socket;
     }
 
-    /// One shared socket, or one SO_REUSEPORT socket per worker. An `auto`
-    /// reuseport group that cannot be formed (sandbox) falls back to shared.
+    /// With `auto`, a group of SO_REUSEPORT sockets that cannot be formed
+    /// (sandbox) falls back to one socket.
     fn bindUdpSockets(
         self: *Server,
         address: std.Io.net.IpAddress,
         ipv6_only: bool,
     ) ![]listener.UdpSocket {
         const plan = &self.udp_plan;
-        const workers: usize = @max(self.config.udp.workers, 1);
         var sockets: std.ArrayList(listener.UdpSocket) = .empty;
         errdefer {
             for (sockets.items) |socket| socket.close(self.io);
             sockets.deinit(self.allocator);
         }
-        if (plan.socket_mode == .reuseport and listener.udp_reuse_port_supported) {
-            try sockets.ensureTotalCapacity(self.allocator, workers);
-            for (0..workers) |index| {
+        if (plan.sockets > 1 and listener.udp_reuse_port_supported) {
+            try sockets.ensureTotalCapacity(self.allocator, plan.sockets);
+            for (0..plan.sockets) |index| {
                 const bound = if (index == 0)
                     self.bindFirstUdpSocket(address, ipv6_only, true)
                 else
                     listener.bindUdpReusePort(self.io, address, ipv6_only);
                 const socket = bound catch |err| {
                     if (self.config.udp.socket_mode == .reuseport or sockets.items.len == 0) return err;
-                    log.warn("The system refused a UDP socket for each worker ({s}). The workers share one instead; the tracker works normally.", .{@errorName(err)});
+                    log.warn("The system refused more than one UDP socket ({s}). The workers share one; the tracker works normally.", .{@errorName(err)});
                     for (sockets.items) |open_socket| open_socket.close(self.io);
                     sockets.clearRetainingCapacity();
-                    plan.socket_mode = .shared;
                     break;
                 };
                 sockets.appendAssumeCapacity(socket);
             }
         }
         if (sockets.items.len == 0) {
-            plan.socket_mode = .shared;
+            plan.sockets = 1;
             try sockets.append(self.allocator, try self.bindFirstUdpSocket(address, ipv6_only, false));
         }
         for (sockets.items, 0..) |*socket, index| {
