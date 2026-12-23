@@ -704,7 +704,9 @@ pub const Server = struct {
     fn connectionLimit(self: *const Server) usize {
         const wanted = self.config.network.max_connections;
         if (comptime std.posix.rlimit_resource == void) return wanted;
-        const files = (std.posix.getrlimit(.NOFILE) catch return wanted).cur;
+        var files = (std.posix.getrlimit(.NOFILE) catch return wanted).cur;
+        // The limit can be higher on macOS, but its poll takes no more.
+        if (comptime @import("builtin").os.tag.isDarwin()) files = @min(files, std.c.OPEN_MAX);
         const reserved = 128 + 2 * connections.Listener.leaving_limit + self.config.udp.workers +
             self.config.management.max_connections + self.config.reachability.workers;
         const available = @max(16, (std.math.cast(usize, files) orelse return wanted) -| reserved);

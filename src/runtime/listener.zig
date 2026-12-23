@@ -26,6 +26,7 @@ const WinSock = struct {
     const msg_peek = 2;
     const fionbio: c_long = @bitCast(@as(c_ulong, 0x8004667e));
     const wsae_would_block = 10035;
+    const wsae_connection_reset = 10054;
     const wsae_timed_out = 10060;
 
     const WsaPollFd = extern struct {
@@ -149,6 +150,11 @@ const WinSock = struct {
         count: u32,
         timeout_milliseconds: c_int,
     ) callconv(.winapi) c_int;
+
+    fn setNonblocking(socket: Socket) !void {
+        var enabled: c_ulong = 1;
+        if (ioctlsocket(socket, fionbio, &enabled) == socket_error) return error.WinSockIoctlFailed;
+    }
 
     fn initialize() !void {
         var data: [512]u8 align(@alignOf(usize)) = undefined;
@@ -501,6 +507,17 @@ pub const TcpStream = struct {
     }
 };
 
+/// `-Dpoll` tests on Linux what macOS has to use.
+const have_accept4 = builtin.os.tag == .linux and !@import("transport_options").poll;
+
+fn setFlag(fd: std.posix.fd_t, command: c_int, value: usize) !void {
+    if (std.posix.errno(std.posix.system.fcntl(fd, command, value)) != .SUCCESS) return error.SocketFlagsFailed;
+}
+
+fn setNonblocking(fd: std.posix.fd_t) !void {
+    return setFlag(fd, std.posix.F.SETFL, @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+}
+
 pub const TcpServer = struct {
     handle: union(enum) {
         standard: std.Io.net.Server,
@@ -510,53 +527,52 @@ pub const TcpServer = struct {
     /// The next connection, or `error.WouldBlock`.
     pub fn accept(self: *TcpServer, io: std.Io) !TcpStream {
         var stream: TcpStream = switch (self.handle) {
-            .standard => |*server| blk: {
-                if (comptime builtin.os.tag == .linux) {
-                    var source: std.posix.sockaddr.in6 = undefined;
-                    var length: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
-                    const result = std.os.linux.accept4(
-                        server.socket.handle,
-                        @ptrCast(&source),
-                        &length,
-                        std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
-                    );
-                    switch (std.os.linux.errno(result)) {
-                        .SUCCESS => {},
-                        // The client has left already.
-                        .INTR, .AGAIN, .CONNABORTED, .PROTO => return error.WouldBlock,
-                        .MFILE => return error.ProcessFdQuotaExceeded,
-                        .NFILE => return error.SystemFdQuotaExceeded,
-                        .NOBUFS, .NOMEM => return error.SystemResources,
-                        else => return error.AcceptFailed,
-                    }
-                    const address: std.Io.net.IpAddress = .{ .ip6 = .{
-                        .port = std.mem.bigToNative(u16, source.port),
-                        .bytes = source.addr,
-                        .flow = source.flowinfo,
-                        .interface = .{ .index = source.scope_id },
-                    } };
-                    break :blk .{
-                        .source_address = address,
-                        .handle = .{ .standard = .{ .socket = .{ .handle = @intCast(result), .address = address } } },
-                    };
+            .standard => |server| blk: {
+                var source: std.posix.sockaddr.in6 = undefined;
+                var length: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
+                const listening = server.socket.handle;
+                const result = if (comptime have_accept4)
+                    std.posix.system.accept4(listening, @ptrCast(&source), &length, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC)
+                else
+                    std.posix.system.accept(listening, @ptrCast(&source), &length);
+                switch (std.posix.errno(result)) {
+                    .SUCCESS => {},
+                    // The client has left already.
+                    .INTR, .AGAIN, .CONNABORTED, .PROTO => return error.WouldBlock,
+                    .MFILE => return error.ProcessFdQuotaExceeded,
+                    .NFILE => return error.SystemFdQuotaExceeded,
+                    .NOBUFS, .NOMEM => return error.SystemResources,
+                    else => return error.AcceptFailed,
                 }
-                if (!try waitReady(self.raw(), .read, 0)) return error.WouldBlock;
-                const accepted = try server.accept(io);
+                const fd: std.posix.fd_t = @intCast(result);
+                if (comptime !have_accept4) {
+                    errdefer _ = std.posix.system.close(fd);
+                    try setFlag(fd, std.posix.F.SETFD, std.posix.FD_CLOEXEC);
+                    // macOS ignores MSG_DONTWAIT when sending.
+                    try setNonblocking(fd);
+                }
+                const address: std.Io.net.IpAddress = .{ .ip6 = .{
+                    .port = std.mem.bigToNative(u16, source.port),
+                    .bytes = source.addr,
+                    .flow = source.flowinfo,
+                    .interface = .{ .index = source.scope_id },
+                } };
                 break :blk .{
-                    .source_address = accepted.socket.address,
-                    .handle = .{ .standard = accepted },
+                    .source_address = address,
+                    .handle = .{ .standard = .{ .socket = .{ .handle = fd, .address = address } } },
                 };
             },
             .windows => |listening| if (comptime native_windows) blk: {
-                if (!try waitReady(self.raw(), .read, 0)) return error.WouldBlock;
                 var source: WinSock.Address6 = undefined;
                 var source_len: c_int = @sizeOf(WinSock.Address6);
                 const accepted = WinSock.accept(listening, &source, &source_len);
-                if (accepted == WinSock.invalid_socket) return error.WinSockAcceptFailed;
+                if (accepted == WinSock.invalid_socket) return switch (WinSock.WSAGetLastError()) {
+                    // The client has left already.
+                    WinSock.wsae_would_block, WinSock.wsae_connection_reset => error.WouldBlock,
+                    else => error.WinSockAcceptFailed,
+                };
                 errdefer _ = WinSock.closesocket(accepted);
-                var enabled: c_ulong = 1;
-                if (WinSock.ioctlsocket(accepted, WinSock.fionbio, &enabled) == WinSock.socket_error)
-                    return error.WinSockIoctlFailed;
+                try WinSock.setNonblocking(accepted);
                 break :blk .{
                     .source_address = WinSock.toIpAddress(source),
                     .handle = .{ .windows = accepted },
@@ -1305,6 +1321,8 @@ pub fn listenTcp(
         errdefer _ = WinSock.closesocket(socket);
         if (WinSock.listen(socket, @intCast(backlog)) == WinSock.socket_error)
             return error.WinSockListenFailed;
+        // Or `accept` waits if the client has left in the meantime.
+        try WinSock.setNonblocking(socket);
         return .{ .handle = .{ .windows = socket } };
     } else {
         const socket = if (comptime builtin.os.tag == .linux)
@@ -1322,6 +1340,7 @@ pub fn listenTcp(
                 .protocol = .tcp,
             });
         errdefer socket.close(io);
+        if (comptime builtin.os.tag != .linux) try setNonblocking(socket.handle);
         while (true) switch (std.posix.errno(std.posix.system.listen(socket.handle, backlog))) {
             .SUCCESS => break,
             .INTR => continue,
@@ -1364,6 +1383,24 @@ test "UDP port cannot be shared: no SO_REUSEADDR on datagram sockets" {
         const entry = try ports.getOrPut(std.testing.allocator, try boundPort(sockets[bound].raw()));
         try std.testing.expect(!entry.found_existing);
     }
+}
+
+test "accepting and reading never wait" {
+    const io = std.testing.io;
+    var server = try listenTcp(io, .{ .ip6 = .loopback(0) }, true, 8);
+    defer server.deinit(io);
+    try std.testing.expectError(error.WouldBlock, server.accept(io));
+    const target: std.Io.net.IpAddress = .{ .ip6 = .loopback(try boundPort(server.raw())) };
+    const client = try target.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const accepted = while (true) {
+        break server.accept(io) catch |err| if (err == error.WouldBlock) continue else return err;
+    };
+    defer accepted.close(io);
+    var buffer: [64 * 1024]u8 = @splat(0);
+    try std.testing.expectError(error.WouldBlock, accepted.read(&buffer));
+    // The client reads nothing, so the socket fills up.
+    while (accepted.write(&buffer)) |_| {} else |err| try std.testing.expectEqual(error.WouldBlock, err);
 }
 
 test "Linux UdpSocket.receiveTimeout honours its argument" {
