@@ -924,13 +924,21 @@ the CPU affinity and the cgroup quota leave. TCP and UDP get this many each:
 You can set up to 1,024 of each. The TCP workers cannot be more than
 `network.max_connections`.
 
-Measured on a machine with 8 cores and 16 threads:
+Measured with the standard Linux build on a machine with 8 cores and 16 threads:
 
-- 8 + 8 workers need 2 MB of memory of their own, 512 + 512 need 19 MB and
-  1,024 + 1,024 need 36 MB. The largest number was ready in 0.02 seconds, used
-  6 percent of one CPU while idle and stopped in 0.12 seconds. With private
-  tracking, each worker that handles private announces needs up to 0.8 MB more
-  (`accounting.queue_capacity`).
+- Memory of the tracker itself after the start, without any peers:
+
+  | TCP + UDP workers | `accounting.enabled` is `true` (default) | `false` |
+  |---|---:|---:|
+  | 8 + 8 | 16 MB | 3 MB |
+  | 512 + 512 | 805 MB | 35 MB |
+  | 1,024 + 1,024 | 1,606 MB | 68 MB |
+
+  Accounting has a queue of 0.8 MB for each worker. A smaller
+  `accounting.queue_capacity` makes it smaller.
+- 1,024 + 1,024 workers started 120 times without an error: in 0.3 seconds, or up
+  to 4.3 seconds while other programs kept all CPUs busy. Idle, they used 6 percent
+  of one CPU.
 - The lock for the access rules, which every announce takes, gets faster with
   more threads, up to all 16.
 - More workers than CPUs cost speed. With 1,024 UDP workers on 8 busy CPUs,

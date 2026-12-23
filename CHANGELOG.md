@@ -78,8 +78,7 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
   four CPUs. Above 8 UDP workers, Linux uses one socket for every four, so run
   such a tracker under a user of its own. See
   [large machines](docs/administrator-guide.md#large-machines).
-- The tracker needs less memory for each worker: with 8 + 8 workers 2 MB of its own
-  instead of 10 MB.
+- The tracker needs less memory for each worker.
 - The tracker raises its own limit on open files as far as the system allows,
   and warns if `network.max_connections` does not fit. The embedded library
   leaves the limit of its program alone.
