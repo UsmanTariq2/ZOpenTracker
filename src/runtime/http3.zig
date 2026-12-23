@@ -413,9 +413,8 @@ fn readResponseBody(
 // --------------------------------------------------- HTTP/1.1 <-> HTTP/3
 
 fn buildHttp11Request(allocator: std.mem.Allocator, request: *const Request) ?[]u8 {
-    var message: std.ArrayList(u8) = .empty;
-    errdefer message.deinit(allocator);
-    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &message);
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
     const out = &writer.writer;
     out.print("{s} {s} HTTP/1.1\r\n", .{ request.methodName(), request.path.items }) catch return null;
     if (request.has_authority)
@@ -425,8 +424,7 @@ fn buildHttp11Request(allocator: std.mem.Allocator, request: *const Request) ?[]
         out.print("Content-Length: {d}\r\n", .{request.body.items.len}) catch return null;
     out.writeAll("\r\n") catch return null;
     out.writeAll(request.body.items) catch return null;
-    message = writer.toArrayList();
-    return message.toOwnedSlice(allocator) catch null;
+    return writer.toOwnedSlice() catch null;
 }
 
 fn droppedResponseField(name: []const u8) bool {
@@ -1175,4 +1173,26 @@ test "closing a connection frees the responses its client has not taken" {
     for (t.conn.streams.items) |*entry| t.conn.freeStream(entry);
     t.conn.streams.clearRetainingCapacity();
     try std.testing.expectEqual(0, t.engine.buffered_bytes);
+}
+
+test "running out of memory while building a request frees what was built" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var request: Request = .{};
+    defer request.deinit(allocator);
+    request.method[0..3].* = "GET".*;
+    request.method_len = 3;
+    try request.path.appendSlice(allocator, "/");
+    try request.head.appendNTimes(allocator, 'h', 2000);
+    try request.body.appendNTimes(allocator, 'b', 8000);
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        // No growing in place, so that each step is an allocation.
+        var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = index, .resize_fail_index = 0 });
+        const message = buildHttp11Request(failing.allocator(), &request) orelse continue;
+        defer failing.allocator().free(message);
+        try std.testing.expect(std.mem.endsWith(u8, message, request.body.items));
+        break;
+    }
+    try std.testing.expect(index > 1);
 }
