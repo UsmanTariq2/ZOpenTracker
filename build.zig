@@ -503,6 +503,7 @@ fn addStorage(
         .file = b.path(mdbx_path ++ "/mdbx.c"),
         .flags = flags,
     });
+    module.addCSourceFile(.{ .file = b.path("src/storage/c/free_space.c"), .flags = &.{"-std=gnu11"} });
     if (target.result.os.tag == .windows) {
         module.linkSystemLibrary("ntdll", .{});
         module.linkSystemLibrary("advapi32", .{});
