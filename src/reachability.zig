@@ -212,7 +212,7 @@ pub const Manager = struct {
         max_prefixes: usize,
         prefix_interval_seconds: u32,
     ) !Manager {
-        if (announce_workers == 0 or announce_workers > 128 or
+        if (announce_workers == 0 or announce_workers > 2 * 1024 + 1 or
             probe_workers == 0 or probe_workers > 16 or
             probe_workers > announce_workers)
             return error.InvalidWorkerCount;

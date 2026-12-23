@@ -160,7 +160,7 @@ pub const Pipeline = struct {
         worker_count: usize,
         options: Options,
     ) !Pipeline {
-        if (worker_count == 0 or worker_count > 128)
+        if (worker_count == 0 or worker_count > 2 * 1024 + 1) // TCP, UDP and HTTP/3
             return error.InvalidAccountingWorkerCount;
         if (options.maximum_batch == 0 or
             options.maximum_batch > writer.max_batch_observations or
@@ -731,15 +731,22 @@ test "pipeline allocates one bounded producer queue per worker" {
     );
     initialized.close();
 
+    try std.testing.expectError(error.InvalidAccountingWorkerCount, Pipeline.init(
+        std.testing.io,
+        std.testing.allocator,
+        database_path,
+        2050,
+        .{ .queue_capacity = 64 },
+    ));
     var pipeline = try Pipeline.init(
         std.testing.io,
         std.testing.allocator,
         database_path,
-        3,
+        2049,
         .{ .queue_capacity = 64 },
     );
     defer pipeline.deinit();
-    try std.testing.expectEqual(@as(usize, 3), pipeline.queues.len);
+    try std.testing.expectEqual(@as(usize, 2049), pipeline.queues.len);
     try std.testing.expectEqual(State.healthy, pipeline.state());
     var reservation = (try pipeline.reserve(2)).?;
     try std.testing.expectEqual(@as(usize, 0), pipeline.pendingApprox());
