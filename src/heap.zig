@@ -418,6 +418,41 @@ test "memory held stays within the most that was in use" {
     try std.testing.expect(heap.slabs.load(.monotonic) <= threads.len * Worker.kept * 1024 / slab_len + 1);
 }
 
+test "free blocks of a busy slot are waited for" {
+    const Worker = struct {
+        fn run(a: Allocator, got: *?[]u8) void {
+            thread_slot = 0;
+            got.* = a.alloc(u8, 1024) catch null;
+        }
+    };
+    var heap: Heap = .{ .slot_count = .init(2) };
+    const a: Allocator = .{ .ptr = &heap, .vtable = &vtable };
+    defer thread_slot = null;
+    thread_slot = 1;
+    const block = try a.alloc(u8, 1024);
+    // First slot 1 has the rest of a new slab, then only freed blocks.
+    var others: [63][]u8 = undefined;
+    for (0..2) |round| {
+        if (round == 1) {
+            for (&others) |*other| other.* = try a.alloc(u8, 1024);
+            thread_slot = 1;
+            for (others) |other| a.free(other);
+        }
+        try std.testing.expect(heap.slots[1].mutex.tryLock());
+        var got: ?[]u8 = null;
+        const thread = std.Thread.spawn(.{}, Worker.run, .{ a, &got }) catch |err| {
+            heap.slots[1].unlock();
+            return err;
+        };
+        while (heap.grow_mutex.state.load(.monotonic) == .unlocked) try std.Thread.yield();
+        heap.slots[1].unlock();
+        thread.join();
+        a.free(got.?);
+        try std.testing.expectEqual(1, heap.slabs.load(.monotonic));
+    }
+    a.free(block);
+}
+
 test "1024 threads can allocate at once" {
     const Worker = struct {
         fn run(a: Allocator, gate: *std.atomic.Value(u32), failed: *std.atomic.Value(bool)) void {
