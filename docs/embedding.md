@@ -70,6 +70,9 @@ Contract:
 - `Host.run` loads and validates the configuration, opens the store and
   serves until `stop` or an authenticated `POST shutdown`. It installs no
   signal handlers. Run it on a host-owned thread or `io.concurrent` task.
+- The allocator given to `run` holds the configuration only. The service
+  itself uses `std.heap.smp_allocator`, also behind the C ABI. The allocator of
+  the standalone program ([src/heap.zig](../src/heap.zig)) is not used in a host.
 - `Host.manage` runs one request through the same authenticated dispatcher
   as the network listeners: bearer token, idempotency, validation, audit and
   publication are identical, only the socket is missing. Any thread may call
