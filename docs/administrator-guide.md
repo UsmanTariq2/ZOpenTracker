@@ -127,7 +127,8 @@ with TLS, or up to 60 KB during the handshake.
 
 On Linux, the number of waiting connections has no effect on speed. Windows and
 macOS look at all of them for each event, so there the tracker gets slower with
-many thousands of slow connections.
+many thousands of slow connections. On macOS, no more than about 10,000 are
+possible.
 
 Explicit TCP worker counts may be 1–1024 and cannot exceed connection capacity.
 The header, write, and TLS handshake timeouts must fit inside the shutdown
