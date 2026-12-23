@@ -34,8 +34,8 @@ declare -A vendored=(
   [vendor/libmdbx-0.14.4/COPYRIGHT]=licenses/libmdbx/COPYRIGHT
   [vendor/mbedtls-4.3.0/LICENSE]=licenses/mbedtls/LICENSE
   [vendor/mbedtls-4.3.0/tf-psa-crypto/LICENSE]=licenses/tf-psa-crypto/LICENSE
-  [vendor/nghttp3-1.19.0/COPYING]=licenses/nghttp3/COPYING
-  [vendor/nghttp3-1.19.0/lib/sfparse/COPYING]=licenses/nghttp3/sfparse-COPYING
+  [vendor/nghttp3-1.20.0/COPYING]=licenses/nghttp3/COPYING
+  [vendor/nghttp3-1.20.0/lib/sfparse/COPYING]=licenses/nghttp3/sfparse-COPYING
 )
 
 # Where links to files outside the archive lead: the release's tag, or the

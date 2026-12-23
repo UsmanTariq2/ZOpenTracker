@@ -86,7 +86,7 @@ HTTP/3 framing or QPACK is implemented here:
 
 * **QUIC** (handshake, loss recovery, congestion control, flow control,
   Retry address validation, stream state): OpenSSL 4.0's server QUIC stack.
-* **HTTP/3 framing and QPACK**: vendored nghttp3 1.19.0, the same library
+* **HTTP/3 framing and QPACK**: vendored nghttp3 1.20.0, the same library
   that curl and ngtcp2 deployments use.
 * **TLS**: OpenSSL (TCP and QUIC) or vendored Mbed TLS (TCP, static builds).
 
@@ -488,7 +488,7 @@ link time.
 | `-Dtarget=x86_64-windows` (cross default) | Mbed TLS | no | 2,240,000 | none |
 | the three cross rows with `-Dtls12=false` | Mbed TLS, TLS 1.3 only | no | 1,823,272 / 1,713,200 / 2,224,128 | none |
 
-* HTTP/3 (vendored nghttp3 1.19.0 plus the Zig glue) costs
+* HTTP/3 (vendored nghttp3 1.20.0 plus the Zig glue) costs
   **+115,104 bytes (about 112 KiB)**.
 * The system OpenSSL is 203,704 bytes smaller than static Mbed TLS on the
   same native target. The trade-off is a runtime dependency on OpenSSL 4.0

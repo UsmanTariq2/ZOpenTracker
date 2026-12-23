@@ -2,6 +2,7 @@
  * nghttp3
  *
  * Copyright (c) 2019 nghttp3 contributors
+ * Copyright (c) 2016 ngtcp2 contributors
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -22,43 +23,24 @@
  * OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
-#ifndef NGHTTP3_TNODE_H
-#define NGHTTP3_TNODE_H
+#ifndef NGHTTP3_VERSION_H
+#define NGHTTP3_VERSION_H
 
-#ifdef HAVE_CONFIG_H
-#  include <config.h>
-#endif /* defined(HAVE_CONFIG_H) */
-
-#include <nghttp3/nghttp3.h>
-
-#include "nghttp3_pq.h"
-
-#define NGHTTP3_TNODE_MAX_CYCLE_GAP (1ULL << 24)
-
-typedef struct nghttp3_tnode {
-  nghttp3_pq_entry pe;
-  int64_t id;
-  uint64_t cycle;
-  nghttp3_pri pri;
-} nghttp3_tnode;
-
-void nghttp3_tnode_init(nghttp3_tnode *tnode, int64_t id);
-
-void nghttp3_tnode_free(nghttp3_tnode *tnode);
-
-void nghttp3_tnode_unschedule(nghttp3_tnode *tnode, nghttp3_pq *pq);
-
-/*
- * nghttp3_tnode_schedule schedules |tnode| using |nwrite| as penalty.
- * If |tnode| has already been scheduled, it is rescheduled by the
- * amount of |nwrite|.
+/**
+ * @macro
+ *
+ * Version number of the nghttp3 library release.
  */
-int nghttp3_tnode_schedule(nghttp3_tnode *tnode, nghttp3_pq *pq,
-                           uint64_t nwrite);
+#define NGHTTP3_VERSION "1.20.0"
 
-/*
- * nghttp3_tnode_is_scheduled returns nonzero if |tnode| is scheduled.
+/**
+ * @macro
+ *
+ * Numerical representation of the version number of the nghttp3
+ * library release. This is a 24 bit number with 8 bits for major
+ * number, 8 bits for minor and 8 bits for patch. Version 1.2.3
+ * becomes 0x010203.
  */
-int nghttp3_tnode_is_scheduled(const nghttp3_tnode *tnode);
+#define NGHTTP3_VERSION_NUM 0x011400
 
-#endif /* !defined(NGHTTP3_TNODE_H) */
+#endif /* !defined(NGHTTP3_VERSION_H) */

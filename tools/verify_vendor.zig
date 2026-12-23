@@ -43,9 +43,9 @@ const packages = [_]Package{
         .included = mbedtlsSource,
     },
     .{
-        .name = "nghttp3-1.19.0",
-        .archive = "nghttp3-1.19.0.tar.xz",
-        .sha256 = "228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155",
+        .name = "nghttp3-1.20.0",
+        .archive = "nghttp3-1.20.0.tar.xz",
+        .sha256 = "f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864",
         .format = .xz,
         .included = nghttp3Source,
     },
