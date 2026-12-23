@@ -7,9 +7,12 @@ const zt = @import("zopentracker");
 pub const std_options: std.Options = .{
     // `std.log` output takes the same form as every other log line.
     .logFn = stdLog,
-    // 256 KiB in every thread, which only the crash handler of builds with
-    // safety checks uses.
-    .signal_stack_size = if (std.debug.default_enable_segfault_handler) 1 << 18 else null,
+    // Every thread has this for a crash after a stack overflow, in builds with
+    // safety checks. A stripped build prints one line then and needs no more; a
+    // stack trace needs far more.
+    .signal_stack_size = if (!std.debug.default_enable_segfault_handler)
+        null
+    else if (builtin.strip_debug_info) 16 * 1024 else 256 * 1024,
 };
 
 fn stdLog(
