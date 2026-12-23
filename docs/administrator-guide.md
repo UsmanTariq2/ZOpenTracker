@@ -915,6 +915,16 @@ Planning figures (the first is measured, the others are calculated):
 - **Memory:** 327 bytes of resident memory per peer, with 1 million peers in
   100,000 swarms ([result](../bench/results/2026-12-15-memory-per-peer.md)).
   The default `max_peers` of 20,000,000 therefore needs an estimated 6.5 GB.
+- **Memory of a private tracker:** 0.5 GB plus 1.25 GB for each million sessions.
+  A session is one client on one torrent. Of each 1.25 GB, about 0.35 GB is the peers and
+  0.9 GB the database file, which is fastest when it fits in memory.
+  - It also works with less: 2 million sessions kept up with 600 MB for the
+    database part alone, but commits then took about 2 seconds instead of half a
+    second ([test](storage.md#measurements)).
+  - Below 0.5 GB plus 0.5 GB for each million the system may kill the tracker. A
+    container limit counts too.
+  - The tests ran for 40 seconds on a new database. The file grows with completed
+    downloads, so watch its size. More than 2 million sessions were not tested.
 - **Announce rate:** peers divided by `announce_interval_seconds`. 20 million
   peers at 1,800 seconds send about 11,000 announces per second.
 - **UDP connects:** real clients usually connect again before each announce.
