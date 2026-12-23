@@ -23,7 +23,8 @@ const control_cache = @import("control/cache.zig");
 const rate_limit = @import("rate_limit.zig");
 const RateLimiter = rate_limit.RateLimiter;
 const reachability = @import("reachability.zig");
-const ConnectionQueue = std.Io.Queue(*transport.Stream);
+const connections = @import("runtime/connection_queue.zig");
+const ConnectionQueue = connections.ConnectionQueue;
 const http3 = @import("runtime/http3.zig");
 
 /// RFC 7838 Alt-Svc header advertising a live HTTP/3 listener. Written once
@@ -120,8 +121,15 @@ pub const Server = struct {
     reachability_tasks: std.Io.Group = .init,
     management_handshake_tasks: std.Io.Group = .init,
     management_connection_tasks: std.Io.Group = .init,
-    connection_queue: ?*ConnectionQueue = null,
-    management_connection_queue: ?*ConnectionQueue = null,
+    /// Accepted TLS connections before their handshake.
+    handshake_queue: ConnectionQueue = .{ .share = 1 },
+    connection_queue: ConnectionQueue = .{ .share = 1 },
+    management_handshake_queue: ConnectionQueue = .{ .share = 1 },
+    management_connection_queue: ConnectionQueue = .{ .share = 1 },
+    open_connections: connections.OpenConnections = .{},
+    open_management_connections: connections.OpenConnections = .{},
+    /// Set when stopping: slow clients are cut off at this time.
+    connections_end: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
     tcp_accept_mutex: std.Io.Mutex = .init,
     management_accept_mutex: std.Io.Mutex = .init,
     active_connections: std.atomic.Value(usize) = .init(0),
@@ -267,35 +275,20 @@ pub const Server = struct {
             @min(self.config.network.tcp_workers, tls_config.max_concurrent_handshakes)
         else
             self.config.network.tcp_workers;
-        const queue_capacity = @max(
-            @as(usize, self.config.network.tcp_workers) * 4,
-            handshake_workers,
-        );
-        const queue_buffer = try self.allocator.alloc(
-            *transport.Stream,
-            queue_capacity,
-        );
-        defer self.allocator.free(queue_buffer);
-        var connection_queue = ConnectionQueue.init(queue_buffer);
-        self.connection_queue = &connection_queue;
-        defer self.connection_queue = null;
-        var management_queue_buffer: ?[]*transport.Stream = null;
-        var management_connection_queue: ConnectionQueue = undefined;
-        if (management_server != null) {
-            management_queue_buffer = try self.allocator.alloc(
-                *transport.Stream,
-                self.config.management.max_connections,
-            );
-            management_connection_queue = ConnectionQueue.init(
-                management_queue_buffer.?,
-            );
-            self.management_connection_queue = &management_connection_queue;
-        }
-        defer {
-            self.management_connection_queue = null;
-            if (management_queue_buffer) |buffer|
-                self.allocator.free(buffer);
-        }
+        // Every connection holds a worker while its request arrives. No
+        // network may take more than a quarter of them.
+        const limited = self.rate_limiter != null;
+        self.handshake_queue = .{ .share = if (limited) workerShare(handshake_workers) else handshake_workers };
+        self.connection_queue = .{ .share = if (limited)
+            workerShare(self.config.network.tcp_workers)
+        else
+            self.config.network.tcp_workers };
+        const management_share = workerShare(self.config.management.workers);
+        self.management_handshake_queue = .{ .share = management_share };
+        self.management_connection_queue = .{ .share = management_share };
+        self.io.random(std.mem.asBytes(&self.open_connections.seed));
+        self.io.random(std.mem.asBytes(&self.open_management_connections.seed));
+        self.connections_end.store(std.math.maxInt(i64), .monotonic);
 
         errdefer self.background_tasks.cancel(self.io);
         errdefer self.handshake_tasks.cancel(self.io);
@@ -304,14 +297,16 @@ pub const Server = struct {
         errdefer self.reachability_tasks.cancel(self.io);
         errdefer self.management_handshake_tasks.cancel(self.io);
         errdefer self.management_connection_tasks.cancel(self.io);
-        errdefer connection_queue.close(self.io);
-        errdefer if (management_server != null)
-            management_connection_queue.close(self.io);
-        for (0..handshake_workers) |_|
+        errdefer self.connection_queue.close(self.io);
+        errdefer self.management_connection_queue.close(self.io);
+        errdefer self.connections_end.store(0, .monotonic);
+        // Most tasks look at this only, so without it a failed start hangs.
+        errdefer self.stopping.store(true, .release);
+        for (0..handshake_workers) |worker_index|
             try self.handshake_tasks.concurrent(
                 self.io,
                 tcpWorkerTask,
-                .{ self, &tcp_server },
+                .{ self, &tcp_server, worker_index },
             );
         for (0..self.config.network.tcp_workers) |worker_index|
             try self.connection_tasks.concurrent(
@@ -364,16 +359,16 @@ pub const Server = struct {
         if (admin_server) |*admin|
             try self.background_tasks.concurrent(self.io, adminTask, .{ self, admin });
         if (management_server) |*remote|
-            for (0..self.config.management.workers) |_| {
+            for (0..self.config.management.workers) |worker_index| {
                 try self.management_handshake_tasks.concurrent(
                     self.io,
                     remoteManagementHandshakeTask,
-                    .{ self, remote, management_tls_server.? },
+                    .{ self, remote, management_tls_server.?, worker_index },
                 );
                 try self.management_connection_tasks.concurrent(
                     self.io,
                     remoteManagementWorkerTask,
-                    .{self},
+                    .{ self, worker_index },
                 );
             };
 
@@ -449,6 +444,7 @@ pub const Server = struct {
                     self.config.management.workers,
                 },
             );
+        self.warnUnexpectedPrivate();
         log.success(
             "ZOpenTracker started successfully and is ready to accept peers.",
             .{},
@@ -459,35 +455,24 @@ pub const Server = struct {
         }
 
         self.ready.store(false, .release);
+        // Everything below waits for connections, so slow clients get their
+        // deadline first.
+        const drain_deadline = std.Io.Clock.awake.now(self.io).addDuration(
+            .fromSeconds(self.config.network.shutdown_grace_seconds),
+        );
+        self.connections_end.store(drain_deadline.toMilliseconds(), .monotonic);
         self.background_tasks.cancel(self.io);
         self.reachability_tasks.cancel(self.io);
         self.management_handshake_tasks.cancel(self.io);
         try self.handshake_tasks.await(self.io);
         try self.reachability_tasks.await(self.io);
-        connection_queue.close(self.io);
-        if (management_server != null)
-            management_connection_queue.close(self.io);
-
-        const drain_deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(self.config.network.shutdown_grace_seconds),
-        );
-        while ((self.active_connections.load(.acquire) != 0 or
-            self.active_management_connections.load(.acquire) != 0) and
-            std.Io.Clock.awake.now(self.io).nanoseconds < drain_deadline.nanoseconds)
-        {
-            self.io.sleep(.fromMilliseconds(10), .awake) catch break;
-        }
-        if (self.active_connections.load(.acquire) == 0) {
-            try self.connection_tasks.await(self.io);
-        } else {
-            self.connection_tasks.cancel(self.io);
-        }
-        if (self.active_management_connections.load(.acquire) == 0) {
-            try self.management_connection_tasks.await(self.io);
-        } else {
-            self.management_connection_tasks.cancel(self.io);
-            self.drainManagementConnections();
-        }
+        self.connection_queue.close(self.io);
+        self.management_connection_queue.close(self.io);
+        // The workers finish what is queued, or fail it at the deadline.
+        try self.connection_tasks.await(self.io);
+        try self.management_connection_tasks.await(self.io);
+        self.dropQueued(&self.handshake_queue, destroyConnection);
+        self.dropQueued(&self.management_handshake_queue, destroyManagementConnection);
         if (self.accounting) |pipeline| {
             pipeline.requestStop();
             try self.accounting_tasks.await(self.io);
@@ -497,6 +482,28 @@ pub const Server = struct {
 
         self.logUdpWorkerSpread();
         log.info("tracker stopped cleanly", .{});
+    }
+
+    /// Passkeys work whatever `private.enabled` says, and without it nothing
+    /// checked that they travel encrypted.
+    fn warnUnexpectedPrivate(self: *Server) void {
+        if (self.config.private.enabled) return;
+        self.policy.lockShared();
+        const passkeys = self.policy.credentials.count();
+        const torrents = self.policy.accounting_torrents.count();
+        self.policy.unlockShared();
+        if (passkeys == 0 and torrents == 0) return;
+        log.warn(
+            "private.enabled is false, but private tracking is active: the database has {d} passkeys and {d} private torrents{s}. Set private.enabled to true if you use them, or remove them",
+            .{
+                passkeys,
+                torrents,
+                if (self.config.tcpTransport() == .plaintext)
+                    ", and HTTP sends passkeys unencrypted"
+                else
+                    "",
+            },
+        );
     }
 
     /// Datagrams handled by each UDP worker, to show how evenly the kernel
@@ -560,6 +567,10 @@ pub const Server = struct {
             .certificate_chain_file = state.certificate_chain_file,
             .private_key_file = state.private_key_file,
             .max_connections = self.config.http3.max_connections,
+            .max_network_connections = if (self.rate_limiter == null)
+                self.config.http3.max_connections
+            else
+                @max(4, self.config.http3.max_connections / 8),
             .idle_timeout_milliseconds = self.config.http3.idle_timeout_seconds * 1000,
             .max_request_bytes = switch (kind) {
                 .tracker => 16 * 1024,
@@ -662,6 +673,9 @@ pub const Server = struct {
                     256 * 1024,
                 .management => 32 * 1024 * 1024,
             },
+            // HTTP/3 keeps a whole response in memory until its client has
+            // taken it, so only one large one at a time.
+            .large_response_allowed = state.engine.bufferedBytes() < 1024 * 1024,
         };
         defer exchange.deinit();
         var stream = transport.Stream.initExchange(self.io, &exchange);
@@ -686,72 +700,121 @@ pub const Server = struct {
     fn tcpWorkerTask(
         self: *Server,
         tcp_server: *listener.TcpServer,
+        worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
+        const uses_tls = self.config.tracker_tcp.tls != null;
         while (!self.stopping.load(.acquire)) {
-            self.tcp_accept_mutex.lockUncancelable(self.io);
-            if (self.stopping.load(.acquire)) {
-                self.tcp_accept_mutex.unlock(self.io);
-                return;
-            }
-            const accepted = tcp_server.acceptTimeout(self.io, 100) catch |err| {
-                self.tcp_accept_mutex.unlock(self.io);
-                if (self.stopping.load(.acquire)) return;
-                if (err == error.Canceled) return error.Canceled;
-                log.err("TCP accept failed: {s}", .{@errorName(err)});
-                continue;
-            };
-            self.tcp_accept_mutex.unlock(self.io);
-            const stream = accepted orelse continue;
-            if (self.stopping.load(.acquire)) {
-                stream.close(self.io);
-                return;
-            }
-            if (self.handshake_rate_limiter) |limiter| {
-                const source = address_boundary.fromSocket(
-                    stream.source_address,
-                );
-                if (!limiter.allow(source, nowSeconds(self.io))) {
-                    stream.close(self.io);
-                    _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
-                    _ = self.metrics.tls_handshake_rejected.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    continue;
-                }
-            }
-            stream.setReceiveTimeout(self.config.network.header_timeout_seconds) catch {
-                stream.close(self.io);
-                _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-                continue;
-            };
-            stream.setSendTimeout(self.config.network.write_timeout_seconds) catch {
-                stream.close(self.io);
-                _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-                continue;
-            };
-            if (!self.reserveConnection()) {
-                stream.close(self.io);
-                _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+            if (self.handshake_queue.tryTake(self.io, worker_index)) |stream| {
+                if (self.establishTls(stream)) self.enqueue(stream);
                 continue;
             }
-            const established = self.establishConnection(stream) orelse
+            // Leave the rest to the system's backlog.
+            if (self.active_connections.load(.monotonic) >= self.connectionLimit()) {
+                try self.io.sleep(.fromMilliseconds(5), .awake);
                 continue;
-            self.connection_queue.?.putOne(
-                self.io,
-                established,
-            ) catch |err| switch (err) {
-                error.Canceled => {
-                    self.destroyConnection(established);
-                    return error.Canceled;
-                },
-                error.Closed => {
-                    self.destroyConnection(established);
-                    return;
-                },
-            };
+            }
+            const stream = try self.acceptConnection(tcp_server) orelse continue;
+            if (!uses_tls)
+                self.enqueue(stream)
+            else if (!self.handshake_queue.put(self.io, stream))
+                self.destroyConnection(stream);
         }
+    }
+
+    fn enqueue(self: *Server, stream: *transport.Stream) void {
+        if (!self.connection_queue.put(self.io, stream)) self.destroyConnection(stream);
+    }
+
+    /// Open connections one network may have at a time.
+    fn networkConnectionLimit(self: *const Server) usize {
+        if (self.rate_limiter == null) return std.math.maxInt(usize);
+        return @max(64, self.config.rate_limits.burst);
+    }
+
+    /// Several networks at their limit leave room for others, within the
+    /// number of files a process may commonly open.
+    fn connectionLimit(self: *const Server) usize {
+        return @min(self.config.network.max_connections, 768);
+    }
+
+    fn workerShare(workers: usize) usize {
+        return @max(1, workers / 4);
+    }
+
+    fn dropQueued(
+        self: *Server,
+        queue: *ConnectionQueue,
+        comptime destroy: fn (*Server, *transport.Stream) void,
+    ) void {
+        queue.close(self.io);
+        while (queue.tryTake(self.io, 0)) |stream| destroy(self, stream);
+    }
+
+    fn acceptConnection(self: *Server, tcp_server: *listener.TcpServer) std.Io.Cancelable!?*transport.Stream {
+        self.tcp_accept_mutex.lockUncancelable(self.io);
+        if (self.stopping.load(.acquire)) {
+            self.tcp_accept_mutex.unlock(self.io);
+            return null;
+        }
+        const accepted = tcp_server.acceptTimeout(self.io, 100) catch |err| {
+            self.tcp_accept_mutex.unlock(self.io);
+            if (self.stopping.load(.acquire)) return null;
+            if (err == error.Canceled) return error.Canceled;
+            log.err("TCP accept failed: {s}", .{@errorName(err)});
+            return null;
+        };
+        self.tcp_accept_mutex.unlock(self.io);
+        const plain = accepted orelse return null;
+        const source = address_boundary.fromSocket(plain.source_address);
+        if (self.handshake_rate_limiter) |limiter| {
+            if (!limiter.allow(source, nowSeconds(self.io))) {
+                plain.close(self.io);
+                _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+                _ = self.metrics.tls_handshake_rejected.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+                return null;
+            }
+        }
+        plain.setReceiveTimeout(self.config.network.header_timeout_seconds) catch {
+            plain.close(self.io);
+            _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
+            return null;
+        };
+        plain.setSendTimeout(self.config.network.write_timeout_seconds) catch {
+            plain.close(self.io);
+            _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
+            return null;
+        };
+        const network = connections.networkOf(source);
+        if (!self.open_connections.enter(network, self.networkConnectionLimit())) {
+            plain.close(self.io);
+            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+            return null;
+        }
+        if (!self.reserveConnection()) {
+            self.open_connections.leave(network);
+            plain.close(self.io);
+            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+            return null;
+        }
+        const stream = self.allocator.create(transport.Stream) catch {
+            self.open_connections.leave(network);
+            plain.close(self.io);
+            _ = self.active_connections.fetchSub(1, .monotonic);
+            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+            return null;
+        };
+        stream.* = transport.Stream.initPlain(
+            self.io,
+            plain,
+            self.config.network.write_timeout_seconds,
+        );
+        stream.network = network;
+        stream.stop_at = &self.connections_end;
+        return stream;
     }
 
     fn shouldStop(self: *Server) bool {
@@ -818,24 +881,12 @@ pub const Server = struct {
         }
     }
 
-    fn establishConnection(
-        self: *Server,
-        plain: listener.TcpStream,
-    ) ?*transport.Stream {
-        const stream = self.allocator.create(transport.Stream) catch {
-            plain.close(self.io);
-            _ = self.active_connections.fetchSub(1, .monotonic);
-            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
-            return null;
-        };
-        stream.* = transport.Stream.initPlain(
-            self.io,
-            plain,
-            self.config.network.write_timeout_seconds,
-        );
+    /// Destroys the connection when the handshake fails.
+    fn establishTls(self: *Server, stream: *transport.Stream) bool {
+        const tls_config = self.config.tracker_tcp.tls.?;
         var retained = false;
         defer if (!retained) self.destroyConnection(stream);
-        if (self.config.tracker_tcp.tls) |tls_config| {
+        {
             {
                 var active = self.active_tls_handshakes.load(.monotonic);
                 while (active < tls_config.max_concurrent_handshakes) {
@@ -856,16 +907,14 @@ pub const Server = struct {
                         1,
                         .monotonic,
                     );
-                    return null;
+                    return false;
                 }
                 defer _ = self.active_tls_handshakes.fetchSub(1, .monotonic);
-                plain.setReceiveTimeout(
-                    tls_config.handshake_timeout_seconds,
-                ) catch return null;
+                stream.limitReading(tls_config.handshake_timeout_seconds, &self.handshake_queue);
                 {
                     self.tls_gate.lockSharedUncancelable(self.io);
                     defer self.tls_gate.unlockShared(self.io);
-                    const tls_server = self.tls_server orelse return null;
+                    const tls_server = self.tls_server orelse return false;
                     stream.prepareTls(tls_server) catch |err| {
                         _ = self.metrics.tls_handshake_failures.fetchAdd(
                             1,
@@ -876,7 +925,7 @@ pub const Server = struct {
                             .{ @errorName(err), stream.tlsError() },
                         );
                         _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-                        return null;
+                        return false;
                     };
                 }
                 stream.handshakeTls() catch |err| {
@@ -889,16 +938,13 @@ pub const Server = struct {
                         .{ @errorName(err), stream.tlsError() },
                     );
                     _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-                    return null;
+                    return false;
                 };
                 _ = self.metrics.tls_handshakes.fetchAdd(1, .monotonic);
             }
-            plain.setReceiveTimeout(
-                self.config.network.header_timeout_seconds,
-            ) catch return null;
         }
         retained = true;
-        return stream;
+        return true;
     }
 
     fn httpWorkerTask(
@@ -907,12 +953,7 @@ pub const Server = struct {
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         while (true) {
-            const stream = self.connection_queue.?.getOne(
-                self.io,
-            ) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.Closed => return,
-            };
+            const stream = try self.connection_queue.take(self.io, worker_index) orelse return;
             self.processConnection(stream, worker_index);
         }
     }
@@ -938,6 +979,7 @@ pub const Server = struct {
 
     fn destroyConnection(self: *Server, stream: *transport.Stream) void {
         stream.close(self.io);
+        self.open_connections.leave(stream.network);
         self.allocator.destroy(stream);
         _ = self.active_connections.fetchSub(1, .monotonic);
     }
@@ -965,12 +1007,13 @@ pub const Server = struct {
         worker_index: usize,
     ) !void {
         _ = self.metrics.http_requests.fetchAdd(1, .monotonic);
+        stream.limitReading(self.config.network.header_timeout_seconds, &self.connection_queue);
 
         var request_buffer: [8192]u8 = undefined;
         var request_len: usize = 0;
         while (std.mem.find(u8, request_buffer[0..request_len], "\r\n\r\n") == null) {
             if (request_len == request_buffer.len) return error.HeaderTooLarge;
-            const read = try stream.read(self.io, request_buffer[request_len..]);
+            const read = try stream.read(request_buffer[request_len..]);
             if (read == 0) return error.EndOfStream;
             request_len += read;
         }
@@ -1195,7 +1238,7 @@ pub const Server = struct {
         parsed: http.Scrape,
     ) !void {
         var stats: [http.max_scrape_hashes]?types.ScrapeStats = @splat(null);
-        {
+        scrape: {
             self.policy.lockShared();
             defer self.policy.unlockShared();
             const identity: ?policy_mod.Policy.TrackerIdentity =
@@ -1229,7 +1272,7 @@ pub const Server = struct {
                     !self.config.tracker.full_scrape.enabled or
                     self.policy.hasTorrentBansLocked())
                     return self.sendTrackerFailure(stream, "request unavailable");
-                return self.handleFullScrape(stream);
+                break :scrape;
             }
             for (parsed.hashes[0..parsed.hashes_len], 0..) |hash, i| {
                 const decision = self.policy.decideLocked(identity, .{
@@ -1244,6 +1287,9 @@ pub const Server = struct {
                     null;
             }
         }
+        // Without the policy lock: a slow reader must not hold up a change of
+        // policy, and with it every announce.
+        if (parsed.full) return self.handleFullScrape(stream);
         var body_buffer: [32 * 1024]u8 = undefined;
         const body = try bencode.scrape(
             &body_buffer,
@@ -1254,6 +1300,10 @@ pub const Server = struct {
     }
 
     fn handleFullScrape(self: *Server, stream: *transport.Stream) !void {
+        if (stream.exchange) |exchange| if (!exchange.large_response_allowed) {
+            _ = self.metrics.full_scrape_rejected.fetchAdd(1, .monotonic);
+            return self.sendTrackerFailure(stream, "request unavailable");
+        };
         var future = self.io.concurrent(fullScrapeWorker, .{ self, stream }) catch
             return self.sendTrackerFailure(stream, "request unavailable");
         return try future.await(self.io);
@@ -2023,7 +2073,7 @@ pub const Server = struct {
         var previous_http = self.metrics.http_announces.load(.monotonic);
         var previous_udp = self.metrics.udpTotal(.announces);
         var contention: WriterContention = .{};
-        while (true) {
+        while (!self.stopping.load(.acquire)) {
             try self.io.sleep(.fromSeconds(1), .awake);
             const now = nowSeconds(self.io);
             const elapsed = @max(now -| previous_time, 1);
@@ -2042,7 +2092,7 @@ pub const Server = struct {
             previous_udp = current_udp;
             const wall_now = realNowSeconds(self.io);
             if (self.management) |service| {
-                // A busy writer must not skip the rest of the tick: an already
+                // A failed evaluation must not skip the rest of the tick: an already
                 // committed generation and expirations still get published.
                 contention.begin();
                 _ = service.evaluateBonusAccrual(
@@ -2057,7 +2107,7 @@ pub const Server = struct {
                     256,
                     wall_now,
                 ) catch |err| {
-                    if (!self.retryEvaluation(&contention, "seeding obligation evaluation", err)) continue;
+                    _ = self.retryEvaluation(&contention, "seeding obligation evaluation", err);
                 };
                 const heuristic_generation: ?u64 =
                     if (service.evaluateHeuristicResponses(
@@ -2065,7 +2115,7 @@ pub const Server = struct {
                         256,
                         wall_now,
                     )) |evaluation| evaluation.generation else |err| busy: {
-                        if (!self.retryEvaluation(&contention, "heuristic response evaluation", err)) continue;
+                        _ = self.retryEvaluation(&contention, "heuristic response evaluation", err);
                         break :busy null;
                     };
                 const ratio_generation: ?u64 =
@@ -2073,7 +2123,7 @@ pub const Server = struct {
                         256,
                         wall_now,
                     )) |evaluation| evaluation.generation else |err| busy: {
-                        if (!self.retryEvaluation(&contention, "ratio enforcement evaluation", err)) continue;
+                        _ = self.retryEvaluation(&contention, "ratio enforcement evaluation", err);
                         break :busy null;
                     };
                 if (contention.finish())
@@ -2143,10 +2193,16 @@ pub const Server = struct {
         self: *Server,
         management_server: *listener.TcpServer,
         tls_server: *tls.SharedServer,
+        worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
-        const tls_config = self.config.management.tls.?;
         while (!self.stopping.load(.acquire)) {
+            if (self.management_handshake_queue.tryTake(self.io, worker_index)) |stream| {
+                if (self.establishManagementTls(stream, tls_server) and
+                    !self.management_connection_queue.put(self.io, stream))
+                    self.destroyManagementConnection(stream);
+                continue;
+            }
             self.management_accept_mutex.lockUncancelable(self.io);
             if (self.stopping.load(.acquire)) {
                 self.management_accept_mutex.unlock(self.io);
@@ -2174,7 +2230,13 @@ pub const Server = struct {
                     );
                     continue;
                 };
-            if (!self.reserveManagementConnection()) {
+            const network = connections.networkOf(source);
+            const free = self.open_management_connections.enter(
+                network,
+                @max(8, self.config.management.max_connections / 4),
+            );
+            if (!free or !self.reserveManagementConnection()) {
+                if (free) self.open_management_connections.leave(network);
                 plain.close(self.io);
                 _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
                 _ = self.metrics.management_connection_rejected.fetchAdd(
@@ -2183,61 +2245,44 @@ pub const Server = struct {
                 );
                 continue;
             }
-            const stream = self.establishRemoteManagementConnection(
-                plain,
-                tls_config,
-                tls_server,
-            ) orelse continue;
-            self.management_connection_queue.?.putOne(
-                self.io,
-                stream,
-            ) catch |err| switch (err) {
-                error.Canceled => {
-                    self.destroyManagementConnection(stream);
-                    return error.Canceled;
-                },
-                error.Closed => {
-                    self.destroyManagementConnection(stream);
-                    return;
-                },
+            const stream = self.allocator.create(transport.Stream) catch {
+                self.open_management_connections.leave(network);
+                plain.close(self.io);
+                _ = self.active_management_connections.fetchSub(1, .monotonic);
+                _ = self.metrics.management_connection_rejected.fetchAdd(
+                    1,
+                    .monotonic,
+                );
+                continue;
             };
+            stream.* = transport.Stream.initPlain(
+                self.io,
+                plain,
+                self.config.management.write_timeout_seconds,
+            );
+            stream.network = network;
+            stream.stop_at = &self.connections_end;
+            plain.setReceiveTimeout(self.config.management.header_timeout_seconds) catch {
+                self.destroyManagementConnection(stream);
+                continue;
+            };
+            plain.setSendTimeout(self.config.management.write_timeout_seconds) catch {
+                self.destroyManagementConnection(stream);
+                continue;
+            };
+            if (!self.management_handshake_queue.put(self.io, stream))
+                self.destroyManagementConnection(stream);
         }
     }
 
-    fn establishRemoteManagementConnection(
+    /// Destroys the connection when the handshake fails.
+    fn establishManagementTls(
         self: *Server,
-        plain: listener.TcpStream,
-        tls_config: config_mod.Tls,
+        stream: *transport.Stream,
         tls_server: *tls.SharedServer,
-    ) ?*transport.Stream {
-        plain.setReceiveTimeout(
-            tls_config.handshake_timeout_seconds,
-        ) catch {
-            plain.close(self.io);
-            _ = self.active_management_connections.fetchSub(1, .monotonic);
-            return null;
-        };
-        plain.setSendTimeout(
-            self.config.management.write_timeout_seconds,
-        ) catch {
-            plain.close(self.io);
-            _ = self.active_management_connections.fetchSub(1, .monotonic);
-            return null;
-        };
-        const stream = self.allocator.create(transport.Stream) catch {
-            plain.close(self.io);
-            _ = self.active_management_connections.fetchSub(1, .monotonic);
-            _ = self.metrics.management_connection_rejected.fetchAdd(
-                1,
-                .monotonic,
-            );
-            return null;
-        };
-        stream.* = transport.Stream.initPlain(
-            self.io,
-            plain,
-            self.config.management.write_timeout_seconds,
-        );
+    ) bool {
+        const tls_config = self.config.management.tls.?;
+        stream.limitReading(tls_config.handshake_timeout_seconds, &self.management_handshake_queue);
         var retained = false;
         defer if (!retained) self.destroyManagementConnection(stream);
         {
@@ -2254,31 +2299,25 @@ pub const Server = struct {
                     1,
                     .monotonic,
                 );
-                return null;
+                return false;
             };
             _ = self.metrics.management_tls_handshakes.fetchAdd(
                 1,
                 .monotonic,
             );
         }
-        plain.setReceiveTimeout(
-            self.config.management.header_timeout_seconds,
-        ) catch return null;
         retained = true;
-        return stream;
+        return true;
     }
 
     fn remoteManagementWorkerTask(
         self: *Server,
+        worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         while (true) {
-            const stream = self.management_connection_queue.?.getOne(
-                self.io,
-            ) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.Closed => return,
-            };
+            const stream = try self.management_connection_queue.take(self.io, worker_index) orelse return;
+            stream.limitReading(self.config.management.header_timeout_seconds, &self.management_connection_queue);
             self.handleManagement(stream, .remote) catch {};
             self.destroyManagementConnection(stream);
         }
@@ -2289,22 +2328,9 @@ pub const Server = struct {
         stream: *transport.Stream,
     ) void {
         stream.close(self.io);
+        self.open_management_connections.leave(stream.network);
         self.allocator.destroy(stream);
         _ = self.active_management_connections.fetchSub(1, .monotonic);
-    }
-
-    fn drainManagementConnections(self: *Server) void {
-        const queue = self.management_connection_queue orelse return;
-        while (true) {
-            var streams: [1]*transport.Stream = undefined;
-            const received = queue.getUncancelable(
-                self.io,
-                &streams,
-                0,
-            ) catch return;
-            if (received == 0) return;
-            self.destroyManagementConnection(streams[0]);
-        }
     }
 
     fn reserveManagementConnection(self: *Server) bool {
@@ -2329,6 +2355,8 @@ pub const Server = struct {
             self.config.network.write_timeout_seconds,
         );
         defer stream.close(self.io);
+        stream.stop_at = &self.connections_end;
+        stream.limitReading(self.config.network.header_timeout_seconds, null);
         return self.handleManagement(&stream, .local);
     }
 
@@ -2360,7 +2388,7 @@ pub const Server = struct {
                     "413 Payload Too Large",
                     "request_too_large",
                 );
-            const amount = stream.read(self.io, bytes[used..]) catch
+            const amount = stream.read(bytes[used..]) catch
                 return self.sendManagementError(
                     stream,
                     "400 Bad Request",

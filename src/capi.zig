@@ -9,7 +9,44 @@ const allocator = std.heap.smp_allocator;
 const Handle = struct {
     threaded: std.Io.Threaded,
     host: zt.host.Host,
+    kept_lock: std.Io.Mutex = .init,
+    kept: ?Kept = null,
+
+    /// The response of a POST that did not fit the caller's buffer. It may
+    /// hold a passkey or token that is shown only once, so the same call with
+    /// a larger buffer gets it instead of running again.
+    const Kept = struct {
+        call: [32]u8,
+        response: zt.host.Response,
+    };
+
+    fn takeKept(self: *Handle, call: [32]u8) ?zt.host.Response {
+        const io = self.threaded.io();
+        self.kept_lock.lockUncancelable(io);
+        defer self.kept_lock.unlock(io);
+        const kept = self.kept orelse return null;
+        if (!std.mem.eql(u8, &kept.call, &call)) return null;
+        self.kept = null;
+        return kept.response;
+    }
+
+    fn keep(self: *Handle, call: [32]u8, response: zt.host.Response) void {
+        const io = self.threaded.io();
+        self.kept_lock.lockUncancelable(io);
+        defer self.kept_lock.unlock(io);
+        if (self.kept) |*previous| previous.response.deinit(allocator);
+        self.kept = .{ .call = call, .response = response };
+    }
 };
+
+fn callDigest(parts: []const []const u8) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (parts) |part| {
+        hash.update(std.mem.asBytes(&@as(u64, part.len)));
+        hash.update(part);
+    }
+    return hash.finalResult();
+}
 
 const ok: c_int = 0;
 const error_invalid_argument: c_int = -1;
@@ -58,11 +95,14 @@ export fn zt_host_create() ?*Handle {
     const handle = allocator.create(Handle) catch return null;
     handle.threaded = std.Io.Threaded.init(allocator, .{});
     handle.host = zt.host.Host.init(handle.threaded.io());
+    handle.kept_lock = .init;
+    handle.kept = null;
     return handle;
 }
 
 export fn zt_host_destroy(handle: ?*Handle) void {
     const h = handle orelse return;
+    if (h.kept) |*kept| kept.response.deinit(allocator);
     h.threaded.deinit();
     allocator.destroy(h);
 }
@@ -112,13 +152,16 @@ export fn zt_host_manage(
         .POST
     else
         return error_invalid_argument;
-    var response = h.host.manage(allocator, .{
+    const request: zt.host.Request = .{
         .method = parsed_method,
         .path = std.mem.span(path orelse return error_invalid_argument),
         .token = std.mem.span(token orelse return error_invalid_argument),
         .idempotency_key = if (idempotency_key) |key| std.mem.span(key) else null,
         .body = if (body) |bytes| bytes[0..body_len] else "",
-    }) catch |err| return switch (err) {
+    };
+    const call = callDigest(&.{ request.path, request.token, request.idempotency_key orelse "", request.body });
+    const kept = if (parsed_method == .POST) h.takeKept(call) else null;
+    var response = kept orelse h.host.manage(allocator, request) catch |err| return switch (err) {
         error.OutOfMemory => error_out_of_memory,
         error.ServiceNotRunning => error_not_running,
         error.InvalidPath,
@@ -128,10 +171,17 @@ export fn zt_host_manage(
         => error_invalid_argument,
         else => error_service,
     };
-    defer response.deinit(allocator);
+    var retained = false;
+    defer if (!retained) response.deinit(allocator);
     if (http_status) |status| status.* = response.status;
     if (out_len) |len| len.* = response.body.len;
-    if (response.body.len > out_capacity) return error_buffer_too_small;
+    if (response.body.len > out_capacity) {
+        if (parsed_method == .POST) {
+            h.keep(call, response);
+            retained = true;
+        }
+        return error_buffer_too_small;
+    }
     if (response.body.len != 0) {
         const destination = out orelse return error_invalid_argument;
         @memcpy(destination[0..response.body.len], response.body);

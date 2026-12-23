@@ -16,6 +16,29 @@ pub const BatchResult = struct {
     resets: usize = 0,
     snatches: usize = 0,
     evidence: usize = 0,
+    /// Records that can never be stored. They are left out of the batch.
+    rejected: usize = 0,
+    /// The last of them, or the last that met damaged data.
+    rejection: ?Rejection = null,
+
+    fn reject(self: *BatchResult, observation: observation_mod.Observation, reason: []const u8, damaged: bool) void {
+        self.rejected += 1;
+        if (self.rejection) |kept| if (kept.damaged and !damaged) return;
+        self.rejection = .{
+            .user_id = observation.principal_id,
+            .torrent_id = observation.torrent_id,
+            .reason = reason,
+            .damaged = damaged,
+        };
+    }
+};
+
+pub const Rejection = struct {
+    user_id: u64,
+    torrent_id: u64,
+    reason: []const u8,
+    /// The database is damaged; the announce itself was fine.
+    damaged: bool,
 };
 
 pub const PruneResult = struct {
@@ -136,6 +159,27 @@ pub fn recordStoppedCleanupLoss(
     try tx.commit();
 }
 
+/// Tells administrators that announces were not accounted. One audit entry
+/// covers `count` of them.
+pub fn recordRejections(store: *storage.Store, rejection: Rejection, count: u64, now: i64) !void {
+    var tx = try store.write();
+    defer tx.deinit();
+    const detail = try std.json.Stringify.valueAlloc(tx.allocator(), .{
+        .reason = rejection.reason,
+        .torrent_id = rejection.torrent_id,
+        .count = count,
+    }, .{});
+    _ = try model.Audit.insert(&tx, .{
+        .occurred_at = @max(now, 0),
+        .operation = "accounting.record_rejected",
+        .target_type = "user",
+        .target_id = std.math.cast(i64, rejection.user_id) orelse 0,
+        .success = false,
+        .detail_json = detail,
+    });
+    try tx.commit();
+}
+
 const LoadedSession = struct {
     row: model.AccountingSession,
     user_id: u64,
@@ -160,8 +204,10 @@ const EvidencePolicy = struct {
     maximum_sources_per_credential: u32,
 };
 
-/// Applies a batch in one write transaction: either every observation is
-/// durable after return, or none is.
+/// Applies a batch in one write transaction: after a return every observation
+/// is durable, except records that can never be stored, which are counted as
+/// rejected. An error means that nothing was stored and the batch must be
+/// retried: it is about the store, never about one record.
 pub fn applyBatch(
     store: *storage.Store,
     observations: []const observation_mod.Observation,
@@ -171,18 +217,43 @@ pub fn applyBatch(
     if (observations.len > max_batch_observations)
         return error.AccountingBatchTooLarge;
     if (committed_at < 0) return error.InvalidCommitTime;
+    // Bad records are rare, so savepoints are used only after one was found.
+    return try applyAll(store, observations, options, committed_at, false) orelse
+        (try applyAll(store, observations, options, committed_at, true)).?;
+}
+
+/// Null when a record failed and `isolate` is false.
+fn applyAll(
+    store: *storage.Store,
+    observations: []const observation_mod.Observation,
+    options: reducer.Options,
+    committed_at: i64,
+    isolate: bool,
+) !?BatchResult {
     var tx = try store.write();
     defer tx.deinit();
     const evidence_policy = try loadEvidencePolicy(&tx);
     var result: BatchResult = .{};
     for (observations) |observation| {
-        const disposition = try applyOne(
-            &tx,
-            observation,
-            options,
-            evidence_policy,
-            committed_at,
-        );
+        // Cheap, because any user can send these.
+        if (observation.flags.direct_evidence == .none and !reducer.usableCounters(observation)) {
+            result.reject(observation, "counter_out_of_range", false);
+            continue;
+        }
+        const disposition = if (isolate) isolated: {
+            var savepoint = try store.savepoint(&tx);
+            defer savepoint.deinit();
+            const applied = applyOne(&savepoint, observation, options, evidence_policy, committed_at) catch |err| {
+                try requireRecordError(err);
+                result.reject(observation, @errorName(err), isDamage(err));
+                continue;
+            };
+            try savepoint.commit();
+            break :isolated applied;
+        } else applyOne(&tx, observation, options, evidence_policy, committed_at) catch |err| {
+            try requireRecordError(err);
+            return null;
+        };
         switch (disposition) {
             .duplicate => result.duplicates += 1,
             .stale => {
@@ -211,6 +282,68 @@ pub fn applyBatch(
     try tx.commit();
     return result;
 }
+
+/// Returns when `err` is about one record: it would fail in every retry.
+/// Passes on errors of the store. There is no `else`, so a new error does not
+/// compile until it is sorted into one of the two.
+fn requireRecordError(err: ApplyError) !void {
+    switch (err) {
+        error.OutOfMemory,
+        error.NotFound,
+        error.KeyExists,
+        error.MapFull,
+        error.Busy,
+        error.Corrupted,
+        error.Incompatible,
+        error.ReadOnly,
+        error.InvalidArgument,
+        error.FileExists,
+        error.FileNotFound,
+        error.StorageFailure,
+        => |store_error| return store_error,
+        error.Overflow,
+        error.KeyTooLong,
+        error.CorruptRecord,
+        error.RecordTooLarge,
+        error.ConstraintViolation,
+        error.DuplicateKey,
+        error.UniqueViolation,
+        error.CorruptIndex,
+        error.RowNotFound,
+        error.AccountingOverflow,
+        error.InvalidStoredAccountingValue,
+        error.InvalidEvidenceKind,
+        error.AccountingValueOutOfRange,
+        error.ForeignKeyViolation,
+        error.AccountingIdentityConflict,
+        error.InvalidObservationIdentity,
+        error.SessionIdentityMismatch,
+        error.CounterEpochExhausted,
+        error.MultiplierOutOfRange,
+        error.InvalidSeedInterval,
+        error.InvalidStoredSeedInterval,
+        error.InvalidStoredSeedCoverage,
+        error.InvalidEvidenceCount,
+        error.InvalidSeedPolicyRecord,
+        => {},
+    }
+}
+
+/// Stored data that no announce can cause.
+fn isDamage(err: ApplyError) bool {
+    return switch (err) {
+        error.CorruptRecord,
+        error.CorruptIndex,
+        error.RowNotFound,
+        error.InvalidStoredAccountingValue,
+        error.InvalidStoredSeedInterval,
+        error.InvalidStoredSeedCoverage,
+        => true,
+        else => false,
+    };
+}
+
+const ApplyError = @typeInfo(@typeInfo(@TypeOf(applyOne)).@"fn".return_type.?).error_union.error_set;
 
 const Applied = union(enum) {
     duplicate,
@@ -257,8 +390,12 @@ fn applyOne(
             existing.torrent_id != observation.torrent_id)
             return error.AccountingIdentityConflict;
     }
-    var reduction = try reducer.reduce(
+    var siblings: Siblings = .{};
+    try siblings.load(tx, observation);
+    var reduction = try reducer.reduceShared(
         if (loaded) |existing| existing.state else null,
+        if (loaded) |existing| existing.row.first_seen_at else 0,
+        siblings.states[0..siblings.len],
         observation,
         options,
     );
@@ -304,7 +441,8 @@ fn applyOne(
             observation,
             session_id,
             reduction,
-            session_seed_seconds,
+            session_seed_seconds - reduction.repeated_seed_seconds,
+            siblings.ids[0..siblings.len],
         );
     }
 
@@ -397,21 +535,51 @@ fn loadSession(tx: *Tx, session_tag: [16]u8) !?LoadedSession {
         .row = row,
         .user_id = try fromI64(row.user_id),
         .torrent_id = try fromI64(row.torrent_id),
-        .state = .{
-            .process_epoch = try fromI64(row.process_epoch),
-            .session_tag = session_tag,
-            .session_incarnation = try fromI64(row.session_incarnation),
-            .last_sequence = try fromI64(row.last_sequence),
-            .counter_epoch = try fromI64(row.counter_epoch),
-            .last_uploaded = try fromI64(row.last_uploaded),
-            .last_downloaded = try fromI64(row.last_downloaded),
-            .last_left = try fromI64(row.last_left),
-            .last_monotonic_seconds = try fromI64(row.last_monotonic_seconds),
-            .last_wall_seconds = row.last_seen_at,
-            .completed_in_epoch = row.completed_in_epoch,
-            .epoch_downloaded = try fromI64(row.epoch_downloaded),
-            .stopped = row.state == .stopped,
-        },
+        .state = try sessionStateOf(row),
+    };
+}
+
+/// The most recent sessions of the same client under other announce keys.
+/// Every announce raises the newest of them, so a few are enough, however many
+/// keys a client invents.
+const Siblings = struct {
+    const capacity = 8;
+    states: [capacity]reducer.SessionState = undefined,
+    ids: [capacity]i64 = undefined,
+    len: usize = 0,
+
+    fn load(self: *Siblings, tx: *Tx, observation: observation_mod.Observation) !void {
+        var rows = try model.Sessions.scanIndex(tx, 2, .{
+            try toI64(observation.principal_id),
+            try toI64(observation.torrent_id),
+            observation.peer_fingerprint,
+        }, .{ .reverse = true });
+        defer rows.deinit();
+        while (self.len < capacity) {
+            const row = try rows.next() orelse break;
+            if (std.mem.eql(u8, &row.private_session_tag, &observation.session_tag)) continue;
+            self.states[self.len] = try sessionStateOf(row);
+            self.ids[self.len] = row.id;
+            self.len += 1;
+        }
+    }
+};
+
+fn sessionStateOf(row: model.AccountingSession) !reducer.SessionState {
+    return .{
+        .process_epoch = try fromI64(row.process_epoch),
+        .session_tag = row.private_session_tag,
+        .session_incarnation = try fromI64(row.session_incarnation),
+        .last_sequence = try fromI64(row.last_sequence),
+        .counter_epoch = try fromI64(row.counter_epoch),
+        .last_uploaded = try fromI64(row.last_uploaded),
+        .last_downloaded = try fromI64(row.last_downloaded),
+        .last_left = try fromI64(row.last_left),
+        .last_monotonic_seconds = try fromI64(row.last_monotonic_seconds),
+        .last_wall_seconds = row.last_seen_at,
+        .completed_in_epoch = row.completed_in_epoch,
+        .epoch_downloaded = try fromI64(row.epoch_downloaded),
+        .stopped = row.state == .stopped,
     };
 }
 
@@ -576,12 +744,17 @@ fn recordAnomalies(
             reduction.raw_download_delta != 0 and
             observation.left > prior.last_left)
             try upsertAnomaly(tx, observation, session, "left_counter_mismatch", 20, "{\"detail\":\"left_increased_with_download\"}");
-        if (reduction.disposition == .update and
-            observation.observed_monotonic_seconds >
-                prior.last_monotonic_seconds)
-        {
-            const elapsed = observation.observed_monotonic_seconds -
-                prior.last_monotonic_seconds;
+    }
+    if (reduction.disposition == .update) {
+        // Reports of two sockets can overtake each other on the way here.
+        const socket_delay_seconds = 60;
+        const elapsed = if (reduction.counted_from_seconds) |from|
+            observation.observed_monotonic_seconds -| from +| socket_delay_seconds
+        else if (previous) |prior|
+            observation.observed_monotonic_seconds -| prior.last_monotonic_seconds
+        else
+            0;
+        if (elapsed != 0) {
             if (exceedsRate(reduction.raw_upload_delta, elapsed, policy.maximum_upload_bytes_per_second))
                 try upsertAnomaly(tx, observation, session, "upload_speed_envelope", 35, "{\"detail\":\"upload_delta_above_envelope\"}");
             if (exceedsRate(reduction.raw_download_delta, elapsed, policy.maximum_download_bytes_per_second))
@@ -687,8 +860,9 @@ fn distinctCredentialSources(
     return std.math.cast(u32, sources.count()) orelse error.InvalidEvidenceCount;
 }
 
+/// Totals stop at the largest value they can hold.
 fn addTotal(value: i64, delta: u64) !i64 {
-    return std.math.add(i64, value, try toI64(delta)) catch error.AccountingValueOutOfRange;
+    return value +| try toI64(delta);
 }
 
 fn updateAggregates(
@@ -697,6 +871,7 @@ fn updateAggregates(
     session_id: i64,
     reduction: reducer.Reduction,
     session_seed_seconds: u64,
+    sibling_ids: []const i64,
 ) !void {
     const user_id = try toI64(observation.principal_id);
     const torrent_id = try toI64(observation.torrent_id);
@@ -783,12 +958,12 @@ fn updateAggregates(
         });
     }
     if (session_seed_seconds != 0) {
-        // The newest snatch of this session accrues the session's seeding.
-        var latest: ?model.Snatch = null;
-        var rows = try model.Snatches.scanIndex(tx, 0, .{session_id}, .{});
-        defer rows.deinit();
-        while (try rows.next()) |row| {
-            if (latest == null or row.id > latest.?.id) latest = row;
+        // The client's newest snatch accrues its seeding, whichever of its
+        // keys reported the completion.
+        var latest = try newestSnatch(tx, session_id);
+        for (sibling_ids) |sibling_id| {
+            const snatch = try newestSnatch(tx, sibling_id) orelse continue;
+            if (latest == null or snatch.id > latest.?.id) latest = snatch;
         }
         if (latest) |found| {
             var row = found;
@@ -796,6 +971,16 @@ fn updateAggregates(
             try model.Snatches.update(tx, row);
         }
     }
+}
+
+fn newestSnatch(tx: *Tx, session_id: i64) !?model.Snatch {
+    var latest: ?model.Snatch = null;
+    var rows = try model.Snatches.scanIndex(tx, 0, .{session_id}, .{});
+    defer rows.deinit();
+    while (try rows.next()) |row| {
+        if (latest == null or row.id > latest.?.id) latest = row;
+    }
+    return latest;
 }
 
 fn loadSeedPolicy(tx: *Tx, torrent_id: u64) !?SeedPolicySnapshot {
@@ -1097,13 +1282,13 @@ test "batch writer is cumulative, idempotent, ordered, and transactional" {
     invalid.session_tag = @splat(11);
     invalid.session_incarnation = 3;
     invalid.torrent_id = 999;
-    try std.testing.expectError(
-        error.ForeignKeyViolation,
-        applyBatch(store, &.{ valid, invalid }, testing_options, 1080),
-    );
+    const mixed = try applyBatch(store, &.{ invalid, valid, invalid }, testing_options, 1080);
+    try std.testing.expectEqual(@as(usize, 1), mixed.committed);
+    try std.testing.expectEqual(@as(usize, 2), mixed.rejected);
+    try std.testing.expectEqual(@as(u64, 999), mixed.rejection.?.torrent_id);
     var tx = try store.read();
     defer tx.deinit();
-    try std.testing.expectEqual(@as(u64, 7), try model.Ledger.count(&tx));
+    try std.testing.expectEqual(@as(u64, 8), try model.Ledger.count(&tx));
 }
 
 test "evidence policy coalesces fixed traffic identity and claim anomalies" {
@@ -1352,4 +1537,295 @@ test "overlapping sessions credit only the user-torrent seed-time union" {
     var seed_total: i64 = 0;
     for (try model.Ledger.collect(&tx, .{})) |entry| seed_total += entry.seed_seconds_delta;
     try std.testing.expectEqual(@as(i64, 150), seed_total);
+}
+
+test "a damaged record is told apart from a bad announce" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "damaged");
+    _ = try applyBatch(store, &.{fixture(1, 1)}, testing_options, 1100);
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        const key = try model.Sessions.pkKey((try model.Sessions.collect(&tx, .{}))[0]);
+        try tx.putRaw(key.bytes(), "damaged");
+        try tx.commit();
+    }
+    var unusable = fixture(3, 3);
+    unusable.uploaded = std.math.maxInt(u64);
+    const result = try applyBatch(store, &.{ fixture(2, 2), unusable }, testing_options, 1200);
+    try std.testing.expectEqual(@as(usize, 2), result.rejected);
+    try std.testing.expect(result.rejection.?.damaged);
+    try std.testing.expectEqualStrings("CorruptRecord", result.rejection.?.reason);
+    const usual = try applyBatch(store, &.{unusable}, testing_options, 1300);
+    try std.testing.expect(!usual.rejection.?.damaged);
+}
+
+test "extreme counters neither fail a batch nor overflow totals" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "extreme");
+    var first = fixture(1, 1);
+    first.uploaded = 0;
+    first.downloaded = 0;
+    var unusable = fixture(2, 2);
+    unusable.uploaded = std.math.maxInt(u64);
+    var largest = fixture(3, 3);
+    largest.uploaded = std.math.maxInt(i64);
+    largest.downloaded = std.math.maxInt(i64);
+    var again = fixture(4, 4);
+    again.uploaded = 0;
+    again.downloaded = 0;
+    var once_more = largest;
+    std.mem.writeInt(u64, once_more.observation_id[8..16], 5, .big);
+    once_more.session_sequence = 5;
+    const result = try applyBatch(store, &.{ first, unusable, largest, again, once_more }, testing_options, 1100);
+    try std.testing.expectEqual(@as(usize, 4), result.committed);
+    try std.testing.expectEqual(@as(usize, 1), result.rejected);
+    var tx = try store.read();
+    defer tx.deinit();
+    const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), totals.raw_uploaded);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), totals.credited_uploaded);
+}
+
+fn socketFixture(id: u64, sequence: u64, key: u8, uploaded: u64) observation_mod.Observation {
+    var item = fixture(id, sequence);
+    item.session_tag = @splat(key);
+    item.announce_key = key;
+    item.uploaded = uploaded;
+    item.downloaded = uploaded * 2;
+    item.observed_monotonic_seconds = 100 + sequence;
+    item.observed_wall_seconds = @intCast(1000 + sequence);
+    return item;
+}
+
+test "two sockets of one client earn the real amount once" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "sockets");
+    var batch: [14]observation_mod.Observation = .{
+        socketFixture(1, 1, 1, 0),
+        socketFixture(2, 2, 2, 0),
+        socketFixture(3, 3, 1, 1000),
+        socketFixture(4, 4, 2, 1000),
+        // The second socket now announces first, and is ahead.
+        socketFixture(5, 5, 2, 1500),
+        socketFixture(6, 6, 1, 1600),
+        // A key never seen before, without `started`.
+        socketFixture(7, 7, 3, 2000),
+        socketFixture(8, 8, 1, 2000),
+        // The client restarts with new keys.
+        socketFixture(9, 9, 4, 0),
+        socketFixture(10, 10, 5, 0),
+        socketFixture(11, 11, 4, 300),
+        socketFixture(12, 12, 5, 300),
+        // Both sockets report the completion.
+        socketFixture(13, 13, 4, 300),
+        socketFixture(14, 14, 5, 300),
+    };
+    for ([_]usize{ 0, 1, 8, 9 }) |index| batch[index].event = .started;
+    for (batch[12..]) |*item| {
+        item.left = 0;
+        item.event = .completed;
+    }
+    for (batch) |item| _ = try applyBatch(store, &.{item}, testing_options, 1100);
+    var tx = try store.read();
+    defer tx.deinit();
+    const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(@as(i64, 2300), totals.raw_uploaded);
+    try std.testing.expectEqual(@as(i64, 4600), totals.raw_downloaded);
+    try std.testing.expectEqual(@as(i64, 4600), totals.credited_uploaded);
+    try std.testing.expectEqual(@as(i64, 1), totals.snatches);
+}
+
+test "duplicate sessions stored by an earlier version converge without a second credit" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "upgrade");
+    _ = try applyBatch(store, &.{
+        socketFixture(1, 1, 1, 1000),
+        socketFixture(2, 2, 2, 1000),
+    }, testing_options, 1100);
+    {
+        // 0.3.1 counted runs separately for every key.
+        var tx = try store.write();
+        defer tx.deinit();
+        for (try model.Sessions.collect(&tx, .{})) |row| {
+            var changed = row;
+            changed.counter_epoch = if (row.announce_key == 1) 4 else 1;
+            try model.Sessions.update(&tx, changed);
+        }
+        try tx.commit();
+    }
+    _ = try applyBatch(store, &.{
+        socketFixture(3, 3, 1, 1500),
+        socketFixture(4, 4, 2, 1500),
+        socketFixture(5, 5, 2, 1700),
+        socketFixture(6, 6, 1, 1700),
+    }, testing_options, 1200);
+    var tx = try store.read();
+    defer tx.deinit();
+    const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(@as(i64, 700), totals.raw_uploaded);
+}
+
+/// Returns the raw upload credited for these observations.
+fn creditedBy(items: []const observation_mod.Observation) !i64 {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "joining");
+    _ = try applyBatch(store, items, testing_options, 1100);
+    var tx = try store.read();
+    defer tx.deinit();
+    const totals = (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(totals.raw_uploaded * 2, totals.raw_downloaded);
+    try std.testing.expectEqual(totals.raw_uploaded * 2, totals.credited_uploaded);
+    try std.testing.expectEqual(totals.raw_uploaded, totals.charged_downloaded);
+    return totals.raw_uploaded;
+}
+
+test "a socket that joins a running client loses no traffic" {
+    var items: [6]observation_mod.Observation = .{
+        socketFixture(1, 1, 1, 0),
+        socketFixture(2, 2, 1, 1000),
+        socketFixture(3, 3, 2, 5000),
+        socketFixture(4, 4, 1, 5000),
+        socketFixture(5, 5, 1, 6000),
+        socketFixture(6, 6, 2, 6000),
+    };
+    items[0].event = .started;
+    items[2].event = .started;
+    try std.testing.expectEqual(@as(i64, 6000), try creditedBy(&items));
+    // The first socket is gone and never reports again.
+    try std.testing.expectEqual(@as(i64, 6000), try creditedBy(&.{ items[0], items[1], items[2], items[5] }));
+    // A known socket that starts again beside a running one.
+    var again = socketFixture(7, 7, 1, 6500);
+    again.event = .started;
+    try std.testing.expectEqual(@as(i64, 6500), try creditedBy(&(items ++ .{ again, socketFixture(8, 8, 2, 6500) })));
+    // Repeating a start earns nothing.
+    again.uploaded = 6000;
+    again.downloaded = 12000;
+    try std.testing.expectEqual(@as(i64, 6000), try creditedBy(&(items ++ .{again})));
+}
+
+test "a new socket earns nothing after a stop, a long absence or a restart" {
+    var items: [4]observation_mod.Observation = .{
+        socketFixture(1, 1, 1, 0),
+        socketFixture(2, 2, 1, 1000),
+        socketFixture(3, 3, 1, 1000),
+        socketFixture(4, 4, 2, 5000),
+    };
+    items[0].event = .started;
+    items[3].event = .started;
+    items[2].event = .stopped;
+    items[2].flags.removed_session = true;
+    try std.testing.expectEqual(@as(i64, 1000), try creditedBy(&items));
+
+    items[2].event = .none;
+    items[2].flags.removed_session = false;
+    items[3].observed_wall_seconds = items[2].observed_wall_seconds + 1920;
+    try std.testing.expectEqual(@as(i64, 5000), try creditedBy(&items));
+    items[3].observed_wall_seconds += 1;
+    try std.testing.expectEqual(@as(i64, 1000), try creditedBy(&items));
+
+    // The client starts again at zero under a new key, and its second socket
+    // joins later.
+    items[3] = socketFixture(4, 4, 2, 0);
+    items[3].event = .started;
+    var second = socketFixture(5, 5, 3, 400);
+    second.event = .started;
+    try std.testing.expectEqual(@as(i64, 1000), try creditedBy(&items));
+    try std.testing.expectEqual(@as(i64, 1400), try creditedBy(&(items ++ .{second})));
+}
+
+test "a forgotten client that returns with an older report opens no new run" {
+    var items: [5]observation_mod.Observation = .{
+        socketFixture(1, 1, 1, 0),
+        socketFixture(2, 2, 2, 500),
+        socketFixture(3, 3, 1, 1000),
+        // The tracker lost the session; this report was overtaken.
+        socketFixture(4, 4, 2, 600),
+        socketFixture(5, 5, 3, 1000),
+    };
+    items[0].event = .started;
+    items[4].event = .started;
+    for (items[3..]) |*item| item.session_incarnation = 2;
+    try std.testing.expectEqual(@as(i64, 1000), try creditedBy(&items));
+}
+
+test "traffic counted from another key is held to the speed envelope" {
+    var fixture_store = try storage.TestStore.init(std.testing.allocator);
+    defer fixture_store.deinit(std.testing.allocator);
+    const store = &fixture_store.store;
+    try seedIdentity(store, "speed");
+    {
+        var tx = try store.write();
+        defer tx.deinit();
+        var policy = (try model.AnomalyPolicies.get(&tx, .{@as(i64, 1)})).?;
+        policy.maximum_upload_bytes_per_second = 100;
+        try model.AnomalyPolicies.update(&tx, policy);
+        try tx.commit();
+    }
+    var plausible = socketFixture(2, 2, 2, 6000);
+    plausible.event = .started;
+    var excessive = socketFixture(3, 3, 3, 60_000);
+    excessive.event = .started;
+    _ = try applyBatch(store, &.{ socketFixture(1, 1, 1, 0), plausible }, testing_options, 1100);
+    {
+        var tx = try store.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(i64, 0), try countAnomalies(&tx, "upload_speed_envelope", null));
+    }
+    _ = try applyBatch(store, &.{excessive}, testing_options, 1100);
+    var tx = try store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try countAnomalies(&tx, "upload_speed_envelope", null));
+}
+
+test "random socket orders earn exactly what the client moved" {
+    var prng = std.Random.DefaultPrng.init(0x5EC0_0032);
+    const random = prng.random();
+    for (0..200) |_| {
+        var items: std.ArrayList(observation_mod.Observation) = .empty;
+        defer items.deinit(std.testing.allocator);
+        // The model: a client run is worth its highest report.
+        var expected: u64 = 0;
+        var counter: u64 = 0;
+        var reported: u64 = 0;
+        // Zero marks a socket that is not open yet.
+        var keys: [4]u8 = @splat(0);
+        var next_key: u8 = 1;
+        for (0..40) |step| {
+            const id: u64 = step + 1;
+            if (step == 0 or random.uintLessThan(u8, 12) == 0) {
+                // The client restarts without `stopped`, at zero.
+                expected += reported;
+                counter = 0;
+                reported = 0;
+                keys = @splat(0);
+            } else counter += random.uintLessThan(u64, 1000);
+            const socket = &keys[random.uintLessThan(usize, keys.len)];
+            // An open socket may be replaced: the network changed.
+            const opens = socket.* == 0 or random.uintLessThan(u8, 8) == 0;
+            if (opens) {
+                socket.* = next_key;
+                next_key += 1;
+            }
+            var item = socketFixture(id, id, socket.*, counter);
+            if (opens) item.event = .started;
+            // Announces are up to half an interval apart.
+            item.observed_wall_seconds = @intCast(1000 + id * 900);
+            item.observed_monotonic_seconds = 100 + id * 900;
+            reported = counter;
+            try items.append(std.testing.allocator, item);
+        }
+        expected += reported;
+        try std.testing.expectEqual(@as(i64, @intCast(expected)), try creditedBy(items.items));
+    }
 }

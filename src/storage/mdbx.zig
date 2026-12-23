@@ -150,6 +150,14 @@ pub const Env = struct {
         return .{ .handle = raw.?, .read_only = false };
     }
 
+    /// Starts a write transaction inside `parent`, which must not be used until
+    /// the child ends. Aborting the child undoes only the child's changes.
+    pub fn beginChild(self: *Env, parent: Txn) !Txn {
+        var raw: ?*c.MDBX_txn = null;
+        try check(c.mdbx_txn_begin_ex(self.handle, parent.handle, c.MDBX_TXN_READWRITE, &raw, null));
+        return .{ .handle = raw.?, .read_only = false };
+    }
+
     /// Consistent online copy. `compact` rewrites pages densely.
     pub fn copyTo(self: *Env, destination: []const u8, compact: bool) !void {
         var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;

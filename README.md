@@ -222,8 +222,8 @@ Before you plan for that scale:
   the operating system; 16 GB is a sensible starting point. Memory per peer
   rises when most swarms have only one or two peers.
 - **Many networks:** the rate limiter is on by default. It remembers at most
-  100,000 source networks (IPv4 /24 or IPv6 /64) and refuses new ones when it
-  is full. A large public tracker must raise `rate_limits.max_prefixes` to
+  100,000 source networks (IPv4 /24 or IPv6 /64) and gives new ones
+  a shared, coarser limit when it is full. A large public tracker should raise `rate_limits.max_prefixes` to
   reach these numbers. Idle networks are dropped after 10 minutes, plus a few
   minutes for the clean-up, however large the table is.
 - **Above 20 million:** raise `max_peers` and `max_sessions`, and `max_swarms`

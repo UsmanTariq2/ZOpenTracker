@@ -216,7 +216,10 @@ fn parseAnnounce(
         } else if (std.mem.eql(u8, field.name, "left")) {
             if (seen.left) return error.DuplicateField;
             seen.left = true;
-            result.left = parseUnsigned(u64, field.value) catch return error.InvalidInteger;
+            const left = parseUnsigned(u64, field.value) catch return error.InvalidInteger;
+            // Clients that do not know the size yet (magnet links) send huge
+            // values. Only zero or not zero matters, and i64 can be stored.
+            result.left = @min(left, std.math.maxInt(i64));
         } else if (std.mem.eql(u8, field.name, "event")) {
             if (seen.event) return error.DuplicateField;
             seen.event = true;

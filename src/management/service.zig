@@ -5409,12 +5409,12 @@ fn reconcile(tx: *Tx) !Reconciliation {
             const user = try users.getOrPutValue(allocator, entry.user_id, .{});
             const pair = try pairs.getOrPutValue(allocator, .{ .user_id = entry.user_id, .torrent_id = entry.torrent_id }, .{});
             inline for (.{ user.value_ptr, pair.value_ptr }) |aggregate| {
-                aggregate.raw_uploaded +%= entry.raw_upload_delta;
-                aggregate.raw_downloaded +%= entry.raw_download_delta;
-                aggregate.credited_uploaded +%= entry.credited_upload_delta;
-                aggregate.charged_downloaded +%= entry.charged_download_delta;
-                aggregate.seed_seconds +%= entry.seed_seconds_delta;
-                aggregate.snatches +%= completion;
+                aggregate.raw_uploaded +|= entry.raw_upload_delta;
+                aggregate.raw_downloaded +|= entry.raw_download_delta;
+                aggregate.credited_uploaded +|= entry.credited_upload_delta;
+                aggregate.charged_downloaded +|= entry.charged_download_delta;
+                aggregate.seed_seconds +|= entry.seed_seconds_delta;
+                aggregate.snatches +|= completion;
             }
         }
     }
@@ -5424,12 +5424,12 @@ fn reconcile(tx: *Tx) !Reconciliation {
         while (try it.next()) |adjustment| {
             report.adjustment_rows += 1;
             const user = try users.getOrPutValue(allocator, adjustment.user_id, .{});
-            user.value_ptr.credited_uploaded +%= adjustment.upload_credit_delta;
-            user.value_ptr.charged_downloaded +%= adjustment.download_charge_delta;
+            user.value_ptr.credited_uploaded +|= adjustment.upload_credit_delta;
+            user.value_ptr.charged_downloaded +|= adjustment.download_charge_delta;
             if (adjustment.torrent_id) |torrent_id| {
                 const pair = try pairs.getOrPutValue(allocator, .{ .user_id = adjustment.user_id, .torrent_id = torrent_id }, .{});
-                pair.value_ptr.credited_uploaded +%= adjustment.upload_credit_delta;
-                pair.value_ptr.charged_downloaded +%= adjustment.download_charge_delta;
+                pair.value_ptr.credited_uploaded +|= adjustment.upload_credit_delta;
+                pair.value_ptr.charged_downloaded +|= adjustment.download_charge_delta;
             }
         }
     }
@@ -5439,8 +5439,8 @@ fn reconcile(tx: *Tx) !Reconciliation {
         while (try it.next()) |entry| {
             report.bonus_rows += 1;
             const user = try users.getOrPutValue(allocator, entry.user_id, .{});
-            user.value_ptr.credited_uploaded +%= entry.upload_credit_delta;
-            user.value_ptr.bonus +%= entry.micropoints_delta;
+            user.value_ptr.credited_uploaded +|= entry.upload_credit_delta;
+            user.value_ptr.bonus +|= entry.micropoints_delta;
             const sourced = std.mem.eql(u8, entry.kind, "accrual") or
                 std.mem.eql(u8, entry.kind, "automatic_redemption");
             if (sourced) {

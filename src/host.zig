@@ -79,6 +79,7 @@ pub const Host = struct {
     server: ?*server_mod.Server = null,
     running: std.atomic.Value(bool) = .init(false),
     exited: std.atomic.Value(bool) = .init(false),
+    stop_requested: std.atomic.Value(bool) = .init(false),
 
     pub fn init(io: std.Io) Host {
         return .{ .io = io };
@@ -95,6 +96,7 @@ pub const Host = struct {
         self.running.store(true, .release);
         defer {
             self.running.store(false, .release);
+            self.stop_requested.store(false, .release);
             self.exited.store(true, .release);
         }
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -113,6 +115,8 @@ pub const Host = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         self.server = server;
+        // Starting cleared the process-wide request; ours still counts.
+        if (server != null and self.stop_requested.load(.acquire)) shutdown.request();
     }
 
     /// Waits until every listener and worker has started.
@@ -134,9 +138,10 @@ pub const Host = struct {
         return server.ready.load(.acquire);
     }
 
-    /// Requests a bounded graceful shutdown; `run` then returns.
+    /// Requests a bounded graceful shutdown; `run` then returns. Before or
+    /// during the start of `run`, it ends the service as soon as it is up.
     pub fn stop(self: *Host) void {
-        _ = self;
+        if (!self.exited.load(.acquire)) self.stop_requested.store(true, .release);
         shutdown.request();
     }
 

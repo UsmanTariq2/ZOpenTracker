@@ -163,7 +163,8 @@ Limits: request field section ≤ 16 KiB (nghttp3 `max_field_section_size`),
 tracker request body ≤ 16 KiB (bodies are rejected like on TCP), management
 body ≤ `management_protocol.max_request_bytes`. Responses over the limit
 reset the stream. A full scrape over HTTP/3 is buffered up to
-`min(full_scrape.max_response_bytes + 4 KiB, 64 MiB)`.
+`min(full_scrape.max_response_bytes + 4 KiB, 64 MiB)`, and refused while clients
+have yet to take 1 MiB or more of earlier responses.
 
 ### Client address for policy
 
@@ -180,7 +181,11 @@ connection or reach announce handling.
   handshakes (`rate_limits`). The management listener uses the management
   source limiter. Refused connections are closed with `H3_EXCESSIVE_LOAD`.
 * `http3.max_connections` (≤ 256) bounds live QUIC connections per listener.
-  OpenSSL's pending-connection queue is bounded to the same value.
+  OpenSSL's pending-connection queue is bounded to the same value. With rate
+  limits on, one network (IPv4 `/24` or IPv6 `/48`) may have an eighth of
+  them, at least four. Loopback, private and other local addresses are exempt.
+  When the places are taken, the connection that has been without a request
+  for longest, and for at least two seconds, is closed for a new one.
 * Each request still passes the per-source request rate limiter inside
   `handleConnection`, exactly like TCP.
 * Each connection may open 100 concurrent request streams. The QPACK dynamic
@@ -272,9 +277,9 @@ real-time attacks, and public CAs don't issue them yet.
 
 **Certificate reload.** `POST /admin/v1/tls-reload` builds and validates a
 new TCP context, then swaps it atomically (`tls_generation`). The HTTP/3
-engine notices the generation change on its own thread. It validates the
-same files in a scratch QUIC context and then installs them in the
-listener's context. New QUIC connections use the new certificate; existing
+engine notices the generation change on its own thread and loads the same
+files into a new QUIC context. New connections take their certificate from it,
+so the key type may change, for example from ECDSA to RSA; existing
 connections finish on the old one. If validation fails, the old certificate
 stays in place and the failure is logged.
 

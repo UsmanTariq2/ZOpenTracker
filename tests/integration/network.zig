@@ -189,6 +189,115 @@ test "dual-stack HTTP, UDP, burst, route isolation and local management" {
     try t.stopGraceful(f.api(), p);
 }
 
+fn openSlow(h: *Harness, port: u16) !std.Io.net.Stream {
+    const stream = try h.tcpConnect(.ip6, port, 2000);
+    errdefer stream.close(h.io);
+    try sendPart(h, stream, "GET /announce?");
+    return stream;
+}
+
+fn sendPart(h: *Harness, stream: std.Io.net.Stream, bytes: []const u8) !void {
+    var buffer: [32]u8 = undefined;
+    var writer = stream.writer(h.io, &buffer);
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+}
+
+fn keepDripping(h: *Harness, streams: []const std.Io.net.Stream, stop: *std.atomic.Value(bool)) void {
+    while (!stop.load(.acquire)) {
+        for (streams) |stream| sendPart(h, stream, "x") catch {};
+        t.sleepMs(h.io, 200);
+    }
+}
+
+test "slow clients neither block others for long nor delay a stop" {
+    const h = try Harness.create("slow-clients");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const f = try Fixture.init(h, .dual_stack);
+    var config = try h.loadJson(f.config);
+    h.setJson(&config, "network.tcp_workers", 4);
+    h.setJson(&config, "network.header_timeout_seconds", 4);
+    h.setJson(&config, "rate_limits.enabled", true);
+    try h.writeJsonValue(f.config, config);
+    const p = try f.start("slow-clients");
+
+    var slow: [12]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    defer for (slow[0..opened]) |stream| stream.close(h.io);
+    // Local addresses have no share, so these take every worker. They make way
+    // after two seconds.
+    for (slow[0..4]) |*stream| {
+        stream.* = try openSlow(h, f.tracker_port);
+        opened += 1;
+    }
+    const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x61), "-ZO0001-SLOW-PEER-01", 6881), 3500);
+    try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "slow clients blocked another client", .{});
+
+    // Single bytes do not extend the time for a request.
+    for (slow[4..8]) |*stream| {
+        stream.* = try openSlow(h, f.tracker_port);
+        opened += 1;
+    }
+    const started = t.nowMs(h.io);
+    while (true) {
+        try t.check(t.nowMs(h.io) - started < 5500, "a dripping request outlived its deadline", .{});
+        sendPart(h, slow[4], "x") catch break;
+        t.sleepMs(h.io, 200);
+    }
+    for (slow[8..]) |*stream| {
+        stream.* = try openSlow(h, f.tracker_port);
+        opened += 1;
+    }
+    // The grace period is 4 seconds, for all of them together.
+    var stop: std.atomic.Value(bool) = .init(false);
+    const drip = try std.Thread.spawn(.{}, keepDripping, .{ h, slow[5..], &stop });
+    defer {
+        stop.store(true, .release);
+        drip.join();
+    }
+    t.sleepMs(h.io, 200);
+    try t.apiShutdown(f.api(), p, 6000);
+}
+
+test "a slow full scrape does not hold up a reload or announces" {
+    const h = try Harness.create("slow-scrape");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const f = try Fixture.init(h, .dual_stack);
+    var config = try h.loadJson(f.config);
+    h.setJson(&config, "tracker.max_swarms", 65536);
+    h.setJson(&config, "tracker.max_peers", 65536);
+    h.setJson(&config, "tracker.full_scrape", .{
+        .enabled = true,
+        .max_concurrent = 1,
+        .max_entries = 65536,
+        .max_response_bytes = 8 * 1024 * 1024,
+    });
+    h.setJson(&config, "network.write_timeout_seconds", 4);
+    try h.writeJsonValue(f.config, config);
+    const p = try f.start("slow-scrape");
+    _ = try h.runOk(&.{ h.loadgen, "--port", h.fmt("{d}", .{f.tracker_port}), "--requests", "60000", "--swarms", "60000", "--peers", "60000", "--start", "0", "--window", "64" }, 20_000);
+
+    const reader = try h.tcpConnect(.ip6, f.tracker_port, 2000);
+    defer reader.close(h.io);
+    t.shrinkReceiveBuffer(h.io, reader, 4096);
+    var buffer: [64]u8 = undefined;
+    var writer = reader.writer(h.io, &buffer);
+    try writer.interface.writeAll("GET /scrape HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try writer.interface.flush();
+    t.sleepMs(h.io, 300);
+    const active = try f.api().get("metrics");
+    try t.check(t.metric(active, "zopentracker_active_full_scrapes") == 1, "the full scrape is not in progress", .{});
+    const started = t.nowMs(h.io);
+    const reload = try f.api().postStatus("reload", "{}", null);
+    try t.check(reload.status == 200, "reload failed: {d}", .{reload.status});
+    const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x71), "-ZO0001-SCRAPE-PEER1", 6881), 5000);
+    try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "announce failed during a full scrape", .{});
+    try t.check(t.nowMs(h.io) - started < 2000, "a slow full scrape held up the tracker", .{});
+    try t.stopGraceful(f.api(), p);
+}
+
 test "IPv6-only listener rejects IPv4 and stops through the API" {
     const h = try Harness.create("ipv6-only");
     defer h.destroy();

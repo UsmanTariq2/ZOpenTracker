@@ -15,6 +15,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "init")) return runInit(init, allocator, args);
     if (std.mem.eql(u8, args[1], "database")) return runDatabase(allocator, args);
     if (std.mem.eql(u8, args[1], "backup")) return runBackup(init.io, allocator, args);
+    if (std.mem.eql(u8, args[1], "break-evaluation")) return breakEvaluation(allocator, args);
     if (std.mem.eql(u8, args[1], "tls")) return runTls(init.io, allocator, args);
 
     var check_only = false;
@@ -118,6 +119,26 @@ fn runDatabase(
         "database {s} succeeded: schema version {d}\n",
         .{ command, version },
     );
+}
+
+/// Stores an anomaly of an unknown kind, which the heuristic evaluation of a
+/// running tracker cannot process.
+fn breakEvaluation(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    if (args.len != 3) return error.MissingDatabasePath;
+    var store = try zt.control_store.Store.open(allocator, args[2], false);
+    defer store.close();
+    var tx = try store.write();
+    defer tx.deinit();
+    _ = try zt.control_store.model.Anomalies.insert(&tx, .{
+        .user_id = 1,
+        .kind = "unknown",
+        .severity = 1,
+        .evidence_json = "{}",
+        .first_seen_at = 1,
+        .last_seen_at = 1,
+        .state = .open,
+    });
+    try tx.commit();
 }
 
 fn runBackup(

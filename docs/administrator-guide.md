@@ -86,6 +86,19 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 | `write_timeout_seconds` | `10` | Response write deadline |
 | `shutdown_grace_seconds` | `20` | Maximum graceful drain interval |
 
+Each connection occupies a worker while its request arrives. With rate limits
+on, one network (IPv4 `/24` or IPv6 `/48`) may occupy a quarter of the workers,
+at least one, and have 64 connections open (or `rate_limits.burst`, if that is
+more); its other connections wait or are closed. This keeps one network from
+blocking the others, not several networks together. Loopback, private,
+link-local and unique local addresses and `100.64.0.0/10` have no such limits,
+because a proxy, a container network or a router there can stand for all
+clients. A proxy or NAT with a public address counts as one network. A
+connection that has not sent its request or finished its handshake after two
+seconds is closed if another one could use its worker. At most 768 connections
+are accepted at a time; more wait in the system's backlog. Remote management
+shares its workers in the same way.
+
 Explicit TCP worker counts may be 1–64 and cannot exceed connection capacity.
 The header, write, and TLS handshake timeouts must fit inside the shutdown
 deadline.
@@ -222,6 +235,13 @@ administrators because they are part of the management API.
 IPv4 is grouped by `/24`; IPv6 is grouped by `/64`. These are anti-abuse and
 bounded-state controls, not process-wide throughput limits. Raise them only
 after observing legitimate-client behavior and memory use.
+
+When `max_prefixes` networks are tracked, those keep their place. New networks
+are still served and limited, in counters of a fixed size, and then also share
+the limit of the wider network they belong to: 8 bursts per IPv6 `/48`, 128 per
+IPv6 `/32` and 64 per IPv4 `/16`, in the time one burst takes to refill (4
+seconds by default). Customers of a large provider can reach that together, but
+only while the table is full.
 
 ### `accounting`
 
@@ -569,8 +589,8 @@ Planning figures (the first is measured, the others are calculated):
 - **UDP connects:** real clients usually connect again before each announce.
   `udp.connect_replies_per_second` (100,000 by default) therefore allows about
   180 million UDP announces per 1,800-second interval.
-- **Source networks:** with rate limits on, a request from a new /24 or /64 is
-  refused while `rate_limits.max_prefixes` (100,000) networks are tracked.
+- **Source networks:** with rate limits on, new /24 and /64 networks share
+  wider limits while `rate_limits.max_prefixes` (100,000) networks are tracked.
   Networks idle for 10 minutes are dropped within about another 4 minutes and
   20 seconds, whatever the size of the table. Set the limit above the number of
   networks you expect within 15 minutes, and watch

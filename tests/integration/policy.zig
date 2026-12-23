@@ -114,6 +114,74 @@ fn expectAll(text: []const u8, needles: []const []const u8) !void {
     for (needles) |needle| try t.expectContains(text, needle);
 }
 
+test "bans and passkeys expire although an evaluation keeps failing" {
+    const h = try Harness.create("failed-evaluation");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "evaluation-admin");
+    m.set("network.mode", "dual_stack");
+    m.set("network.bind", "::");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    m.set("private.enabled", true);
+    m.set("private.allow_insecure_plaintext", true);
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+    _ = try h.driverOk(&.{ "break-evaluation", h.path("data/zopentracker.db") });
+    const p = try m.start("failed-evaluation");
+    const f: Fixture = .{ .h = h, .port = m.tracker_port };
+    const api = m.api();
+    _ = try api.post("groups", .{ .name = "members" }, "evaluation-group");
+    const user = try api.post("users", .{ .name = "alice", .issue_http_passkey = true }, "evaluation-user");
+    const passkey = (try t.expectFind(user, "\"http_passkey\":\"%\"")).get(0);
+    _ = try api.post("user-groups", .{ .user = "alice", .group = "members", .action = "add" }, "evaluation-user-group");
+    _ = try api.post("torrents", .{ .info_hash = hash, .size_bytes = 1, .access = "private" }, "evaluation-torrent");
+    _ = try api.post("torrent-groups", .{ .info_hash = hash, .group = "members", .action = "add" }, "evaluation-torrent-group");
+    try expectAccepted(try f.privateAnnounce(udp_peer, passkey, 0, 0, 1, "started"), "announce before the ban");
+
+    _ = try api.post("bans", .{ .subject_type = "ip", .subject = "::1", .reason = "expiry fixture", .expires_in_seconds = @as(?u64, 2) }, "evaluation-ban");
+    try expectRejected(try f.privateAnnounce(udp_peer, passkey, 0, 0, 1, ""), "announce during the ban");
+    for (0..60) |_| {
+        t.sleepMs(h.io, 100);
+        if (!failed(try f.privateAnnounce(udp_peer, passkey, 0, 0, 1, ""))) break;
+    } else return t.fail("the ban outlived its time", .{});
+
+    const credential = try t.expectFind(try api.get("user-passkeys"), "\"id\":#");
+    _ = try api.post("user-passkey-expire", .{ .credential_id = credential.int(0), .expires_in_seconds = 1 }, "evaluation-expire");
+    for (0..60) |_| {
+        t.sleepMs(h.io, 100);
+        if (failed(try f.privateAnnounce(udp_peer, passkey, 0, 0, 1, ""))) break;
+    } else return t.fail("the passkey outlived its time", .{});
+    try t.expectContains(p.log(), "heuristic response evaluation failed: UnknownAnomalyKind");
+    try t.stopGraceful(api, p);
+}
+
+test "a stop while an evaluation waits for the database writer" {
+    const h = try Harness.create("stop-while-waiting");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "waiting-admin");
+    m.set("network.mode", "dual_stack");
+    m.set("network.bind", "::");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    m.set("private.enabled", true);
+    m.set("private.allow_insecure_plaintext", true);
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+    const database = h.path("data/zopentracker.db");
+    _ = try h.driverOk(&.{ "break-evaluation", database });
+    const p = try m.start("stop-while-waiting");
+    const holder = try h.spawn("writer-lock", &.{ h.storage_fault, "hold-write-lock", database, h.path("writer-lock.ready"), "20000" }, .{});
+    for (0..1000) |_| {
+        if (t.contains(p.log(), "heuristic response evaluation postponed")) break;
+        t.sleepMs(h.io, 5);
+    } else return t.fail("no evaluation waited for the writer", .{});
+    // It waits again for 100 ms, one second later.
+    t.sleepMs(h.io, 1040);
+    try t.stopGraceful(m.api(), p);
+    try t.check(!holder.exited(), "the writer became free before the stop", .{});
+    holder.stop(2000);
+}
+
 test "private tracking, accounting, fault recovery and client policy" {
     const h = try Harness.create("policy");
     defer h.destroy();

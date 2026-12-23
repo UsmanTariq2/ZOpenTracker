@@ -21,6 +21,10 @@ const Shard = struct {
     removals: maintenance.Removals = .{},
 };
 
+/// Token buckets per source network, or per management token.
+///
+/// The table holds `max_prefixes` of them. When it is full, sources in it keep
+/// their place and new ones are counted in `Overflow`, which has a fixed size.
 pub const RateLimiter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -31,6 +35,9 @@ pub const RateLimiter = struct {
     max_prefixes: usize,
     bucket_count: std.atomic.Value(usize) = .init(0),
     prune_cursor: std.atomic.Value(usize) = .init(0),
+    /// Allocated the first time the table is full.
+    overflow: std.atomic.Value(?*Overflow) = .init(null),
+    overflow_mutex: std.Io.Mutex = .init,
 
     pub fn init(
         io: std.Io,
@@ -56,6 +63,7 @@ pub const RateLimiter = struct {
             shard.buckets.deinit(self.allocator);
             shard.sweep_keys.deinit(self.allocator);
         }
+        if (self.overflow.load(.monotonic)) |overflow| overflow.destroy(self.allocator);
         self.* = undefined;
     }
 
@@ -75,6 +83,12 @@ pub const RateLimiter = struct {
     }
 
     fn allowKey(self: *RateLimiter, key: Key, now_seconds: u64) bool {
+        return self.allowTracked(key, now_seconds) orelse
+            self.allowOverflow(key, now_seconds);
+    }
+
+    /// Null when there is no room for a new entry.
+    fn allowTracked(self: *RateLimiter, key: Key, now_seconds: u64) ?bool {
         const shard = self.shardFor(key);
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
@@ -91,10 +105,10 @@ pub const RateLimiter = struct {
             return true;
         }
 
-        if (!self.reserveBucket()) return false;
+        if (!self.reserveBucket()) return null;
         shard.sweep_keys.append(self.allocator, key) catch {
             _ = self.bucket_count.fetchSub(1, .monotonic);
-            return false;
+            return null;
         };
         shard.buckets.put(self.allocator, key, .{
             .tokens = self.burst - 1,
@@ -104,9 +118,27 @@ pub const RateLimiter = struct {
         }) catch {
             _ = shard.sweep_keys.pop();
             _ = self.bucket_count.fetchSub(1, .monotonic);
-            return false;
+            return null;
         };
         return true;
+    }
+
+    fn allowOverflow(self: *RateLimiter, key: Key, now_seconds: u64) bool {
+        const overflow = self.overflow.load(.acquire) orelse created: {
+            self.overflow_mutex.lockUncancelable(self.io);
+            defer self.overflow_mutex.unlock(self.io);
+            if (self.overflow.load(.acquire)) |existing| break :created existing;
+            const new = Overflow.create(
+                self.io,
+                self.allocator,
+                self.max_prefixes,
+                self.rate,
+                self.burst,
+            ) catch return false;
+            self.overflow.store(new, .release);
+            break :created new;
+        };
+        return overflow.allow(key, now_seconds);
     }
 
     /// Drops entries last used before the cutoff and looks at up to `budget`
@@ -214,6 +246,102 @@ fn removeBucketLocked(shard: *Shard, key: Key) void {
     if (shard.sweep_cursor > shard.sweep_keys.items.len)
         shard.sweep_cursor = shard.sweep_keys.items.len;
 }
+
+/// Counts requests of sources that found no room in the full table, in a
+/// count-min sketch like the one of `ConnectLimiter` below: constant time, no
+/// allocation, and collisions can only limit a source early. A source may send
+/// `burst` requests in each window, which is as long as that burst takes to
+/// refill.
+///
+/// Whoever fills the table owns many networks, so new sources also share the
+/// limits of wider ones: 8 bursts per IPv6 /48, 128 per IPv6 /32 and 64 per
+/// IPv4 /16. Large providers have many customers in one of those. They can
+/// reach that limit together, but only while the table is full, and only
+/// those without a place in it.
+const Overflow = struct {
+    slots: []std.atomic.Value(u32),
+    burst: u32,
+    window_seconds: u64,
+    base_seed: u64,
+    seed: std.atomic.Value(u64),
+    window: std.atomic.Value(u64) = .init(0),
+
+    fn create(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        max_prefixes: usize,
+        rate: u32,
+        burst: u32,
+    ) !*Overflow {
+        const self = try allocator.create(Overflow);
+        errdefer allocator.destroy(self);
+        const slots = try allocator.alloc(
+            std.atomic.Value(u32),
+            std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(max_prefixes, 8 * 1024, 64 * 1024)),
+        );
+        @memset(slots, .init(0));
+        var seed: u64 = undefined;
+        io.random(std.mem.asBytes(&seed));
+        self.* = .{
+            .slots = slots,
+            .burst = burst,
+            .window_seconds = @max(1, (@as(u64, burst) + rate -| 1) / @max(rate, 1)),
+            .base_seed = seed,
+            .seed = .init(seed),
+        };
+        return self;
+    }
+
+    fn destroy(self: *Overflow, allocator: std.mem.Allocator) void {
+        allocator.free(self.slots);
+        allocator.destroy(self);
+    }
+
+    fn allow(self: *Overflow, key: Key, now_seconds: u64) bool {
+        self.advance(now_seconds / self.window_seconds);
+        const Level = struct { length: usize, bursts: u32 };
+        const levels: []const Level = switch (key[0]) {
+            4 => &.{ .{ .length = 2, .bursts = 64 }, .{ .length = key.len - 1, .bursts = 1 } },
+            6 => &.{ .{ .length = 4, .bursts = 128 }, .{ .length = 6, .bursts = 8 }, .{ .length = key.len - 1, .bursts = 1 } },
+            else => &.{.{ .length = key.len - 1, .bursts = 1 }},
+        };
+        // Only served requests count, so what one source is refused does not
+        // use up the wider limits it shares with others.
+        var counters: [3][2]*std.atomic.Value(u32) = undefined;
+        for (levels, counters[0..levels.len]) |level, *pair| {
+            pair.* = self.countersFor(key, level.length);
+            if (@min(pair[0].load(.monotonic), pair[1].load(.monotonic)) >= self.burst *| level.bursts)
+                return false;
+        }
+        for (counters[0..levels.len]) |pair| {
+            for (pair) |counter| _ = counter.fetchAdd(1, .monotonic);
+        }
+        return true;
+    }
+
+    /// The counters for the first `length` bytes of the address.
+    fn countersFor(self: *Overflow, key: Key, length: usize) [2]*std.atomic.Value(u32) {
+        var bytes: [key.len + 1]u8 = @splat(0);
+        bytes[0] = @intCast(length);
+        @memcpy(bytes[1..][0 .. length + 1], key[0 .. length + 1]);
+        const hash = std.hash.Wyhash.hash(self.seed.load(.monotonic), &bytes);
+        const mask = self.slots.len - 1;
+        const first: usize = @intCast(hash & mask);
+        var second: usize = @intCast((hash >> 32) & mask);
+        if (second == first) second ^= 1;
+        return .{ &self.slots[first], &self.slots[second] };
+    }
+
+    /// The first caller in a new window clears the counters and rekeys, so
+    /// that nobody collides with the same source for long.
+    fn advance(self: *Overflow, window: u64) void {
+        const current = self.window.load(.monotonic);
+        if (window <= current) return;
+        if (self.window.cmpxchgStrong(current, window, .monotonic, .monotonic) != null) return;
+        self.seed.store(std.hash.Wyhash.hash(self.base_seed, std.mem.asBytes(&window)), .monotonic);
+        for (self.slots) |*slot| slot.store(0, .monotonic);
+    }
+};
 
 /// Lossy limiter for BEP 15 connect requests, which arrive before any
 /// proof of address ownership and so must cost almost nothing.
@@ -420,8 +548,63 @@ test "principal token buckets are independent and bounded" {
     try std.testing.expect(limiter.allowPrincipal(42, 10));
     try std.testing.expect(!limiter.allowPrincipal(42, 10));
     try std.testing.expect(limiter.allowPrincipal(43, 10));
-    try std.testing.expect(!limiter.allowPrincipal(44, 10));
     try std.testing.expect(limiter.allowPrincipal(42, 11));
+    // Without a place in the table, but limited all the same.
+    try std.testing.expect(limiter.allowPrincipal(44, 11));
+    try std.testing.expect(limiter.allowPrincipal(44, 11));
+    try std.testing.expect(!limiter.allowPrincipal(44, 11));
+    try std.testing.expectEqual(@as(usize, 2), limiter.bucket_count.load(.monotonic));
+}
+
+fn v6Network(network: u64) types.IpAddress {
+    var bytes: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], network, .big);
+    return .{ .v6 = bytes };
+}
+
+test "a full table keeps its sources and still serves and limits new ones" {
+    var limiter = RateLimiter.init(std.testing.io, std.testing.allocator, 20, 80, 1000);
+    defer limiter.deinit();
+    const known: types.IpAddress = .{ .v4 = .{ 192, 0, 2, 1 } };
+    try std.testing.expect(limiter.allow(known, 100));
+    // Many networks of one provider fill the table and go on.
+    const flood: u64 = 0x2001_0db8 << 32;
+    var admitted: usize = 0;
+    for (0..200_000) |i| admitted += @intFromBool(limiter.allow(v6Network(flood + i * 7), 100));
+    try std.testing.expectEqual(@as(usize, 1000), limiter.bucket_count.load(.monotonic));
+    try std.testing.expect(admitted <= 999 + 128 * 80);
+
+    for (0..79) |_| try std.testing.expect(limiter.allow(known, 100));
+    try std.testing.expect(!limiter.allow(known, 100));
+    for ([_]types.IpAddress{
+        v6Network(0x2a00_0001_0002_0003),
+        .{ .v4 = .{ 198, 51, 100, 1 } },
+    }, [_]u64{ 100, 104 }) |new, now| {
+        // The flood in the same counters may cost a few of the 80.
+        var served: usize = 0;
+        for (0..200) |_| served += @intFromBool(limiter.allow(new, now));
+        try std.testing.expect(served >= 60 and served <= 80);
+        try std.testing.expect(limiter.allow(new, now + 4));
+    }
+    // One /48 is limited as a whole.
+    admitted = 0;
+    for (0..5000) |i| admitted += @intFromBool(limiter.allow(v6Network((0x2a00_0001_0005 << 16) + i), 112));
+    try std.testing.expect(admitted <= 8 * 80 and admitted >= 8 * 80 - 80);
+}
+
+test "a flooding network leaves its neighbours room in a full table" {
+    var limiter = RateLimiter.init(std.testing.io, std.testing.allocator, 20, 80, 1);
+    defer limiter.deinit();
+    try std.testing.expect(limiter.allow(.{ .v4 = .{ 192, 0, 2, 1 } }, 100));
+    var admitted: usize = 0;
+    for (0..5200) |_| admitted += @intFromBool(limiter.allow(.{ .v4 = .{ 198, 51, 0, 1 } }, 100));
+    try std.testing.expectEqual(@as(usize, 80), admitted);
+    for (1..200) |i|
+        try std.testing.expect(limiter.allow(.{ .v4 = .{ 198, 51, @intCast(i), 1 } }, 100));
+    // The same for an IPv6 /64 and the others of its /48.
+    const site: u64 = 0x2a00_0001_0005 << 16;
+    for (0..5200) |_| _ = limiter.allow(v6Network(site), 100);
+    for (1..200) |i| try std.testing.expect(limiter.allow(v6Network(site + i), 100));
 }
 
 test "small prune budgets eventually reclaim all stale prefixes" {

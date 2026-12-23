@@ -5,6 +5,7 @@ const queue_mod = @import("spsc_queue.zig");
 const reducer = @import("reducer.zig");
 const writer = @import("writer.zig");
 const storage = @import("../storage/control_store.zig");
+const log = @import("../logging.zig");
 
 pub const State = enum(u8) {
     healthy,
@@ -70,6 +71,7 @@ pub const Pipeline = struct {
     evidence_pruned_total: std.atomic.Value(u64) = .init(0),
     evidence_prune_failure_total: std.atomic.Value(u64) = .init(0),
     last_evidence_prune_wall_seconds: std.atomic.Value(i64) = .init(0),
+    rejected_total: std.atomic.Value(u64) = .init(0),
     batch_pending: std.atomic.Value(usize) = .init(0),
     reconciliation_active: std.atomic.Value(bool) = .init(false),
     admission_inflight: std.atomic.Value(usize) = .init(0),
@@ -361,6 +363,7 @@ pub const Pipeline = struct {
         var consecutive_commit_failures: u8 = 0;
         var reported_unpersisted_stops: u64 = 0;
         var last_evidence_prune: i64 = 0;
+        var rejections: Rejections = .{};
         var last_commit = std.Io.Clock.awake.now(self.io);
         while (true) {
             while (batch_len < self.batch_buffer.len) {
@@ -387,24 +390,18 @@ pub const Pipeline = struct {
                         &self.store,
                         unpersisted_stops - reported_unpersisted_stops,
                         std.Io.Clock.real.now(self.io).toSeconds(),
-                    ) catch {
+                    ) catch |err| {
                         _ = self.incident_persist_failure_total.fetchAdd(
                             1,
                             .monotonic,
                         );
                         consecutive_commit_failures +|= 1;
-                        self.state_value.store(
-                            @backingInt(State.degraded),
-                            .release,
-                        );
+                        self.enter(.degraded, @errorName(err));
                         if (stopping and
                             consecutive_commit_failures >=
                                 max_drain_commit_attempts)
                         {
-                            self.state_value.store(
-                                @backingInt(State.failed),
-                                .release,
-                            );
+                            self.enter(.failed, @errorName(err));
                             return;
                         }
                         try self.io.sleep(.fromMilliseconds(100), .awake);
@@ -412,13 +409,7 @@ pub const Pipeline = struct {
                     };
                     reported_unpersisted_stops = unpersisted_stops;
                     consecutive_commit_failures = 0;
-                    self.state_value.store(
-                        @backingInt(if (stopping)
-                            State.draining
-                        else
-                            State.healthy),
-                        .release,
-                    );
+                    self.enter(if (stopping) .draining else .healthy, "");
                 }
                 const requested = self.reconciliation_requested.load(
                     .acquire,
@@ -485,21 +476,15 @@ pub const Pipeline = struct {
                         .seed_grace_seconds = self.options.seed_grace_seconds,
                     },
                     committed_at,
-                ) catch {
+                ) catch |err| {
                     _ = self.commit_failure_total.fetchAdd(1, .monotonic);
                     consecutive_commit_failures +|= 1;
-                    self.state_value.store(
-                        @backingInt(State.degraded),
-                        .release,
-                    );
+                    self.enter(.degraded, @errorName(err));
                     if (stopping and
                         consecutive_commit_failures >=
                             max_drain_commit_attempts)
                     {
-                        self.state_value.store(
-                            @backingInt(State.failed),
-                            .release,
-                        );
+                        self.enter(.failed, @errorName(err));
                         return;
                     }
                     try self.io.sleep(.fromMilliseconds(100), .awake);
@@ -510,6 +495,12 @@ pub const Pipeline = struct {
                     applied.committed,
                     .monotonic,
                 );
+                if (applied.rejection) |last| {
+                    _ = self.rejected_total.fetchAdd(applied.rejected, .monotonic);
+                    if (last.damaged or rejections.last == null or !rejections.last.?.damaged)
+                        rejections.last = last;
+                    rejections.count += applied.rejected;
+                }
                 _ = self.batches_total.fetchAdd(1, .monotonic);
                 self.last_batch_size.store(batch_len, .monotonic);
                 const commit_finished = std.Io.Clock.awake.now(self.io);
@@ -532,24 +523,68 @@ pub const Pipeline = struct {
                 batch_len = 0;
                 self.batch_pending.store(0, .release);
                 last_commit = now;
-                self.state_value.store(
-                    @backingInt(if (stopping)
-                        State.draining
-                    else
-                        State.healthy),
-                    .release,
-                );
+                self.enter(if (stopping) .draining else .healthy, "");
             }
+
+            self.reportRejections(&rejections, stopping);
 
             if (stopping and batch_len == 0 and self.pendingApprox() == 0) {
                 self.checkpoint(
                     std.Io.Clock.real.now(self.io).toSeconds(),
                 );
-                self.state_value.store(@backingInt(State.stopped), .release);
+                self.enter(.stopped, "");
                 return;
             }
             try self.io.sleep(.fromMilliseconds(1), .awake);
         }
+    }
+
+    /// Logs only when accounting starts failing, recovers, or gives up.
+    fn enter(self: *Pipeline, next: State, reason: []const u8) void {
+        const previous: State = @fromBackingInt(@intCast(
+            self.state_value.swap(@backingInt(next), .acq_rel),
+        ));
+        if (previous == next) return;
+        switch (next) {
+            .degraded => log.warn("private accounting cannot save announces and is retrying; private announces are refused until it can: {s}", .{reason}),
+            .failed => log.err("private accounting stopped before every announce was saved: {s}", .{reason}),
+            .healthy, .draining => if (previous == .degraded)
+                log.info("private accounting is saving announces again", .{}),
+            .stopped => {},
+        }
+    }
+
+    /// Any user can send unusable announces, so one log line and one audit
+    /// entry an hour cover all of them.
+    const Rejections = struct {
+        const interval: i96 = std.time.ns_per_hour;
+        last: ?writer.Rejection = null,
+        count: u64 = 0,
+        due: i96 = std.math.minInt(i96),
+        damage_due: i96 = std.math.minInt(i96),
+    };
+
+    fn reportRejections(self: *Pipeline, rejections: *Rejections, stopping: bool) void {
+        const last = rejections.last orelse return;
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const due = if (last.damaged) &rejections.damage_due else &rejections.due;
+        if (now < due.* and !stopping) return;
+        due.* = now + Rejections.interval;
+        if (last.damaged)
+            log.err("the tracker database is damaged: {s}. {d} announces were left out of private accounting, one of them from user {d} for torrent {d}. Restore a backup", .{ last.reason, rejections.count, last.user_id, last.torrent_id })
+        else
+            log.warn("{d} announces were left out of private accounting; the last came from user {d} for torrent {d}: {s}", .{ rejections.count, last.user_id, last.torrent_id, last.reason });
+        writer.recordRejections(
+            &self.store,
+            last,
+            rejections.count,
+            std.Io.Clock.real.now(self.io).toSeconds(),
+        ) catch |err| {
+            _ = self.incident_persist_failure_total.fetchAdd(1, .monotonic);
+            log.warn("cannot add these announces to the audit log: {s}", .{@errorName(err)});
+        };
+        rejections.last = null;
+        rejections.count = 0;
     }
 
     fn maintainWal(self: *Pipeline, now: i64) void {
@@ -609,12 +644,10 @@ fn observationLessThan(
         .big,
     );
     if (left_epoch != right_epoch) return left_epoch < right_epoch;
-    const tag_order = std.mem.order(
-        u8,
-        &left.session_tag,
-        &right.session_tag,
-    );
-    if (tag_order != .eq) return tag_order == .lt;
+    // One client's announces stay in the order they arrived, whichever `key`
+    // each of them carries.
+    const peer_order = std.mem.order(u8, &left.peer_fingerprint, &right.peer_fingerprint);
+    if (peer_order != .eq) return peer_order == .lt;
     if (left.session_incarnation != right.session_incarnation)
         return left.session_incarnation < right.session_incarnation;
     if (left.session_sequence != right.session_sequence)
@@ -969,12 +1002,16 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
             .queue_capacity = 64,
             .maximum_batch = 64,
             .commit_interval_milliseconds = 10,
+            .database_busy_timeout_milliseconds = 10,
         },
     );
     defer pipeline.deinit();
-    // No torrent row: every batch fails its foreign-key check, which
-    // stands in for any durable write failure.
-    try seedTestIdentity(&pipeline.store, "failure", false);
+    try seedTestIdentity(&pipeline.store, "failure", true);
+    // A held writer slot stands in for any durable write failure.
+    var holder = try storage.ControlStore.open(std.testing.allocator, database_path, false);
+    defer holder.close();
+    var held = try holder.write();
+    defer held.deinit();
     var reserved = (try pipeline.reserve(0)).?;
     reserved.publish(fixture(reserved.observation_id));
 
@@ -1001,6 +1038,48 @@ test "durable writer failure degrades admission and bounded shutdown reports dra
     pipeline.requestStop();
     try tasks.await(std.testing.io);
     try std.testing.expectEqual(State.failed, pipeline.state());
+}
+
+test "bad records at shutdown neither block nor lose the others" {
+    var database = try storage.TestStore.init(std.testing.allocator);
+    defer database.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    var pipeline = try Pipeline.init(io, std.testing.allocator, database.path, 1, .{
+        .queue_capacity = 64,
+        .maximum_batch = 64,
+        .commit_interval_milliseconds = 10,
+    });
+    defer pipeline.deinit();
+    try seedTestIdentity(&database.store, "rejected", true);
+    for (0..4) |index| {
+        var reserved = (try pipeline.reserve(0)).?;
+        var item = fixture(reserved.observation_id);
+        item.session_sequence = index + 1;
+        item.event = .none;
+        item.left = 1;
+        switch (index) {
+            0 => item.uploaded = 0,
+            1 => item.uploaded = std.math.maxInt(u64),
+            2 => item.torrent_id = 999,
+            else => item.uploaded = 1000,
+        }
+        reserved.publish(item);
+    }
+    pipeline.requestStop();
+    var tasks: std.Io.Group = .init;
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    try tasks.await(io);
+    try std.testing.expectEqual(State.stopped, pipeline.state());
+    try std.testing.expectEqual(@as(u64, 2), pipeline.rejected_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pipeline.commit_failure_total.load(.monotonic));
+
+    var tx = try database.store.read();
+    defer tx.deinit();
+    const totals = (try storage.model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?;
+    try std.testing.expectEqual(@as(i64, 1000), totals.raw_uploaded);
+    const audit = try storage.model.Audit.collect(&tx, .{});
+    try std.testing.expectEqual(@as(usize, 1), audit.len);
+    try std.testing.expectEqualStrings("accounting.record_rejected", audit[0].operation);
 }
 
 test "a held writer slot keeps accounting degraded until a commit succeeds" {

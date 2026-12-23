@@ -23,6 +23,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const listener = @import("listener.zig");
+const address_boundary = @import("address.zig");
+const connection_queue = @import("connection_queue.zig");
 
 pub const enabled = @import("transport_options").http3;
 const tls = if (enabled) @import("tls_backend") else struct {};
@@ -44,6 +46,8 @@ pub const Options = struct {
     certificate_chain_file: [:0]const u8,
     private_key_file: [:0]const u8,
     max_connections: u32,
+    /// Connections one network may have at a time.
+    max_network_connections: u32 = std.math.maxInt(u32),
     idle_timeout_milliseconds: u32 = 30_000,
     max_request_bytes: usize,
 };
@@ -102,6 +106,11 @@ pub const Server = struct {
     pub fn stats(self: *const Server) Stats {
         if (!enabled) return .{};
         return self.engine.stats;
+    }
+
+    /// Response bytes that clients have not taken yet.
+    pub fn bufferedBytes(self: *const Server) usize {
+        return if (enabled) self.engine.buffered_bytes else 0;
     }
 
     pub fn deinit(self: *Server) void {
@@ -174,6 +183,9 @@ const Connection = struct {
     streams: std.ArrayList(Stream) = .empty,
     closing: bool = false,
     closing_since_ns: u64 = 0,
+    network: u64,
+    /// When the latest request arrived, or the connection itself.
+    active_ns: u64,
     dead: bool = false,
 
     fn find(self: *Connection, id: i64) ?*Stream {
@@ -204,6 +216,7 @@ const Connection = struct {
 
     fn freeStream(self: *Connection, entry: *Stream) void {
         if (entry.request) |request| {
+            self.engine.buffered_bytes -= request.response.len;
             request.deinit(self.engine.allocator);
             self.engine.allocator.destroy(request);
         }
@@ -490,6 +503,7 @@ fn runRequest(conn: *Connection, entry: *Stream) void {
     const request = entry.request.?;
     entry.flags.request_ready = false;
     engine.stats.requests += 1;
+    conn.active_ns = monotonicNanoseconds();
     if (request.invalid or request.method_len == 0 or !request.has_path) {
         engine.stats.request_errors += 1;
         if (!submitStatus(conn, entry, "400 Bad Request")) resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
@@ -513,6 +527,7 @@ fn runRequest(conn: *Connection, entry: *Stream) void {
         return resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
     };
     request.response = response;
+    engine.buffered_bytes += response.len;
     if (!submitResponse(conn, entry)) {
         engine.stats.request_errors += 1;
         if (!submitStatus(conn, entry, "502 Bad Gateway")) resetStream(entry, ng.NGHTTP3_H3_INTERNAL_ERROR);
@@ -717,6 +732,10 @@ const Engine = struct {
     listener: *c.SSL,
     connections: std.ArrayList(*Connection) = .empty,
     stats: Stats = .{},
+    /// Responses clients have not taken yet.
+    buffered_bytes: usize = 0,
+    /// Holds the certificate and key since the last reload.
+    reloaded: ?*c.SSL_CTX = null,
     read_buffer: [read_chunk]u8 = undefined,
 
     const alpn_h3 = tls.selectAlpn("\x02h3");
@@ -787,6 +806,7 @@ const Engine = struct {
             .context = context,
             .listener = quic_listener,
         };
+        c.SSL_CTX_set_cert_cb(context, chooseIdentity, engine);
         return engine;
     }
 
@@ -839,10 +859,42 @@ const Engine = struct {
         c.ERR_clear_error();
     }
 
+    /// Whether a new connection may stay. When all places are taken, or all
+    /// of its network, the one without a request for longest makes way, but
+    /// not within its first two seconds or those after a request.
+    fn makeRoom(self: *Engine, network: u64) bool {
+        const minimum_idle_ns = 2 * std.time.ns_per_s;
+        var open: usize = 0;
+        var same_network: usize = 0;
+        var idlest: ?*Connection = null;
+        var idlest_of_network: ?*Connection = null;
+        for (self.connections.items) |conn| {
+            if (conn.closing or conn.dead) continue;
+            open += 1;
+            if (conn.network == network) {
+                same_network += 1;
+                if (idlest_of_network == null or conn.active_ns < idlest_of_network.?.active_ns)
+                    idlest_of_network = conn;
+            }
+            if (idlest == null or conn.active_ns < idlest.?.active_ns) idlest = conn;
+        }
+        const conn = if (network != 0 and same_network >= self.options.max_network_connections)
+            idlest_of_network orelse return false
+        else if (open >= self.options.max_connections)
+            idlest orelse return false
+        else
+            return true;
+        if (monotonicNanoseconds() - conn.active_ns < minimum_idle_ns) return false;
+        conn.beginClose(ng.NGHTTP3_H3_EXCESSIVE_LOAD, "idle");
+        return true;
+    }
+
     fn acceptConnections(self: *Engine) void {
         while (c.SSL_accept_connection(self.listener, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |incoming| {
-            const admitted = self.stats.active_connections < self.options.max_connections and
-                self.handler.admit(self.handler.context, peerOf(incoming));
+            const peer = peerOf(incoming);
+            const network = connection_queue.networkOf(address_boundary.fromSocket(peer));
+            const admitted = self.handler.admit(self.handler.context, peer) and
+                self.makeRoom(network);
             const conn: ?*Connection = if (admitted) self.allocator.create(Connection) catch null else null;
             if (conn == null or (self.connections.append(self.allocator, conn.?) catch null) == null) {
                 if (conn) |value| self.allocator.destroy(value);
@@ -852,7 +904,12 @@ const Engine = struct {
                 c.SSL_free(incoming);
                 continue;
             }
-            conn.?.* = .{ .engine = self, .ssl = incoming };
+            conn.?.* = .{
+                .engine = self,
+                .ssl = incoming,
+                .network = network,
+                .active_ns = monotonicNanoseconds(),
+            };
             _ = c.SSL_set_blocking_mode(incoming, 0);
             _ = c.SSL_set_default_stream_mode(incoming, c.SSL_DEFAULT_STREAM_MODE_NONE);
             _ = c.SSL_set_incoming_stream_policy(incoming, c.SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
@@ -869,19 +926,31 @@ const Engine = struct {
         error_buffer: *[error_buffer_length]u8,
     ) !void {
         c.ERR_clear_error();
-        // Validate in a scratch context first so a bad pair never half-applies.
         const candidate = makeContext(certificate_chain_file, private_key_file) orelse {
             describe(error_buffer, "QUIC certificate reload rejected: ", "");
             return error.Http3ReloadFailed;
         };
-        c.SSL_CTX_free(candidate);
-        // The listener keeps its SSL_CTX, and new connections copy the
-        // identity from it when accepted. Safe because this runs on the
-        // engine thread.
-        if (!tls.loadIdentity(self.context, certificate_chain_file, private_key_file)) {
-            describe(error_buffer, "QUIC certificate reload failed: ", "");
-            return error.Http3ReloadFailed;
-        }
+        // Safe because this runs on the engine thread, like every handshake.
+        if (self.reloaded) |previous| c.SSL_CTX_free(previous);
+        self.reloaded = candidate;
+    }
+
+    /// Gives a new connection the reloaded identity. The listener keeps its
+    /// first SSL_CTX, and loading a pair into that would only replace one of
+    /// the same key type.
+    fn chooseIdentity(ssl: ?*c.SSL, context: ?*anyopaque) callconv(.c) c_int {
+        const self: *Engine = @ptrCast(@alignCast(context));
+        const identity = self.reloaded orelse return 1;
+        var chain: ?*c.struct_stack_st_X509 = null;
+        _ = c.SSL_CTX_ctrl(identity, c.SSL_CTRL_GET_CHAIN_CERTS, 0, @ptrCast(&chain));
+        c.SSL_certs_clear(ssl);
+        return c.SSL_use_cert_and_key(
+            ssl,
+            c.SSL_CTX_get0_certificate(identity),
+            c.SSL_CTX_get0_privatekey(identity),
+            chain,
+            1,
+        );
     }
 
     fn destroy(self: *Engine) void {
@@ -902,6 +971,7 @@ const Engine = struct {
         self.connections.deinit(self.allocator);
         c.SSL_free(self.listener);
         c.SSL_CTX_free(self.context);
+        if (self.reloaded) |identity| c.SSL_CTX_free(identity);
         self.allocator.destroy(self);
     }
 };

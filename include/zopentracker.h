@@ -72,7 +72,10 @@ void zt_host_stop(zt_host *host);
  *   idempotency_key: required for POST, NULL for GET
  *   body/body_len: JSON for POST ("{}" when body_len is 0)
  * On ZT_OK, out[0..*out_len] holds the response body (not NUL-terminated)
- * and *http_status the HTTP status (200, 201, 400, 401, 409, ...). */
+ * and *http_status the HTTP status (200, 201, 400, 401, 409, ...). After
+ * ZT_ERROR_BUFFER_TOO_SMALL, repeat the identical call with *out_len bytes: a
+ * POST is not executed again, and one-time secrets are not lost. Only the
+ * latest such response is kept. */
 int zt_host_manage(zt_host *host, const char *method, const char *path,
                    const char *token, const char *idempotency_key,
                    const char *body, size_t body_len, char *out,

@@ -102,7 +102,8 @@ fn parseAnnounce(packet: []const u8, header: Header, scratch: *Scratch) ParseErr
         .info_hash = packet[16..36].*,
         .peer_id = packet[36..56].*,
         .downloaded = std.mem.readInt(u64, packet[56..64], .big),
-        .left = std.mem.readInt(u64, packet[64..72], .big),
+        // As over HTTP: -1 and other huge values mean an unknown size.
+        .left = @min(std.mem.readInt(u64, packet[64..72], .big), std.math.maxInt(i64)),
         .uploaded = std.mem.readInt(u64, packet[72..80], .big),
         .event = types.Event.fromUdp(std.mem.readInt(u32, packet[80..84], .big)) catch
             return error.InvalidEvent,

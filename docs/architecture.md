@@ -142,12 +142,11 @@ Full design, library evaluation, configuration and measured sizes:
 | Durable writer | Reads published slots, reduces observations, commits batches. It must never wait for a producer to release a swarm lock before it can drain a queue |
 
 **Latency risk.** Some standalone failure paths return a send operation
-from inside the shared policy scope. Full scrape also awaits the streaming
-worker under that gate. A slow reader can delay exclusive policy publication
-even though no swarm lock covers the network write. Measure publication
-latency under a slow full scrape. To change this, copy failure decisions
-before writing, and define revocation semantics for full scrape pages before
-shortening the policy read lifetime. Avoid retaining policy pointers past
+from inside the shared policy scope. These replies are small and fit the
+socket's send buffer. A full scrape is checked under the gate but streamed
+without it, so a slow reader cannot delay a policy publication. One that has
+started may therefore finish, within the write timeout, after a torrent ban that
+would have refused it. Avoid retaining policy pointers past
 unlock.
 
 ## State model and invariants

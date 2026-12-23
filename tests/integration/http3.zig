@@ -141,10 +141,11 @@ fn stopTracker(api: t.Api, p: *t.Process) ![]const u8 {
     return p.log();
 }
 
-fn makeCertificate(h: *Harness, common_name: []const u8) !void {
+fn makeCertificate(h: *Harness, common_name: []const u8, key: enum { ecdsa, rsa }) !void {
+    const option = if (key == .rsa) "rsa_keygen_bits:2048" else "ec_paramgen_curve:P-256";
     _ = try h.runOk(&.{
-        openssl_path, "req",                                 "-x509", "-newkey",          "ec",    "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-        "-keyout",    h.path("key.pem"),                     "-out",  h.path("cert.pem"), "-days", "1",        "-subj",                   h.fmt("/CN={s}", .{common_name}),
+        openssl_path, "req",                                 "-x509", "-newkey",          if (key == .rsa) "rsa" else "ec", "-pkeyopt", option,  "-nodes",
+        "-keyout",    h.path("key.pem"),                     "-out",  h.path("cert.pem"), "-days",                          "1",        "-subj", h.fmt("/CN={s}", .{common_name}),
         "-addext",    "subjectAltName=DNS:localhost,IP:::1",
     }, 15_000);
 }
@@ -173,7 +174,7 @@ test "HTTP/3 and post-quantum TLS" {
     const management_port = ports[3];
     const token = try h.bootstrap(h.root, null);
     const api: t.Api = .{ .h = h, .port = admin_port, .token = token };
-    try makeCertificate(h, "localhost");
+    try makeCertificate(h, "localhost", .ecdsa);
     const tcp = h.fmt("https://[::1]:{d}", .{tcp_port});
     const h3 = h.fmt("https://[::1]:{d}", .{h3_port});
     const peer_a = "-ZT0001-aaaaaaaaaaaa";
@@ -241,22 +242,87 @@ test "HTTP/3 and post-quantum TLS" {
         try t.check(r.code == 0 and t.startsWith(r.headers, "HTTP/3 200") and std.mem.eql(u8, r.body, tcp_management.body), "management over h3 failed: {s} {s}\n{s}", .{ r.headers, r.body, r.verbose });
         r = try curl(h, &.{"--http3-only"}, management_health);
         try t.check(t.startsWith(r.headers, "HTTP/3 401"), "unauthenticated h3 management not rejected: {s}", .{r.headers});
-        try makeCertificate(h, "reloaded");
-        r = try curl(h, &.{ "--http3-only", "-H", auth, "-X", "POST", "-H", "Content-Type: application/json", "-H", "Idempotency-Key: h3-tls-reload", "--data", "{}" }, h.fmt("https://[::1]:{d}/admin/v1/tls-reload", .{management_port}));
-        try t.check(t.startsWith(r.headers, "HTTP/3 200"), "tls-reload over h3 failed: {s} {s}", .{ r.headers, r.body });
-        const deadline = t.nowMs(h.io) + 3000;
-        while (true) {
-            r = try curl(h, &.{"--http3-only"}, h.fmt("{s}/healthz", .{h3}));
-            if (t.contains(r.verbose, "CN=reloaded")) break;
-            if (t.nowMs(h.io) > deadline) return t.fail("QUIC listener kept the old certificate:\n{s}", .{r.verbose});
-            t.sleepMs(h.io, 100);
+        // The second one has another key type, like a real certificate after the
+        // generated one.
+        inline for (.{ "reloaded", "changed-key-type" }, .{ .ecdsa, .rsa }) |name, key| {
+            try makeCertificate(h, name, key);
+            r = try curl(h, &.{ "--http3-only", "-H", auth, "-X", "POST", "-H", "Content-Type: application/json", "-H", h.fmt("Idempotency-Key: h3-tls-{s}", .{name}), "--data", "{}" }, h.fmt("https://[::1]:{d}/admin/v1/tls-reload", .{management_port}));
+            try t.check(t.startsWith(r.headers, "HTTP/3 200"), "tls-reload over h3 failed: {s} {s}", .{ r.headers, r.body });
+            const deadline = t.nowMs(h.io) + 3000;
+            while (true) {
+                r = try curl(h, &.{"--http3-only"}, h.fmt("{s}/healthz", .{h3}));
+                if (t.contains(r.verbose, h.fmt("CN={s}", .{name}))) break;
+                if (t.nowMs(h.io) > deadline) return t.fail("QUIC listener kept the old certificate:\n{s}", .{r.verbose});
+                t.sleepMs(h.io, 100);
+            }
+            r = try curl(h, &.{}, h.fmt("{s}/healthz", .{tcp}));
+            try t.check(t.contains(r.verbose, h.fmt("CN={s}", .{name})), "TCP TLS listener kept the old certificate", .{});
         }
-        r = try curl(h, &.{}, h.fmt("{s}/healthz", .{tcp}));
-        try t.check(t.contains(r.verbose, "CN=reloaded"), "TCP TLS listener kept the old certificate", .{});
+        // A pair that cannot be loaded changes nothing.
+        try h.writeFile(h.path("key.pem"), "damaged");
+        r = try curl(h, &.{ "-H", auth, "-X", "POST", "-H", "Content-Type: application/json", "-H", "Idempotency-Key: h3-tls-damaged", "--data", "{}" }, h.fmt("https://[::1]:{d}/admin/v1/tls-reload", .{management_port}));
+        try t.check(t.startsWith(r.headers, "HTTP/1.1 422"), "a damaged key was accepted: {s}", .{r.headers});
+        r = try curl(h, &.{"--http3-only"}, h.fmt("{s}/healthz", .{h3}));
+        try t.check(t.contains(r.verbose, "CN=changed-key-type"), "QUIC lost its certificate:\n{s}", .{r.verbose});
+        try makeCertificate(h, "localhost", .ecdsa);
     }
     var log = try stopTracker(api, p);
     for ([_][]const u8{ "HTTP/3 tracker ready", "HTTP/3 management ready", "HTTP/3 certificate reloaded" }) |expected| {
         try t.check(t.contains(log, expected), "missing log {s}:\n{s}", .{ expected, log });
+    }
+
+    // Idle connections that take every place make way for a client.
+    {
+        const small = try writeConfig(h, "small.json", tcp_port, admin_port, .{ .enabled = true, .port = h3_port, .max_connections = 4 }, null);
+        p = try startTracker(h, small, tcp_port);
+        var idle: [4]*t.Process = undefined;
+        for (&idle) |*client| client.* = try h.spawn("h3-idle", &.{
+            openssl_path, "s_client", "-quic", "-alpn", "h3", "-ign_eof", "-connect", h.fmt("[::1]:{d}", .{h3_port}),
+        }, .{});
+        t.sleepMs(h.io, 2800);
+        for (idle) |client| try t.check(!client.exited(), "an idle QUIC client did not stay connected", .{});
+        const r = try curl(h, &.{ "--http3-only", "--max-time", "4" }, h.fmt("{s}/healthz", .{h3}));
+        try t.check(t.startsWith(r.headers, "HTTP/3 404"), "idle connections blocked HTTP/3: {s}", .{r.verbose});
+        for (idle) |client| client.stop(2000);
+        _ = try stopTracker(api, p);
+    }
+
+    // One large answer that its client takes slowly is held in memory, and no
+    // second one beside it.
+    {
+        const path = try writeConfig(h, "scrape.json", tcp_port, admin_port, .{ .enabled = true, .port = h3_port }, null);
+        var settings = try h.loadJson(path);
+        h.setJson(&settings, "rate_limits.enabled", false);
+        h.setJson(&settings, "tracker.max_swarms", 65536);
+        h.setJson(&settings, "tracker.max_peers", 65536);
+        h.setJson(&settings, "tracker.full_scrape", .{
+            .enabled = true,
+            .max_concurrent = 4,
+            .max_entries = 65536,
+            .max_response_bytes = 8 * 1024 * 1024,
+        });
+        try h.writeJsonValue(path, settings);
+        p = try startTracker(h, path, tcp_port);
+        _ = try h.runOk(&.{ h.loadgen, "--port", h.fmt("{d}", .{tcp_port}), "--requests", "60000", "--swarms", "60000", "--peers", "60000", "--start", "0", "--window", "64" }, 20_000);
+        const full = h.fmt("{s}/scrape", .{h3});
+        const slow = try h.spawn("h3-slow-scrape", &.{ curl_path, "-sS", "-k", "--http3-only", "--limit-rate", "20K", "--max-time", "10", "-o", h.path("slow-scrape"), full }, .{});
+        for (0..50) |_| {
+            t.sleepMs(h.io, 100);
+            if (t.metric(try api.get("metrics"), "zopentracker_full_scrapes_total") == 1) break;
+        } else return t.fail("the slow full scrape did not start", .{});
+        t.sleepMs(h.io, 500);
+        const refused = try curl(h, &.{"--http3-only"}, full);
+        try t.check(!slow.exited() and t.contains(refused.body, "request unavailable"), "a second full scrape over HTTP/3 was not refused: {d} bytes", .{refused.body.len});
+        const small = try curl(h, &.{"--http3-only"}, h.fmt("{s}{s}", .{ h3, announcePath(h, peer_a, 6881) }));
+        try t.check(t.contains(small.body, "8:intervali"), "a small request was refused beside a full scrape: {s}", .{small.body});
+        const over_tcp = try curl(h, &.{}, h.fmt("{s}/scrape", .{tcp}));
+        try t.check(over_tcp.body.len > 1024 * 1024, "a full scrape over HTTPS was refused", .{});
+        // It gives up, which makes room.
+        for (0..150) |_| {
+            t.sleepMs(h.io, 100);
+            if ((try curl(h, &.{"--http3-only"}, full)).body.len > 1024 * 1024) break;
+        } else return t.fail("full scrapes over HTTP/3 stayed refused", .{});
+        _ = try stopTracker(api, p);
     }
 
     // 2. Runtime fallback: the HTTP/3 UDP port is already taken.

@@ -39,10 +39,178 @@ pub const Reduction = struct {
     credited_upload_delta: u64 = 0,
     charged_download_delta: u64 = 0,
     seed_seconds_delta: u64 = 0,
+    /// Part of `seed_seconds_delta` the client already reported under another
+    /// key.
+    repeated_seed_seconds: u64 = 0,
+    /// Monotonic time of the report the deltas count from, when the client
+    /// made it under another key.
+    counted_from_seconds: ?u64 = null,
     snatch: bool = false,
     counter_reset_anomaly: bool = false,
     time_regression_anomaly: bool = false,
 };
+
+/// The same client seen under another announce `key`. Clients with several
+/// listen sockets announce the same cumulative counters once per socket, and
+/// libtorrent gives every socket its own key.
+///
+/// All keys of one client share a run number, `counter_epoch`. An update joins
+/// the newest run; `started` or falling counters begin one, unless the counters
+/// continue the newest run (the second socket of the same start). Only bytes
+/// above what any key of the run already reported are new.
+///
+/// A key that joins a run in progress raises what the run has reported, so no
+/// other key can earn that part later. It earns it itself. After a stop or a
+/// long absence it earns nothing, like the first report of a single key.
+pub fn reduceShared(
+    previous: ?SessionState,
+    /// When the previous state's key was first seen.
+    first_seen_wall_seconds: i64,
+    siblings: []const SessionState,
+    current: Observation,
+    options: Options,
+) !Reduction {
+    if (siblings.len == 0) return reduce(previous, current, options);
+    var newest_run: u64 = 0;
+    for (siblings) |sibling| newest_run = @max(newest_run, sibling.counter_epoch);
+    var newest: Reported = .{};
+    for (siblings) |sibling| {
+        if (sibling.counter_epoch == newest_run) newest.include(sibling, current);
+    }
+
+    // A key's first announce continues the run of the client, so a client that
+    // changes its key every time still earns what it moved.
+    const prior: ?SessionState = previous orelse if (current.event == .started)
+        null
+    else adopted: {
+        var state = newest.latest.?;
+        state.session_tag = current.session_tag;
+        state.last_sequence = 0;
+        state.last_uploaded = @min(state.last_uploaded, current.uploaded);
+        state.last_downloaded = @min(state.last_downloaded, current.downloaded);
+        state.last_monotonic_seconds = @min(state.last_monotonic_seconds, current.observed_monotonic_seconds);
+        break :adopted state;
+    };
+    var result = try reduce(prior, current, options);
+    switch (result.disposition) {
+        .stale => return result,
+        .baseline, .counter_reset => {
+            const own_run = if (previous) |own| own.counter_epoch else 0;
+            // The tracker forgot the client, whose own counters did not fall.
+            const returned = if (previous) |own|
+                own_run == newest_run and current.event != .started and !own.stopped and
+                    current.uploaded >= own.last_uploaded and
+                    current.downloaded >= own.last_downloaded
+            else
+                false;
+            const continues = returned or
+                (current.uploaded >= newest.uploaded and
+                    current.downloaded >= newest.downloaded and
+                    (result.disposition == .baseline or own_run < newest_run));
+            result.next.counter_epoch = if (continues)
+                @max(newest_run, own_run, 1)
+            else
+                try incrementEpoch(@max(newest_run, own_run));
+            if (continues and newest.completed) {
+                result.snatch = false;
+                result.next.completed_in_epoch = true;
+            }
+            if (continues and own_run <= newest_run and
+                inProgress(newest.latest.?, current, options))
+            {
+                if (own_run == newest_run) if (previous) |own| newest.include(own, current);
+                result.raw_upload_delta = current.uploaded -| newest.uploaded;
+                result.raw_download_delta = current.downloaded -| newest.downloaded;
+                if (result.raw_upload_delta != 0 or result.raw_download_delta != 0) {
+                    result.disposition = .update;
+                    result.next.epoch_downloaded = result.raw_download_delta;
+                    result.credited_upload_delta = try adjusted(result.raw_upload_delta, current.upload_multiplier_bp);
+                    result.charged_download_delta = try adjusted(result.raw_download_delta, current.download_multiplier_bp);
+                    result.counted_from_seconds = reportTime(newest.latest.?, current);
+                }
+            }
+        },
+        .update => {
+            var reported: Reported = .{};
+            for (siblings) |sibling| {
+                if (sibling.counter_epoch < prior.?.counter_epoch) continue;
+                // Gone before this key appeared: another client run.
+                if (previous != null and
+                    sibling.last_wall_seconds < first_seen_wall_seconds) continue;
+                reported.include(sibling, current);
+            }
+            result.raw_upload_delta = @min(result.raw_upload_delta, current.uploaded -| reported.uploaded);
+            result.raw_download_delta = @min(result.raw_download_delta, current.downloaded -| reported.downloaded);
+            result.credited_upload_delta = try adjusted(result.raw_upload_delta, current.upload_multiplier_bp);
+            result.charged_download_delta = try adjusted(result.raw_download_delta, current.download_multiplier_bp);
+            if (reported.seeding_until) |until|
+                result.repeated_seed_seconds = result.seed_seconds_delta -|
+                    (current.observed_monotonic_seconds -| until);
+            if (reported.completed) {
+                result.snatch = false;
+                result.next.completed_in_epoch = true;
+            }
+            result.next.counter_epoch = @max(result.next.counter_epoch, newest_run);
+            if (previous == null) result.counted_from_seconds = reportTime(newest.latest.?, current);
+        },
+    }
+    return result;
+}
+
+/// Whether the client was active under another key up to about one announce
+/// interval ago.
+fn inProgress(latest: SessionState, current: Observation, options: Options) bool {
+    const absence = current.observed_wall_seconds -| latest.last_wall_seconds;
+    return !latest.stopped and
+        absence <= options.announce_interval_seconds +| options.seed_grace_seconds;
+}
+
+/// Null when another process measured it, whose clock may differ.
+fn reportTime(latest: SessionState, current: Observation) ?u64 {
+    if (latest.process_epoch != std.mem.readInt(u64, current.observation_id[0..8], .big)) return null;
+    return latest.last_monotonic_seconds;
+}
+
+const Reported = struct {
+    uploaded: u64 = 0,
+    downloaded: u64 = 0,
+    completed: bool = false,
+    seeding_until: ?u64 = null,
+    latest: ?SessionState = null,
+
+    fn include(self: *Reported, sibling: SessionState, current: Observation) void {
+        self.uploaded = @max(self.uploaded, sibling.last_uploaded);
+        self.downloaded = @max(self.downloaded, sibling.last_downloaded);
+        self.completed = self.completed or sibling.completed_in_epoch;
+        const epoch = std.mem.readInt(u64, current.observation_id[0..8], .big);
+        if (sibling.process_epoch == epoch and sibling.last_left == 0)
+            self.seeding_until = @max(self.seeding_until orelse 0, sibling.last_monotonic_seconds);
+        const latest = self.latest orelse {
+            self.latest = sibling;
+            return;
+        };
+        if (sibling.last_wall_seconds > latest.last_wall_seconds or
+            (sibling.last_wall_seconds == latest.last_wall_seconds and
+                sibling.last_sequence > latest.last_sequence)) self.latest = sibling;
+    }
+};
+
+/// Counters no real transfer reaches; clients that underflow report them.
+/// They earn nothing and must not enter the ledger, whose values are i64.
+pub fn usableCounters(current: Observation) bool {
+    return current.uploaded <= std.math.maxInt(i64) and
+        current.downloaded <= std.math.maxInt(i64) and
+        current.left <= std.math.maxInt(i64);
+}
+
+/// The multiplied amount, at most what a ledger row can hold.
+fn adjusted(bytes: u64, basis_points: u32) !u64 {
+    const value = arithmetic.applyBasisPoints(bytes, basis_points) catch |err| switch (err) {
+        error.AccountingOverflow => std.math.maxInt(u64),
+        error.MultiplierOutOfRange => return err,
+    };
+    return @min(value, std.math.maxInt(i64));
+}
 
 pub fn reduce(
     previous: ?SessionState,
@@ -142,19 +310,15 @@ pub fn reduce(
                 process_epoch,
                 prior.counter_epoch,
                 prior.completed_in_epoch or completion,
-                try std.math.add(
-                    u64,
-                    prior.epoch_downloaded,
-                    download_delta,
-                ),
+                @min(prior.epoch_downloaded +| download_delta, std.math.maxInt(i64)),
             ),
             .raw_upload_delta = upload_delta,
             .raw_download_delta = download_delta,
-            .credited_upload_delta = try arithmetic.applyBasisPoints(
+            .credited_upload_delta = try adjusted(
                 upload_delta,
                 current.upload_multiplier_bp,
             ),
-            .charged_download_delta = try arithmetic.applyBasisPoints(
+            .charged_download_delta = try adjusted(
                 download_delta,
                 current.download_multiplier_bp,
             ),

@@ -22,7 +22,7 @@ const Service = struct {
     status: c_int = c.ZT_ERROR_NOT_RUNNING,
 
     fn run(self: *Service) void {
-        self.status = c.zt_host_run(self.host, self.path);
+        @atomicStore(c_int, &self.status, c.zt_host_run(self.host, self.path), .release);
     }
 };
 
@@ -62,10 +62,29 @@ pub fn main(init: std.process.Init) !void {
     if (c.zt_host_manage(host, "GET", "groups", &token, null, null, 0, &tiny, tiny.len, &out_len, &status) != c.ZT_ERROR_BUFFER_TOO_SMALL)
         return error.BufferBoundIgnored;
 
+    // A one-time secret survives a buffer that was too small.
+    const user = "{\"name\":\"alice\",\"issue_http_passkey\":true}";
+    if (c.zt_host_manage(host, "POST", "users", &token, "c-user", user, user.len, &tiny, tiny.len, &out_len, &status) != c.ZT_ERROR_BUFFER_TOO_SMALL)
+        return error.BufferBoundIgnored;
+    const needed = out_len;
+    if (c.zt_host_manage(host, "POST", "users", &token, "c-user", user, user.len, &out, out.len, &out_len, &status) != c.ZT_OK or
+        status != 201 or out_len != needed or std.mem.find(u8, out[0..out_len], "passkey") == null)
+        return error.SecretLost;
+
     c.zt_host_stop(host);
     thread.join();
     c.zt_host_destroy(host);
     if (service.status != c.ZT_OK) return error.ServiceFailed;
+    // A stop that comes before the service has started is not lost.
+    const early = c.zt_host_create() orelse return error.OutOfMemory;
+    var second: Service = .{ .host = early, .path = path.ptr };
+    c.zt_host_stop(early);
+    const second_thread = try std.Thread.spawn(.{}, Service.run, .{&second});
+    if (c.zt_host_wait_ready(early, 10_000) == c.ZT_OK)
+        try io.sleep(.fromMilliseconds(3000), .awake);
+    if (@atomicLoad(c_int, &second.status, .acquire) != c.ZT_OK) return error.EarlyStopLost;
+    second_thread.join();
+    c.zt_host_destroy(early);
     std.debug.print("embedded C ABI: managed in-process ({d} byte group list)\n", .{out_len});
 }
 

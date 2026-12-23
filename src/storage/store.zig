@@ -257,12 +257,27 @@ pub const Store = struct {
                 error.Busy => {
                     if (clock.now(limit.io).nanoseconds >= deadline.nanoseconds)
                         return error.DatabaseBusy;
-                    limit.io.sleep(.fromMilliseconds(1), .awake) catch return error.DatabaseBusy;
+                    limit.io.sleep(.fromMilliseconds(1), .awake) catch {
+                        // Delivered only once; the caller must see it too.
+                        limit.io.recancel();
+                        return error.DatabaseBusy;
+                    };
                     continue;
                 },
                 else => return err,
             };
         }
+    }
+
+    /// A savepoint inside the write transaction `parent`: `commit` keeps its
+    /// changes in the parent, `abort` undoes only them. End it before using
+    /// the parent again.
+    pub fn savepoint(self: *Store, parent: *Tx) !Tx {
+        return .{
+            .txn = try self.shared.env.beginChild(parent.txn),
+            .dbi = self.shared.dbi,
+            .arena = .init(self.allocator),
+        };
     }
 
     pub fn formatVersion(self: *Store) !u32 {
@@ -621,6 +636,29 @@ test "pre-libmdbx SQLite stores are refused without being touched" {
     const lock = try fixture.sibling(std.testing.allocator, "legacy.db-lck");
     defer std.testing.allocator.free(lock);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, lock, .{}));
+}
+
+test "a stop request during a wait for the writer reaches the caller" {
+    const io = std.testing.io;
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    var holder = try fixture.store.write();
+    defer holder.deinit();
+    const Waiter = struct {
+        fn run(store: *Store, started: *std.Io.Event) anyerror!void {
+            started.set(std.testing.io);
+            if (store.writeWithin(std.testing.io, 10_000)) |tx| {
+                var unexpected = tx;
+                unexpected.deinit();
+                return error.WriterWasFree;
+            } else |err| if (err != error.DatabaseBusy) return err;
+            try std.testing.io.checkCancel();
+        }
+    };
+    var started: std.Io.Event = .unset;
+    var waiter = try io.concurrent(Waiter.run, .{ &fixture.store, &started });
+    started.waitUncancelable(io);
+    try std.testing.expectError(error.Canceled, waiter.cancel(io));
 }
 
 test "bounded writes fail with DatabaseBusy while another writer holds the slot" {

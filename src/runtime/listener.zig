@@ -23,6 +23,7 @@ const WinSock = struct {
     const tcp_nodelay = 1;
     const wsa_flag_overlapped = 1;
     const poll_read_normal = 0x0100;
+    const poll_write_normal = 0x0010;
     const wsae_would_block = 10035;
     const wsae_timed_out = 10060;
 
@@ -328,18 +329,21 @@ fn bindLinux(
     };
 }
 
-fn waitReadable(
+const Readiness = enum { read, write };
+
+fn waitReady(
     handle: union(enum) {
         standard: std.Io.net.Socket,
         windows: WinSock.Socket,
     },
+    readiness: Readiness,
     timeout_milliseconds: u31,
 ) !bool {
     return switch (handle) {
         .standard => |socket| if (comptime !native_windows) blk: {
             var descriptor = [1]std.posix.pollfd{.{
                 .fd = socket.handle,
-                .events = std.posix.POLL.IN,
+                .events = if (readiness == .read) std.posix.POLL.IN else std.posix.POLL.OUT,
                 .revents = 0,
             }};
             break :blk (try std.posix.poll(
@@ -350,7 +354,7 @@ fn waitReadable(
         .windows => |socket| if (comptime native_windows) blk: {
             var descriptor = [1]WinSock.PollFd{.{
                 .socket = socket,
-                .events = WinSock.poll_read_normal,
+                .events = if (readiness == .read) WinSock.poll_read_normal else WinSock.poll_write_normal,
                 .revents = 0,
             }};
             const result = WinSock.WSAPoll(
@@ -371,34 +375,43 @@ pub const TcpStream = struct {
         windows: WinSock.Socket,
     },
 
-    pub fn read(self: TcpStream, io: std.Io, buffer: []u8) !usize {
-        return switch (self.handle) {
-            .standard => |stream| blk: {
-                if (comptime builtin.os.tag == .linux) {
-                    while (true) {
-                        const result = std.posix.system.recvfrom(
-                            stream.socket.handle,
-                            buffer.ptr,
-                            buffer.len,
-                            0,
-                            null,
-                            null,
-                        );
-                        switch (std.posix.errno(result)) {
-                            .SUCCESS => break :blk @intCast(result),
-                            .INTR => continue,
-                            .AGAIN => return error.ReceiveTimeout,
-                            .CONNRESET => return error.ConnectionResetByPeer,
-                            .NOBUFS, .NOMEM => return error.SystemResources,
-                            .NOTCONN => return error.SocketUnconnected,
-                            else => return error.PosixReceiveFailed,
-                        }
-                    }
-                }
+    /// Reads what has arrived; 0 is the end of the stream. Null after waiting
+    /// `timeout_milliseconds` for something.
+    pub fn readSome(
+        self: TcpStream,
+        io: std.Io,
+        buffer: []u8,
+        timeout_milliseconds: u31,
+    ) !?usize {
+        if (comptime builtin.os.tag == .linux) {
+            const result = std.posix.system.recvfrom(
+                self.handle.standard.socket.handle,
+                buffer.ptr,
+                buffer.len,
+                std.posix.MSG.DONTWAIT,
+                null,
+                null,
+            );
+            switch (std.posix.errno(result)) {
+                .SUCCESS => return @intCast(result),
+                .INTR => return null,
+                .AGAIN => {
+                    _ = try self.waitFor(.read, timeout_milliseconds);
+                    return null;
+                },
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .NOTCONN => return error.SocketUnconnected,
+                else => return error.PosixReceiveFailed,
+            }
+        }
+        if (!try self.waitFor(.read, timeout_milliseconds)) return null;
+        switch (self.handle) {
+            .standard => |stream| {
                 var vectors = [_][]u8{buffer};
-                break :blk try stream.read(io, &vectors);
+                return try stream.read(io, &vectors);
             },
-            .windows => |socket| if (comptime native_windows) blk: {
+            .windows => |socket| if (comptime native_windows) {
                 const amount = WinSock.recv(
                     socket,
                     buffer.ptr,
@@ -406,70 +419,66 @@ pub const TcpStream = struct {
                     0,
                 );
                 if (amount == WinSock.socket_error) return error.WinSockReceiveFailed;
-                break :blk @intCast(amount);
+                return @intCast(amount);
             } else unreachable,
+        }
+    }
+
+    fn waitFor(self: TcpStream, readiness: Readiness, timeout_milliseconds: u31) !bool {
+        return switch (self.handle) {
+            .standard => |stream| waitReady(.{ .standard = stream.socket }, readiness, timeout_milliseconds),
+            .windows => |socket| waitReady(.{ .windows = socket }, readiness, timeout_milliseconds),
         };
     }
 
-    pub fn writeAll(
+    /// Writes what the socket takes now. Returns 0 after waiting
+    /// `timeout_milliseconds` in vain.
+    pub fn writeSome(
         self: TcpStream,
         io: std.Io,
         bytes: []const u8,
-        deadline: std.Io.Timestamp,
-    ) !void {
+        timeout_milliseconds: u31,
+    ) !usize {
+        if (comptime builtin.os.tag == .linux) {
+            const result = std.posix.system.sendto(
+                self.handle.standard.socket.handle,
+                bytes.ptr,
+                bytes.len,
+                std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT,
+                null,
+                0,
+            );
+            switch (std.posix.errno(result)) {
+                .SUCCESS => return if (result == 0) error.EndOfStream else @intCast(result),
+                .INTR => return 0,
+                .AGAIN => {
+                    _ = try self.waitFor(.write, timeout_milliseconds);
+                    return 0;
+                },
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .PIPE => return error.BrokenPipe,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .NOTCONN => return error.SocketUnconnected,
+                else => return error.PosixSendFailed,
+            }
+        }
+        // A small piece fits once the socket is writable; the send timeout
+        // bounds it otherwise.
+        if (!try self.waitFor(.write, timeout_milliseconds)) return 0;
+        const piece = bytes[0..@min(bytes.len, 4096)];
         switch (self.handle) {
             .standard => |stream| {
-                if (comptime builtin.os.tag == .linux) {
-                    var remaining = bytes;
-                    while (remaining.len != 0) {
-                        if (std.Io.Clock.awake.now(io).nanoseconds >=
-                            deadline.nanoseconds)
-                            return error.SendTimeout;
-                        const result = std.posix.system.sendto(
-                            stream.socket.handle,
-                            remaining.ptr,
-                            remaining.len,
-                            std.posix.MSG.NOSIGNAL,
-                            null,
-                            0,
-                        );
-                        switch (std.posix.errno(result)) {
-                            .SUCCESS => {
-                                if (result == 0) return error.EndOfStream;
-                                remaining = remaining[@intCast(result)..];
-                            },
-                            .INTR => continue,
-                            .AGAIN => return error.SendTimeout,
-                            .CONNRESET => return error.ConnectionResetByPeer,
-                            .PIPE => return error.BrokenPipe,
-                            .NOBUFS, .NOMEM => return error.SystemResources,
-                            .NOTCONN => return error.SocketUnconnected,
-                            else => return error.PosixSendFailed,
-                        }
-                    }
-                    return;
-                }
                 var write_buffer: [4096]u8 = undefined;
                 var writer = stream.writer(io, &write_buffer);
-                try writer.interface.writeAll(bytes);
+                try writer.interface.writeAll(piece);
                 try writer.interface.flush();
+                return piece.len;
             },
             .windows => |socket| if (comptime native_windows) {
-                var remaining = bytes;
-                while (remaining.len != 0) {
-                    if (std.Io.Clock.awake.now(io).nanoseconds >=
-                        deadline.nanoseconds)
-                        return error.SendTimeout;
-                    const amount = WinSock.send(
-                        socket,
-                        remaining.ptr,
-                        @intCast(@min(remaining.len, std.math.maxInt(c_int))),
-                        0,
-                    );
-                    if (amount == WinSock.socket_error or amount == 0)
-                        return error.WinSockSendFailed;
-                    remaining = remaining[@intCast(amount)..];
-                }
+                const amount = WinSock.send(socket, piece.ptr, @intCast(piece.len), 0);
+                if (amount == WinSock.socket_error or amount == 0)
+                    return error.WinSockSendFailed;
+                return @intCast(amount);
             } else unreachable,
         }
     }
@@ -606,12 +615,14 @@ pub const TcpServer = struct {
         timeout_milliseconds: u31,
     ) !?TcpStream {
         const ready = switch (self.handle) {
-            .standard => |server| try waitReadable(
+            .standard => |server| try waitReady(
                 .{ .standard = server.socket },
+                .read,
                 timeout_milliseconds,
             ),
-            .windows => |socket| try waitReadable(
+            .windows => |socket| try waitReady(
                 .{ .windows = socket },
+                .read,
                 timeout_milliseconds,
             ),
         };
@@ -1111,20 +1122,22 @@ pub const UdpSocket = struct {
                     const nonblocking = std.posix.MSG.DONTWAIT;
                     if (try receiveLinuxTimed(socket, buffer, nonblocking)) |incoming|
                         break :blk incoming;
-                    if (!try waitReadable(.{ .standard = socket }, timeout_milliseconds))
+                    if (!try waitReady(.{ .standard = socket }, .read, timeout_milliseconds))
                         break :blk null;
                     break :blk try receiveLinuxTimed(socket, buffer, nonblocking);
                 }
-                const ready = try waitReadable(
+                const ready = try waitReady(
                     .{ .standard = socket },
+                    .read,
                     timeout_milliseconds,
                 );
                 if (!ready) break :blk null;
                 break :blk try self.receive(io, buffer);
             },
             .windows => |socket| blk: {
-                const ready = try waitReadable(
+                const ready = try waitReady(
                     .{ .windows = socket },
+                    .read,
                     timeout_milliseconds,
                 );
                 if (!ready) break :blk null;
