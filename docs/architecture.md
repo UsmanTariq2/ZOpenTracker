@@ -86,8 +86,9 @@ to read or write. TLS state is created with the first byte of a handshake, so
 a silent connection costs little memory.
 
 [runtime/connections.zig](../src/runtime/connections.zig) keeps the account:
-connections and handshakes per network, deadlines, and who leaves when there is
-no room. Its mutex decides who owns a connection. Only one that waits can be
+connections, handshakes and memory per network, deadlines, and who leaves when
+there is no room. Nothing it does under its mutex goes through all connections: each
+question has a list of its own, oldest first. Its mutex decides who owns a connection. Only one that waits can be
 ended, and the worker that gets the resulting event frees it. Every worker
 sweeps for deadlines in turn, twice a second.
 

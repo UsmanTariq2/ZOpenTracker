@@ -116,14 +116,28 @@ memory allows it. Otherwise only a firewall or your provider can stop such an
 attack before it reaches the tracker.
 
 The same rules apply to `max_concurrent_handshakes` and to
-remote management. `zopentracker_connection_rejected_total` counts every
+remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
+first, not `max_connections`. A handshake needs about 50 KB of memory.
+
+Waiting connections together may hold a quarter of the memory that the system or
+the container (cgroup v2, `MemoryMax` in systemd) allows, at least 16 MB and at most
+1 GB. If they hold more, the network that holds most of it gives some back: its
+oldest connection that holds any is closed.
+
+A proxy that passes TCP on stands for all its clients, because the tracker sees only
+the address of the proxy. With a public address it is one network, with a private one a single address. In a
+flood, its slow or half-finished requests are the first to be closed. Let the proxy
+collect whole requests, or keep the flood away from it.
+
+`zopentracker_connection_rejected_total` counts every
 connection closed for lack of room.
 
 Every connection is an open file. At start, ZOpenTracker raises its own limit as
 far as the system allows. If that is not enough for `max_connections`, it says
 so in the log and accepts fewer. The systemd unit in `deploy/` sets
-`LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus about 30 KB
-with TLS, or up to 60 KB during the handshake.
+`LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus what it has sent
+of its request, up to 16 KB. TLS adds 30 to 40 KB, or up to 60 KB during the
+handshake. The system needs memory of its own for each connection.
 
 On Linux, the number of waiting connections has no effect on speed. Windows and
 macOS look at all of them for each event, so there the tracker gets slower with
@@ -146,7 +160,7 @@ TLS fields:
 | `private_key_file` | required | Matching PEM private key |
 | `minimum_version` | `tls1_2` | `tls1_2` or `tls1_3` |
 | `handshake_timeout_seconds` | `5` | Bounded TLS handshake deadline |
-| `max_concurrent_handshakes` | `512` | TLS handshake concurrency capacity |
+| `max_concurrent_handshakes` | `max_connections`, at most 4096 | TLS handshakes at a time |
 | `auto_reload` | `true` | Use changed certificate files without a restart |
 
 `management.tls` has the same fields. TLS failure never falls back to plaintext. Plaintext must be explicit.
@@ -939,6 +953,7 @@ Measured with the standard Linux build on a machine with 8 cores and 16 threads:
 - 1,024 + 1,024 workers started 120 times without an error: in 0.3 seconds, or up
   to 4.3 seconds while other programs kept all CPUs busy. Idle, they used 6 percent
   of one CPU.
+- With `udp.io_backend = "uring"`, each UDP worker needs 2.5 MB more: 2.5 GB for 1,024.
 - The lock for the access rules, which every announce takes, gets faster with
   more threads, up to all 16.
 - More workers than CPUs cost speed. With 1,024 UDP workers on 8 busy CPUs,

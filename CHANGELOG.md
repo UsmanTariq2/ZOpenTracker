@@ -73,6 +73,10 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
   of 0.3.2 to 768 connections, 64 per network and a quarter of the workers are
   gone. When all places are taken, networks with many connections make room for
   others. See the [administrator guide](docs/administrator-guide.md#network).
+- Connections that wait may hold a quarter of the memory together, at most 1 GB. Then
+  the network that holds most has to give some back.
+- `max_concurrent_handshakes` is `max_connections`, at most 4,096, if it is not set. It
+  was 512.
 - Up to 1,024 TCP and 1,024 UDP workers, instead of 64 each. The automatic number
   is still 8 on machines with up to 16 CPUs, and then grows by one for every
   four CPUs. Above 8 UDP workers, Linux uses one socket for every four, so run
