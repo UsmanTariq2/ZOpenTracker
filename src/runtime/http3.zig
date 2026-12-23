@@ -716,6 +716,18 @@ fn undelivered(ssl: *c.SSL) bool {
     return c.SSL_get_value_uint(ssl, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_STREAM_WRITE_BUF_USED, &waiting) == 1 and waiting != 0;
 }
 
+/// Reads what has arrived of a stream that is about to be freed. OpenSSL
+/// counts unread bytes against what the connection may receive, for good.
+/// What can have arrived is limited; the bound is for a client that goes on
+/// sending meanwhile.
+fn discardInput(engine: *Engine, ssl: *c.SSL) void {
+    for (0..64) |_| {
+        var amount: usize = 0;
+        if (c.SSL_read_ex(ssl, &engine.read_buffer, engine.read_buffer.len, &amount) != 1) break;
+    }
+    c.ERR_clear_error();
+}
+
 fn collectStreams(conn: *Connection) void {
     var index: usize = 0;
     while (index < conn.streams.items.len) {
@@ -737,6 +749,7 @@ fn collectStreams(conn: *Connection) void {
             index += 1;
             continue;
         }
+        discardInput(conn.engine, entry.ssl);
         conn.freeStream(entry);
         _ = conn.streams.swapRemove(index);
     }
@@ -1547,4 +1560,27 @@ test "an answer on its way keeps a connection from being idle" {
     try std.testing.expectEqual(c.SSL_STREAM_STATE_FINISHED, c.SSL_get_stream_read_state(stream));
     try std.testing.expect(total > t.answer);
     try std.testing.expect(last - started > 600 * std.time.ns_per_ms);
+}
+
+test "refused requests give back what their connection may send" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const headers = try oversizedHeaders();
+    defer std.testing.allocator.free(headers);
+    const body: [60_000]u8 = @splat(0);
+    // The body comes with the headers, or while the server refuses them.
+    for ([_]usize{ 0, 1, 2, 3 }) |turns| {
+        const t = try LiveTest.create(30_000);
+        defer t.destroy();
+        for (0..60) |_| {
+            var stream: *c.SSL = undefined;
+            try t.send(0, headers, 0, &stream);
+            defer c.SSL_free(stream);
+            for (0..turns) |_| try t.turn();
+            var written: usize = 0;
+            _ = c.SSL_write_ex2(stream, &body, body.len, 0, &written);
+            for (0..15) |_| try t.turn();
+        }
+        c.SSL_free(try t.get(1));
+        try std.testing.expectEqual(1, t.server.stats().connections_accepted);
+    }
 }
