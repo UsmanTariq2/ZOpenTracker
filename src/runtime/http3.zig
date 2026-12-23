@@ -1058,16 +1058,20 @@ const TestConnection = struct {
         return std.testing.allocator.dupe(u8, self.response orelse return null) catch null;
     }
 
-    /// Runs `method` on "/" with `body` and returns its stream, not yet
-    /// collected.
-    fn request(self: *TestConnection, body: []const u8) !*Stream {
+    fn openStream(self: *TestConnection) !*Stream {
         const ssl = c.SSL_new(self.engine.context) orelse return error.OutOfMemory;
         self.conn.streams.append(std.testing.allocator, .{ .id = self.next_stream, .ssl = ssl }) catch |err| {
             c.SSL_free(ssl);
             return err;
         };
         self.next_stream += 4;
-        const entry = &self.conn.streams.items[self.conn.streams.items.len - 1];
+        return &self.conn.streams.items[self.conn.streams.items.len - 1];
+    }
+
+    /// Runs `method` on "/" with `body` and returns its stream, not yet
+    /// collected.
+    fn request(self: *TestConnection, body: []const u8) !*Stream {
+        const entry = try self.openStream();
         // HEADERS with names and some values from QPACK's static table: the
         // method, "/", https and the authority "a". Then DATA.
         var bytes: [64]u8 = undefined;
@@ -1195,4 +1199,27 @@ test "running out of memory while building a request frees what was built" {
         break;
     }
     try std.testing.expect(index > 1);
+}
+
+test "header fields over the limit reset the stream and are freed" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    // 130 fields "x" of 100 bytes. Each counts 32 bytes more than its text.
+    const field = "\x21x\x64" ++ @as([100]u8, @splat('v'));
+    const length = 2 + 130 * field.len;
+    var message: std.ArrayList(u8) = .empty;
+    defer message.deinit(std.testing.allocator);
+    try message.appendSlice(std.testing.allocator, &.{ 0x01, 0x40 | length >> 8, length & 0xff, 0, 0 });
+    for (0..130) |_| try message.appendSlice(std.testing.allocator, field);
+    const entry = try t.openStream();
+    try std.testing.expect(ng.nghttp3_conn_read_stream(t.conn.h3, entry.id, message.items.ptr, message.items.len, 1) >= 0);
+    try std.testing.expect(entry.flags.write_done and !entry.flags.request_ready);
+    try std.testing.expect(entry.request.?.head.items.len > max_head_bytes / 2);
+    entry.flags.read_done = true;
+    try t.expectFreed(entry);
+    // The connection serves the next request.
+    const next = try t.request("");
+    try t.expectAnswer(next, "200 OK");
+    try t.expectFreed(next);
 }
