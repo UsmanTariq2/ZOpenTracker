@@ -2638,7 +2638,7 @@ pub const Service = struct {
             account_age_grace_seconds > std.math.maxInt(i64) or
             (restriction_seconds != null and
                 (restriction_seconds.? == 0 or
-                    restriction_seconds.? > std.math.maxInt(i64))) or
+                    restriction_seconds.? > maximum_policy_seconds)) or
             (!seed_only_recovery and restriction_seconds == null))
             return error.InvalidRatioPolicy;
         var tx = try self.beginWrite();
@@ -2754,7 +2754,7 @@ pub const Service = struct {
                             .action = if (candidate.seed_only_recovery) .restrict_leech else .@"suspend",
                             .starts_at = now,
                             .expires_at = if (candidate.restriction_seconds) |seconds|
-                                std.math.add(i64, now, @intCast(seconds)) catch return error.InvalidRatioPolicy
+                                now +| @as(i64, @intCast(seconds))
                             else
                                 null,
                             .source = .policy,
@@ -3103,10 +3103,8 @@ pub const Service = struct {
                     @max(value - completed_at, grace_duration)
                 else
                     grace_duration;
-                snatch.grace_until = std.math.add(i64, now, grace_duration) catch
-                    return error.InvalidObligation;
-                snatch.deadline_at = std.math.add(i64, now, deadline_duration) catch
-                    return error.InvalidObligation;
+                snatch.grace_until = now +| grace_duration;
+                snatch.deadline_at = now +| deadline_duration;
                 snatch.obligation_state = .open;
             },
         }
@@ -3721,8 +3719,8 @@ pub const Service = struct {
     ) !MutationResponse {
         const info_hash = try policy.decodeHex(20, info_hash_hex);
         if (required_seed_seconds > std.math.maxInt(i64) or
-            completion_grace_seconds > std.math.maxInt(i64) or
-            deadline_seconds > std.math.maxInt(i64))
+            completion_grace_seconds > maximum_policy_seconds or
+            deadline_seconds > maximum_policy_seconds)
             return error.InvalidSeedPolicy;
         if (!validRequestId(request_id)) return error.InvalidIdempotencyKey;
         var tx = try self.beginWrite();
@@ -4864,6 +4862,9 @@ fn liveToken(token: model.AdminToken, now: i64) bool {
 }
 
 const forever = std.math.maxInt(i64);
+
+/// Ten years. For times of policies that are added to the present.
+const maximum_policy_seconds = 315_360_000;
 
 /// Whether administrators keep access for at least as long without `removed`
 /// as with it. A token without expiry lasts forever, so the last one of those
@@ -8218,6 +8219,38 @@ test "a timed ratio restriction applies once until the user has recovered" {
             return actions[1].expires_at.?;
         }
     }.f));
+}
+
+test "extreme times are refused in policies, and harmless in a stored one" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    _ = try store.createFirstAdmin(std.testing.allocator, "operator", @splat(0xc1), 50);
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            // From a version that took any number.
+            _ = try model.RatioPolicies.insert(tx, .{ .id = 2, .name = "old", .minimum_ratio_bp = 7500, .grace_download_bytes = 0, .grace_seconds = 0, .restriction_seconds = std.math.maxInt(i64), .seed_only_recovery = true });
+            for ([_]i64{ 1, 2 }) |id| {
+                _ = try model.createUser(tx, .{ .id = id, .name = if (id == 1) "Alice" else "Bob", .created_at = 100 });
+                _ = try model.UserTotalsTable.insert(tx, .{ .user_id = id, .charged_downloaded = 10000, .updated_at = 100 });
+            }
+            try upsert(model.UserLimitOverrides, tx, .{ .user_id = 1, .ratio_policy_id = 2 });
+            _ = try model.Torrents.insert(tx, .{ .id = 1, .info_hash = @splat(0), .size_bytes = 100, .access = .private, .created_at = 1, .updated_at = 1 });
+        }
+    }.f);
+    var service = testService(store);
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
+    @memcpy(principal.name_buffer[0..8], "operator");
+    const hash: [40]u8 = @splat('0');
+    const never = std.math.maxInt(i64);
+    try std.testing.expectError(error.InvalidRatioPolicy, service.setRatioPolicy(principal, "r", @splat(1), null, 7500, 0, 0, 1, never, true, 150));
+    try std.testing.expectError(error.InvalidSeedPolicy, service.setTorrentSeedPolicy(principal, "s", @splat(1), &hash, 1, 0, 0, never, 0, 150));
+    try std.testing.expectError(error.InvalidSeedPolicy, service.setTorrentSeedPolicy(principal, "s", @splat(1), &hash, 1, 0, never, 0, 0, 150));
+
+    // Bob is still judged by the policy of all.
+    var global = try service.setRatioPolicy(principal, "ratio", @splat(2), null, 7500, 0, 0, std.math.maxInt(u32), 100, true, 150);
+    defer global.deinit();
+    try std.testing.expectEqual(2, (try service.evaluateRatioEnforcement(256, 200)).transitions);
 }
 
 test "a user's ratio policy without a time limit is shown and enforced as such" {
