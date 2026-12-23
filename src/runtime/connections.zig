@@ -66,6 +66,7 @@ pub const Connection = struct {
 
     // The rest belongs to the owner and its mutex.
     by_network: std.DoublyLinkedList.Node = .{},
+    by_handshake: std.DoublyLinkedList.Node = .{},
     by_silence: std.DoublyLinkedList.Node = .{},
     waiting: bool = false,
     /// Nothing has arrived yet.
@@ -168,7 +169,12 @@ pub const Listener = struct {
 
     mutex: std.Io.Mutex = .init,
     seed: u64,
-    slots: []Slot,
+    /// The connections of one network, oldest first. Networks share a slot now
+    /// and then. No choice walks past those that do not qualify, except the few
+    /// that a worker is using.
+    slots: []std.DoublyLinkedList,
+    /// Those in a handshake, once more.
+    handshake_slots: []std.DoublyLinkedList,
     /// Connections and handshakes of each slot, by themselves to be quick to
     /// compare.
     open_in: []u32,
@@ -179,9 +185,6 @@ pub const Listener = struct {
     counters: *Counters,
 
     pub const Kind = enum { tracker, local, remote };
-    /// The connections of one network, oldest first. Networks share a slot now
-    /// and then.
-    const Slot = std.DoublyLinkedList;
 
     pub fn init(
         io: std.Io,
@@ -194,7 +197,7 @@ pub const Listener = struct {
         options: Options,
     ) !Listener {
         const count = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(options.limit *| 64, 1024, max_slots));
-        const slots = try allocator.alloc(Slot, count);
+        const slots = try allocator.alloc(std.DoublyLinkedList, if (options.handshake_limit == 0) count else count * 2);
         errdefer allocator.free(slots);
         @memset(slots, .{});
         const counts = try allocator.alloc(u32, count * 2);
@@ -212,14 +215,15 @@ pub const Listener = struct {
             .stop_at = stop_at,
             .counters = counters,
             .seed = seed,
-            .slots = slots,
+            .slots = slots[0..count],
+            .handshake_slots = slots[count..],
             .open_in = counts[0..count],
             .handshakes_in = counts[count..],
         };
     }
 
     pub fn deinit(self: *Listener) void {
-        self.allocator.free(self.slots);
+        self.allocator.free(self.slots.ptr[0 .. self.slots.len + self.handshake_slots.len]);
         self.allocator.free(self.open_in.ptr[0 .. self.open_in.len * 2]);
     }
 
@@ -275,7 +279,9 @@ pub const Listener = struct {
         if (self.counters.handshakes.load(.monotonic) >= self.options.handshake_limit and
             !self.displace(true, self.now(), connection.network)) return false;
         connection.handshaking = true;
-        self.handshakes_in[self.slotOf(connection.network)] += 1;
+        const slot = self.slotOf(connection.network);
+        self.handshake_slots[slot].append(&connection.by_handshake);
+        self.handshakes_in[slot] += 1;
         _ = self.counters.handshakes.fetchAdd(1, .monotonic);
         return true;
     }
@@ -386,7 +392,10 @@ pub const Listener = struct {
         for (0..counts.len) |offset| {
             const index = (self.cursor + offset) & (counts.len - 1);
             if (counts[index] != most) continue;
-            const candidate = oldestIn(self.slots[index], handshakes_only) orelse continue;
+            const candidate = (if (handshakes_only)
+                oldestIn(self.handshake_slots[index], "by_handshake")
+            else
+                oldestIn(self.slots[index], "by_network")) orelse continue;
             if (best == null or candidate.opened_at < best.?.opened_at) best = candidate;
             compared += 1;
             if (compared == candidates) {
@@ -402,11 +411,11 @@ pub const Listener = struct {
         return victim;
     }
 
-    fn oldestIn(slot: Slot, handshakes_only: bool) ?*Connection {
+    fn oldestIn(slot: std.DoublyLinkedList, comptime field: []const u8) ?*Connection {
         var node = slot.first;
         while (node) |current| : (node = current.next) {
-            const connection: *Connection = @fieldParentPtr("by_network", current);
-            if (connection.waiting and (connection.handshaking or !handshakes_only)) return connection;
+            const connection: *Connection = @fieldParentPtr(field, current);
+            if (connection.waiting) return connection;
         }
         return null;
     }
@@ -440,7 +449,9 @@ pub const Listener = struct {
     fn forgetHandshake(self: *Listener, connection: *Connection) void {
         if (!connection.handshaking) return;
         connection.handshaking = false;
-        self.handshakes_in[self.slotOf(connection.network)] -= 1;
+        const slot = self.slotOf(connection.network);
+        self.handshake_slots[slot].remove(&connection.by_handshake);
+        self.handshakes_in[slot] -= 1;
         _ = self.counters.handshakes.fetchSub(1, .monotonic);
     }
 };
@@ -608,6 +619,8 @@ test "handshakes have a limit of their own" {
     try std.testing.expect(f.owner.enterHandshake(old));
     try std.testing.expect(f.owner.enterHandshake(new));
     const third = (try f.enter(3, 0)).?;
+    // Finished ones are not even looked at, however many there are.
+    try std.testing.expectEqual(&old.by_handshake, f.owner.handshake_slots[f.owner.slotOf(1)].first);
     // Both are in use.
     try std.testing.expect(!f.owner.enterHandshake(third));
     try f.owner.park(new, .read, true);
