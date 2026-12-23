@@ -350,7 +350,10 @@ worker against the average.
 
 Four workers per socket reach nearly the best rate and share the load better than
 fewer. With `reuseport`, each socket depends on a single worker, but it costs the
-least CPU time and is worth a try on a machine that does nothing else. The number
+least CPU time and is worth a try on a machine that does nothing else. These builds
+have no safety checks, unlike the published ones. With checks, five runs gave 2.15
+million with one socket and 2.73 with one for 4 for 16 workers, and 1.81 and 2.55
+for 64. The number
 of sockets has no cost of its own: the kernel took 850 ns to deliver a datagram
 with one socket on the port and with 1,024.
 
