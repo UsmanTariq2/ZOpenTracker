@@ -12,16 +12,28 @@ release version.
 
 ## [Unreleased]
 
-To go back to 0.3.1 or 0.3.2, stop the tracker and first remove the
-`local_network` block and `auto_reload` from `zopentracker.json`: older versions
-do not start with settings they do not know. Imported passkeys of 32 characters
-do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
+**The first start converts the database**, which takes seconds for small sites and
+minutes for very large ones. It needs free space, says how much and how long, and
+keeps the old file as `zopentracker.db.format1`. See
+[the guide](docs/administrator-guide.md#upgrade).
+
+**Going back to 0.3.1 or 0.3.2** means going back to that old file. Everything since
+the upgrade is lost: credit, points and completions, and also new users, passkeys,
+bans and settings. A few settings must be removed from `zopentracker.json` as well.
+See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 
 ### Removed
 
 - **Breaking:** the settings page of the console and `GET` and `POST
   /admin/v1/settings`. Nothing in the tracker ever read these records. Existing
   databases open as before, and their settings are ignored.
+- **Breaking:** the accounting history with one row for each announce. What
+  counts is kept: totals, completions with their obligations, adjustments, held
+  credits and points.
+- **Breaking:** in `GET /admin/v1/accounting/reconcile`, the fields `ledger_rows`,
+  `bonus_source_mismatches` and `completion_rows`, in `bonus-policy` the field
+  `accrue_after_ledger_id`, and in the status `reconciliation_rejected`. They
+  described that history.
 
 ### Added
 
@@ -67,6 +79,24 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Changed
 
+- **Breaking:** the database has a new format, which older versions cannot read.
+  Accounting writes far less to the drive and keeps up with many more announces.
+- **Breaking:** `GET /admin/v1/accounting/sessions` lists each client of a user on a
+  torrent once. A client that announces with several keys, for example one for
+  each of its addresses, had several entries before. `announce_keys` says how
+  many of its keys are known, at most nine, and `anomaly_score` is gone.
+- `GET /admin/v1/accounting/reconcile` no longer refuses announces while it runs,
+  so it never answers `409` or `503` because of them. It compares the totals of
+  each user with the sum of their torrents. An error that is in both cannot be
+  found.
+- Announces are saved every 5 seconds by default, not every 100 ms.
+  `accounting.commit_interval_milliseconds` can be up to 5 minutes, and a value in
+  your settings stays in force. Stops and completions are saved within about a second.
+- Ratio rules, obligations and points use what is saved. A restriction can come
+  later by up to that interval, and points up to about 30 minutes later.
+- Automatic points make one entry per user and day in the bonus history.
+- A client that was away for more than 30 days starts from its new counters. Its
+  record is kept as long as it has an open or missed obligation.
 - The terminal output is new. The start shows the announce URLs, who can reach
   the tracker, the admin console and, until you delete it, the file with the
   first admin token. Messages are in plain language, without symbols. Later lines
@@ -85,6 +115,11 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Fixed
 
+- A download that ended with a `stopped` announce was missing from the history, so
+  that reconciliation reported a difference. The totals and completions were right.
+  After the upgrade it no longer reports one.
+- Private announces are no longer refused as soon as a change by an administrator
+  keeps the database busy for 100 ms.
 - The screen after a start only points to `initial-admin.token` while the token in
   it works.
 - A failed first write while opening the database is reported as an error. Before,
