@@ -257,6 +257,8 @@ pub const Server = struct {
             &self.tracker_connections,
             .{
                 .limit = self.connectionLimit(),
+                // More than a quarter should not go to whoever is slow.
+                .memory_limit = @intCast(std.math.clamp((runtime_cpus.memory(self.io) orelse 1 << 30) / 4, 16 << 20, 1 << 30) / 1024),
                 .header_seconds = network.header_timeout_seconds,
                 .write_seconds = network.write_timeout_seconds,
                 .certificate = if (self.config.tcpTransport() == .tls) &self.tracker_certificate else null,
@@ -851,7 +853,7 @@ pub const Server = struct {
         };
         const heard = connection.session != null or connection.input.items.len != 0;
         owner.park(connection, interest, heard) catch |err| {
-            self.connectionFailed(connection, err);
+            if (err == error.NoMemoryLeft) self.countRejected(owner.kind) else self.connectionFailed(connection, err);
             owner.close(connection);
         };
     }

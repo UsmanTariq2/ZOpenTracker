@@ -7,6 +7,9 @@
 //! 2. the oldest of the network with the most connections. If that network has
 //!    no more than the new one, its connection must have had its time first.
 //!
+//! The same happens when waiting connections together hold too much memory. Then
+//! the network that holds most of it counts, not the one with most connections.
+//!
 //! One network can thus use everything while nobody else needs it, and a flood
 //! from very many networks lets some clients in and serves those, instead of
 //! pushing out each before it is served. A connection a worker is using is
@@ -67,6 +70,7 @@ pub const Connection = struct {
     // The rest belongs to the owner and its mutex.
     by_network: std.DoublyLinkedList.Node = .{},
     by_handshake: std.DoublyLinkedList.Node = .{},
+    by_memory: std.DoublyLinkedList.Node = .{},
     by_silence: std.DoublyLinkedList.Node = .{},
     by_deadline: std.DoublyLinkedList.Node = .{},
     /// The list of deadlines it is in.
@@ -75,7 +79,16 @@ pub const Connection = struct {
     /// Nothing has arrived yet.
     silent: bool = true,
     handshaking: bool = false,
+    /// Kilobytes counted for it.
+    held: u32 = 0,
     ended: ?enum { displaced, late } = null,
+
+    /// Kilobytes beyond what every connection has. A TLS session was measured,
+    /// with both libraries.
+    fn holds(self: *const Connection) u32 {
+        const session: usize = if (self.session == null) 0 else if (self.phase == .handshake) 56 else 36;
+        return @intCast(session + (self.input.capacity + self.output.capacity) / 1024);
+    }
 
     pub fn startTls(self: *Connection, server: *tls.SharedServer) !void {
         self.session = try tls.Session.initShared(server, self, receive, send, &self.tls_error);
@@ -134,6 +147,8 @@ pub const Options = struct {
     limit: usize,
     /// TLS handshakes in progress.
     handshake_limit: usize = 0,
+    /// Kilobytes that waiting connections may hold together.
+    memory_limit: usize = std.math.maxInt(usize),
     header_seconds: u32,
     write_seconds: u32,
     handshake_seconds: u32 = 0,
@@ -176,12 +191,15 @@ pub const Listener = struct {
     /// and then. No choice walks past those that do not qualify, except the few
     /// that a worker is using.
     slots: []std.DoublyLinkedList,
-    /// Those in a handshake, once more.
+    /// Those that hold memory, and those in a handshake, once more.
+    memory_slots: []std.DoublyLinkedList,
     handshake_slots: []std.DoublyLinkedList,
-    /// Connections and handshakes of each slot, by themselves to be quick to
-    /// compare.
+    /// Connections, handshakes and kilobytes of each slot, by themselves to be
+    /// quick to compare.
     open_in: []u32,
     handshakes_in: []u32,
+    held_in: []u32,
+    held: usize = 0,
     silent: std.DoublyLinkedList = .{},
     /// By phase, because all connections get the same time for one. So the first
     /// of each list is the first to end.
@@ -203,10 +221,10 @@ pub const Listener = struct {
         options: Options,
     ) !Listener {
         const count = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(options.limit *| 64, 1024, max_slots));
-        const slots = try allocator.alloc(std.DoublyLinkedList, if (options.handshake_limit == 0) count else count * 2);
+        const slots = try allocator.alloc(std.DoublyLinkedList, if (options.handshake_limit == 0) count * 2 else count * 3);
         errdefer allocator.free(slots);
         @memset(slots, .{});
-        const counts = try allocator.alloc(u32, count * 2);
+        const counts = try allocator.alloc(u32, count * 3);
         @memset(counts, 0);
         var seed: u64 = undefined;
         io.random(std.mem.asBytes(&seed));
@@ -222,15 +240,17 @@ pub const Listener = struct {
             .counters = counters,
             .seed = seed,
             .slots = slots[0..count],
-            .handshake_slots = slots[count..],
+            .memory_slots = slots[count..][0..count],
+            .handshake_slots = slots[count * 2 ..],
             .open_in = counts[0..count],
-            .handshakes_in = counts[count..],
+            .handshakes_in = counts[count..][0..count],
+            .held_in = counts[count * 2 ..],
         };
     }
 
     pub fn deinit(self: *Listener) void {
-        self.allocator.free(self.slots.ptr[0 .. self.slots.len + self.handshake_slots.len]);
-        self.allocator.free(self.open_in.ptr[0 .. self.open_in.len * 2]);
+        self.allocator.free(self.slots.ptr[0 .. self.slots.len * 2 + self.handshake_slots.len]);
+        self.allocator.free(self.open_in.ptr[0 .. self.open_in.len * 3]);
     }
 
     pub fn now(self: *const Listener) i64 {
@@ -259,7 +279,7 @@ pub const Listener = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.leaving >= leaving_limit or
-            (self.counters.open.load(.monotonic) >= self.options.limit and !self.displace(false, connection.opened_at, network)))
+            (self.counters.open.load(.monotonic) >= self.options.limit and !self.displace(.places, connection.opened_at, network)))
         {
             self.allocator.destroy(connection);
             return null;
@@ -277,7 +297,7 @@ pub const Listener = struct {
     pub fn makeRoom(self: *Listener) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        _ = self.displace(false, self.now(), null);
+        _ = self.displace(.places, self.now(), null);
     }
 
     /// Before the first step of a handshake. False when too many are under way.
@@ -285,7 +305,7 @@ pub const Listener = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.counters.handshakes.load(.monotonic) >= self.options.handshake_limit and
-            !self.displace(true, self.now(), connection.network)) return false;
+            !self.displace(.handshakes, self.now(), connection.network)) return false;
         connection.handshaking = true;
         const slot = self.slotOf(connection.network);
         self.handshake_slots[slot].append(&connection.by_handshake);
@@ -307,6 +327,11 @@ pub const Listener = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (heard) self.forgetSilence(connection);
+            const before = connection.held;
+            self.setHeld(connection, connection.holds());
+            if (connection.held > before) while (self.held > self.options.memory_limit) {
+                if (self.leaving >= leaving_limit or !self.displace(.memory, self.now(), connection.network)) return error.NoMemoryLeft;
+            };
             if (connection.listed != connection.phase) {
                 self.deadlines.getPtr(connection.listed).remove(&connection.by_deadline);
                 connection.listed = connection.phase;
@@ -387,17 +412,30 @@ pub const Listener = struct {
         return @intCast(std.hash.Wyhash.hash(self.seed, std.mem.asBytes(&network)) & (self.slots.len - 1));
     }
 
+    fn setHeld(self: *Listener, connection: *Connection, kilobytes: u32) void {
+        const slot = self.slotOf(connection.network);
+        if (connection.held == 0 and kilobytes != 0) self.memory_slots[slot].append(&connection.by_memory);
+        if (connection.held != 0 and kilobytes == 0) self.memory_slots[slot].remove(&connection.by_memory);
+        const total = &self.held_in[slot];
+        total.* = total.* - connection.held + kilobytes;
+        self.held = self.held - connection.held + kilobytes;
+        connection.held = kilobytes;
+    }
+
+    /// What there is too little of.
+    const Shortage = enum { places, handshakes, memory };
+
     /// Ends one connection for another of `network`, or for none.
-    fn displace(self: *Listener, handshakes_only: bool, time: i64, network: ?u64) bool {
-        const victim = self.chooseVictim(handshakes_only, time, network) orelse return false;
+    fn displace(self: *Listener, shortage: Shortage, time: i64, network: ?u64) bool {
+        const victim = self.chooseVictim(shortage, time, network) orelse return false;
         self.end(victim, .displaced);
         return true;
     }
 
-    fn chooseVictim(self: *Listener, handshakes_only: bool, time: i64, network: ?u64) ?*Connection {
+    fn chooseVictim(self: *Listener, shortage: Shortage, time: i64, network: ?u64) ?*Connection {
         // What clients want arrives together with their connection. Whoever
         // sends nothing gets no share.
-        if (!handshakes_only) {
+        if (shortage == .places) {
             var node = self.silent.first;
             for (0..candidates) |_| {
                 const connection: *Connection = @fieldParentPtr("by_silence", node orelse break);
@@ -406,7 +444,11 @@ pub const Listener = struct {
                 node = node.?.next;
             }
         }
-        const counts = if (handshakes_only) self.handshakes_in else self.open_in;
+        const counts = switch (shortage) {
+            .places => self.open_in,
+            .handshakes => self.handshakes_in,
+            .memory => self.held_in,
+        };
         const most = std.mem.max(u32, counts);
         // Many networks may have equally many. A few of them are enough to
         // find one that is among the oldest.
@@ -415,10 +457,11 @@ pub const Listener = struct {
         for (0..counts.len) |offset| {
             const index = (self.cursor + offset) & (counts.len - 1);
             if (counts[index] != most) continue;
-            const candidate = (if (handshakes_only)
-                oldestIn(self.handshake_slots[index], "by_handshake")
-            else
-                oldestIn(self.slots[index], "by_network")) orelse continue;
+            const candidate = switch (shortage) {
+                .places => oldestIn(self.slots[index], "by_network"),
+                .handshakes => oldestIn(self.handshake_slots[index], "by_handshake"),
+                .memory => oldestIn(self.memory_slots[index], "by_memory"),
+            } orelse continue;
             if (best == null or candidate.opened_at < best.?.opened_at) best = candidate;
             compared += 1;
             if (compared == candidates) {
@@ -428,7 +471,7 @@ pub const Listener = struct {
         }
         const victim = best orelse return null;
         if (network) |new| {
-            const patience: i64 = if (handshakes_only) handshake_patience_milliseconds else patience_milliseconds;
+            const patience: i64 = if (victim.handshaking) handshake_patience_milliseconds else patience_milliseconds;
             if (most <= counts[self.slotOf(new)] + 1 and time - victim.opened_at < patience) return null;
         }
         return victim;
@@ -457,6 +500,7 @@ pub const Listener = struct {
     fn forget(self: *Listener, connection: *Connection) void {
         self.forgetHandshake(connection);
         self.forgetSilence(connection);
+        self.setHeld(connection, 0);
         const slot = self.slotOf(connection.network);
         self.slots[slot].remove(&connection.by_network);
         self.deadlines.getPtr(connection.listed).remove(&connection.by_deadline);
@@ -647,6 +691,49 @@ test "many deadlines at once leave room for newcomers" {
     try std.testing.expect(!f.owner.sweep(false));
     for (0..some) |_| _ = try f.left();
     try std.testing.expect(f.owner.isEmpty());
+}
+
+test "who has to leave when waiting connections hold too much memory" {
+    var f: Fixture = undefined;
+    try f.init(.{ .limit = 16, .memory_limit = 40, .header_seconds = 5, .write_seconds = 5 });
+    defer f.deinit();
+    const Hold = struct {
+        fn hold(connection: *Connection, kilobytes: usize) !void {
+            try connection.input.ensureTotalCapacityPrecise(std.testing.allocator, kilobytes * 1024);
+            try connection.owner.park(connection, .read, true);
+        }
+    };
+    // Many small ones of a network do not matter, nor how old they are.
+    var small: [5]*Connection = undefined;
+    for (&small) |*connection| {
+        connection.* = (try f.enter(1, 9000)).?;
+        try Hold.hold(connection.*, 2);
+    }
+    // One that holds nothing gives nothing back.
+    const empty = (try f.enter(2, 9000)).?;
+    try Hold.hold(empty, 0);
+    const large = (try f.enter(2, 500)).?;
+    try Hold.hold(large, 16);
+    const other = (try f.enter(3, 400)).?;
+    try Hold.hold(other, 8);
+    const new = (try f.enter(4, 0)).?;
+    try Hold.hold(new, 8);
+    try std.testing.expectEqual(large, try f.left());
+    try std.testing.expectEqual(26, f.owner.held);
+
+    // Nobody holds more than this one, and none has had its time.
+    const last = (try f.enter(5, 0)).?;
+    for (small) |connection| connection.opened_at += 9000;
+    try std.testing.expectError(error.NoMemoryLeft, Hold.hold(last, 16));
+    for (small) |connection| connection.opened_at -= 9000;
+    f.owner.close(last);
+    try std.testing.expectEqual(26, f.owner.held);
+
+    for (small ++ .{ empty, other, new }) |connection| {
+        try std.testing.expect(f.owner.resumed(connection));
+        f.owner.close(connection);
+    }
+    try std.testing.expectEqual(0, f.owner.held);
 }
 
 test "handshakes have a limit of their own" {
