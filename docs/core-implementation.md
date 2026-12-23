@@ -367,7 +367,7 @@ off). The results below are aggregate announces per second.
 | 3% | `SessionSet.findIndex` |
 | 2% | Policy decision |
 
-The policy `RwLock` shared-lock pair was under 1%. No allocation occurs per
+The policy lock, then an `RwLock`, was under 1%. No allocation occurs per
 request:
 - UDP and HTTP responses are encoded into stack buffers.
 - HTTP allocates one `transport.Stream` per connection.

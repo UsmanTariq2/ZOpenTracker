@@ -102,6 +102,13 @@ second in a bare test and poll 21,000. `-Dpoll` builds a Linux tracker with
 poll. The integration suites run a part of their tests with it, so that
 path is tested on Linux too.
 
+All tracker workers wait on one epoll and accept from one socket. One epoll passes
+on about 2.4 million events per second with 16 threads, however many wait, so it
+is the first limit to expect for HTTP on very large machines. In a bare test, 16
+workers with two epolls and two `SO_REUSEPORT` sockets accepted 30 percent more
+connections. The tracker does not do that: the places and the limits per network
+would have to be divided, and any program of the same user could join the port.
+
 ## Transport and encryption
 
 Tracker and management HTTP run over plain TCP, TLS over TCP, or HTTP/3 over
@@ -306,11 +313,12 @@ chain.
 
 ## UDP sockets, I/O backends and batching
 
-On Linux, UDP workers share one socket, receive with `recvmmsg` and reply
-with `sendmmsg` in batches of 16 (4 on 1–2 CPU hosts). Per-worker
-`SO_REUSEPORT` sockets (`udp.socket_mode = "reuseport"`) and io_uring with
+On Linux, up to 8 UDP workers share one socket, and more get one
+`SO_REUSEPORT` socket for every four. They receive with `recvmmsg` and reply
+with `sendmmsg` in batches of 16 (4 on 1–2 CPU hosts). A socket per worker
+(`udp.socket_mode = "reuseport"`) and io_uring with
 multishot `RECVMSG` (`udp.io_backend = "uring"`, probed at startup) are
-opt-in, because neither measured faster across worker counts. Windows,
+opt-in. Windows,
 other platforms, the embedded library and boards under 128 MiB use one
 blocking `recvfrom`/`sendto` loop per worker. Connection IDs are
 SipHash-2-4 MACs validated with one MAC. Connects pass a lossy count-min

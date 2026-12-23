@@ -13,7 +13,7 @@ and measurements. The code is in `src/runtime/udp_io.zig` (backends),
 
 | Platform | Sockets | I/O backend | Batch | Notes |
 |---|---|---|---|---|
-| Linux server (x86_64, aarch64, riscv64) | one shared socket (`reuseport` opt-in) | `mmsg` (`uring` opt-in) | 16 (4 on 1–2 CPU hosts) | |
+| Linux server (x86_64, aarch64, riscv64) | one for up to 8 workers, then one for every 4 (`shared` or `reuseport` to choose) | `mmsg` (`uring` opt-in) | 16 (4 on 1–2 CPU hosts) | |
 | Linux under 128 MiB RAM | one shared socket | `blocking` | 1 | |
 | Embedded library (`-Dprofile=embedded`) | shared | `blocking` | 1 | connect sketch has 4,096 slots |
 | Windows | one shared socket, `SO_EXCLUSIVEADDRUSE`, `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` off | `blocking` | 1 | |
@@ -27,7 +27,7 @@ at run time and every probe has a fallback.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `workers` | `0` = `min(usable CPUs, 8)` | UDP worker threads (1–64) |
+| `workers` | `0` = automatic, see below | UDP worker threads (1–1024) |
 | `socket_mode` | `auto` | `auto`, `shared`, `reuseport` (Linux only) |
 | `io_backend` | `auto` | `auto`, `uring`, `mmsg` (Linux only), `blocking` |
 | `receive_batch_size` | `0` = automatic | datagrams per `recvmmsg`/`sendmmsg` (1–16; above 1 only on Linux) |
@@ -49,17 +49,16 @@ The rules are in `config.planUdp`, with tests for each platform.
   `sched_getaffinity` count and the cgroup v2 `cpu.max` quota, rounded up,
   taking the tightest quota on the path from the process's cgroup to the
   root. Containers limited by quota therefore get a matching worker count.
-  The worker default is unchanged: `min(usable CPUs, 8)`.
-- **Socket mode.** `auto` uses one shared socket, because that measured
-  faster (see measurements). Per-worker sockets are opt-in with
-  `socket_mode = "reuseport"`. If `udp_prefer_reuseport` in `server.zig`
-  is turned on after a measurement on real NICs, `auto` picks `reuseport`
-  on Linux when there are at least 2 UDP workers and no more UDP workers
-  than usable CPUs (a descheduled worker would leave its own queue
-  unread). There is no test port: the first real socket gets
-  `SO_REUSEPORT` before `bind`, and if a later socket of the group is
-  refused, `auto` closes the group, logs a warning and falls back to one
-  shared socket. Explicit `reuseport` fails startup instead.
+  The default is one worker per CPU up to 8, 8 up to 16 CPUs, and then one more
+  for every 4 CPUs.
+- **Sockets.** On Linux, up to 8 workers share one socket, and more get one
+  `SO_REUSEPORT` socket for every 4 (see [measurements](#more-than-8-workers)).
+  `shared` always uses one, `reuseport` one per worker. Four workers on a socket
+  seldom wait for each other. They still even out the load, and a datagram does
+  not wait because one worker lost its CPU. There is no test port: the first real
+  socket gets `SO_REUSEPORT` before `bind`, and if a later socket of the group is
+  refused, `auto` closes the group, logs a warning and falls back to one socket.
+  Explicit `reuseport` fails startup instead.
 - **Worker count.** If TCP plus UDP workers exceed the usable CPUs, the
   server logs it at startup: as a warning when a count was configured, as
   information when both are automatic.
@@ -332,6 +331,31 @@ What this says:
   the busiest worker sets the pace. It uses a third less CPU per announce at
   8 workers, so it may win with independent clients and a multi-queue NIC.
   That has not been measured.
+
+### More than 8 workers
+
+Measured on 23 December 2026, with the server on 8 CPUs (4 cores), the clients on
+the other 8, 512 client sockets and otherwise as above. Medians of seven runs:
+millions of announces per second, server CPU time per announce, and the busiest
+worker against the average.
+
+| Sockets | 16 workers | 32 workers | 64 workers |
+|---|---:|---:|---:|
+| one | 2.05, 2,329 ns, 1.05 | 2.13, 2,600 ns, 1.06 | 1.85, 3,508 ns, 1.07 |
+| one for 16 workers | as above | 2.34, 2,412 ns, 1.06 | 2.19, 2,758 ns, 1.13 |
+| one for 8 | 2.25, 2,104 ns, 1.07 | 2.42, 2,192 ns, 1.11 | 2.40, 2,333 ns, 1.24 |
+| **one for 4 (default)** | 2.26, 1,950 ns, 1.10 | 2.60, 1,904 ns, 1.23 | 2.49, 2,042 ns, 1.34 |
+| one for 2 | 2.23, 1,688 ns, 1.19 | 2.57, 1,725 ns, 1.28 | 2.50, 1,754 ns, 1.57 |
+| one per worker | 2.23, 1,471 ns, 1.28 | 2.66, 1,462 ns, 1.62 | 2.69, 1,500 ns, 1.88 |
+
+Four workers per socket reach nearly the best rate and share the load better than
+fewer. With `reuseport`, each socket depends on a single worker, but it costs the
+least CPU time and is worth a try on a machine that does nothing else. The number
+of sockets has no cost of its own: the kernel took 850 ns to deliver a datagram
+with one socket on the port and with 1,024.
+
+This says how workers get in each other's way, not how fast a machine with more
+CPUs is. We have not measured one.
 
 Limits: loopback only, and the clients run on the SMT siblings of the server
 cores. The load generator requests no peers, and the tracker never hands out
