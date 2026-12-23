@@ -228,6 +228,14 @@ pub const Store = struct {
         return acquire(allocator, path, .build, .partition(1024));
     }
 
+    /// Another handle to the same file.
+    pub fn another(self: *Store) Store {
+        lockRegistry();
+        defer unlockRegistry();
+        self.shared.references += 1;
+        return .{ .allocator = self.allocator, .shared = self.shared, .numbering = self.numbering };
+    }
+
     pub fn close(self: *Store) void {
         lockRegistry();
         defer unlockRegistry();
