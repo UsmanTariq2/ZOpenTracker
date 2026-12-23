@@ -404,8 +404,9 @@ fn onResetStream(_: ?*ng.nghttp3_conn, stream_id: i64, code: u64, user_data: ?*a
     return 0;
 }
 
-/// nghttp3 refuses the rest of a request. `collectStreams` frees the stream,
-/// and OpenSSL then tells the client to stop.
+/// nghttp3 refuses the rest of a stream. If it is a request, `collectStreams`
+/// frees it, and OpenSSL then tells the client to stop. A unidirectional
+/// stream stays until the connection ends, unread.
 fn onStopSending(_: ?*ng.nghttp3_conn, stream_id: i64, _: u64, user_data: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
     const conn = connectionOf(user_data);
     if (conn.find(stream_id)) |entry| entry.flags.read_done = true;
