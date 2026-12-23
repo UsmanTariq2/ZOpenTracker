@@ -1001,6 +1001,7 @@ const TestConnection = struct {
     engine: Engine,
     conn: *Connection,
     next_stream: i64 = 0,
+    method: []const u8 = "GET",
     /// What the handler answers with.
     response: ?[]const u8 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody",
 
@@ -1059,7 +1060,8 @@ const TestConnection = struct {
         return std.testing.allocator.dupe(u8, self.response orelse return null) catch null;
     }
 
-    /// Runs `GET /` with `body` and returns its stream, not yet collected.
+    /// Runs `method` on "/" with `body` and returns its stream, not yet
+    /// collected.
     fn request(self: *TestConnection, body: []const u8) !*Stream {
         const ssl = c.SSL_new(self.engine.context) orelse return error.OutOfMemory;
         self.conn.streams.append(std.testing.allocator, .{ .id = self.next_stream, .ssl = ssl }) catch |err| {
@@ -1068,13 +1070,15 @@ const TestConnection = struct {
         };
         self.next_stream += 4;
         const entry = &self.conn.streams.items[self.conn.streams.items.len - 1];
-        // HEADERS: GET, "/", https and the authority "a", from QPACK's static
-        // table. Then DATA.
-        const headers = [_]u8{ 0x01, 0x08, 0x00, 0x00, 0xd1, 0xc1, 0xd7, 0x50, 0x01, 'a' };
+        // HEADERS with names and some values from QPACK's static table: the
+        // method, "/", https and the authority "a". Then DATA.
         var bytes: [64]u8 = undefined;
-        const message = try std.fmt.bufPrint(&bytes, "{s}\x00{c}{s}", .{ headers, @as(u8, @intCast(body.len)), body });
-        try std.testing.expect(ng.nghttp3_conn_read_stream(self.conn.h3, entry.id, message.ptr, message.len, 1) >= 0);
+        const message = try std.fmt.bufPrint(&bytes, "\x01{c}\x00\x00\x5f\x00{c}{s}\xc1\xd7\x50\x01a\x00{c}{s}", .{
+            @as(u8, @intCast(10 + self.method.len)), @as(u8, @intCast(self.method.len)), self.method,
+            @as(u8, @intCast(body.len)),             body,
+        });
         entry.flags.read_done = true;
+        if (ng.nghttp3_conn_read_stream(self.conn.h3, entry.id, message.ptr, message.len, 1) < 0) return error.RequestRefused;
         try std.testing.expect(entry.flags.request_ready);
         runRequest(self.conn, entry);
         return entry;
@@ -1103,4 +1107,35 @@ test "a request that is too large leaves the count of buffered bytes correct" {
         try t.expectAnswer(entry, status);
         try t.expectFreed(entry);
     }
+}
+
+test "refused and failed requests leave the count of buffered bytes correct" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const t = try TestConnection.create();
+    defer t.destroy();
+    const good = t.response;
+
+    t.method = "LONGER-THAN-ANY-METHOD";
+    var entry = try t.request("");
+    try t.expectAnswer(entry, "400 ");
+    try t.expectFreed(entry);
+    t.method = "GET";
+
+    // The handler's answer cannot be converted, and is replaced.
+    t.response = "HTTP/1.1 200 OK\r\nno colon\r\n\r\n";
+    entry = try t.request("");
+    try t.expectAnswer(entry, "502 ");
+    try t.expectFreed(entry);
+
+    // The handler has no answer, so the stream is reset.
+    t.response = null;
+    entry = try t.request("");
+    try std.testing.expect(entry.flags.write_done);
+    try t.expectFreed(entry);
+
+    t.response = good;
+    entry = try t.request("");
+    try t.expectAnswer(entry, "200 OK");
+    try t.expectFreed(entry);
+    try std.testing.expectEqual(3, t.engine.stats.request_errors);
 }
