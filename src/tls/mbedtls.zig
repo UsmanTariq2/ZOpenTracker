@@ -14,10 +14,13 @@ pub const is_openssl = @import("transport_options").tls_openssl;
 pub const tls12_available = c.tls12_available;
 
 /// Lets Mbed TLS take its memory from the program's own allocator. Call it
-/// before anything else in the process uses Mbed TLS. OpenSSL keeps using libc, where it is no
-/// problem: only the libc of static musl builds never finds all free memory.
-pub fn useOwnMemory() void {
-    if (comptime !is_openssl) c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free);
+/// before anything else in the process uses Mbed TLS, and before other threads
+/// do. `TooLate` if PSA is initialised already; other uses go unnoticed. Calling
+/// it again does no harm. OpenSSL keeps using libc, where it is no problem: only
+/// the libc of static musl builds never finds all free memory.
+pub fn useOwnMemory() error{TooLate}!void {
+    if (comptime is_openssl) return;
+    if (!c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free)) return error.TooLate;
 }
 
 var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);

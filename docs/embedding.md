@@ -79,7 +79,10 @@ Contract:
   libc grows with each TLS connection; to avoid that, call
   `zt.tls.useOwnMemory()` (`zt_use_own_tls_memory()` in C) before anything in the
   process uses Mbed TLS. Later it is not safe: memory from one allocator would
-  go back to the other. With OpenSSL the call has no effect.
+  go back to the other. The call is refused (`error.TooLate`,
+  `ZT_ERROR_TOO_LATE`) once `psa_crypto_init` has run, but it cannot notice a
+  host that took memory from Mbed TLS without that, or that installed its own
+  allocator functions. With OpenSSL the call has no effect.
 - `Host.manage` runs one request through the same authenticated dispatcher
   as the network listeners: bearer token, idempotency, validation, audit and
   publication are identical, only the socket is missing. Any thread may call

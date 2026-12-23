@@ -1123,6 +1123,9 @@ fn addEmbeddedSteps(
         test_step.dependOn(&run_host.step);
         test_step.dependOn(&b.addRunArtifact(c_example).step);
         test_step.dependOn(&b.addRunArtifact(memory_test).step);
+        const late_call = b.addRunArtifact(memory_test);
+        late_call.addArg("late");
+        test_step.dependOn(&late_call.step);
     }
     return test_step;
 }

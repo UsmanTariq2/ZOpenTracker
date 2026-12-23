@@ -45,10 +45,16 @@ pub const zot_tls_session = struct {
 var allocator = std.heap.c_allocator;
 
 /// Takes memory from elsewhere than libc. Only before anything else here is
-/// used, as what one allocator gave cannot go back to another.
-pub fn zot_tls_use_memory(own: std.mem.Allocator, calloc: *const Calloc, free: *const Free) void {
+/// used, as what one allocator gave cannot go back to another. False if PSA is
+/// initialised already, unless `own` is in use since before.
+pub fn zot_tls_use_memory(own: std.mem.Allocator, calloc: *const Calloc, free: *const Free) bool {
+    if (allocator.vtable == own.vtable) return true;
+    // Only PSA tells whether it is in use. This call allocates nothing.
+    var byte: u8 = 0;
+    if (c.psa_generate_random(&byte, 1) != c.PSA_ERROR_BAD_STATE) return false;
     allocator = own;
     _ = c.mbedtls_platform_set_calloc_free(calloc, free);
+    return true;
 }
 
 pub const Calloc = fn (usize, usize) callconv(.c) ?*anyopaque;

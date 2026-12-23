@@ -28,7 +28,6 @@ pub fn main(init: std.process.Init) u8 {
     const serving = parsed == .command and parsed.command == .serve;
     configureLogging(init, serving);
     if (!serving) return command(init, parsed, args);
-    zt.tls.useOwnMemory();
     run(init) catch |err| {
         switch (err) {
             error.InvalidDataDirectory => zt.logging.err("tracker-data must be a directory, but something else has that name here. Rename or move it.", .{}),
@@ -68,6 +67,7 @@ fn command(init: std.process.Init, parsed: zt.commands.Parsed, args: []const [:0
 }
 
 fn run(init: std.process.Init) !void {
+    try zt.tls.useOwnMemory();
     const lan = if (init.environ_map.get("ZOPENTRACKER_SETUP")) |setup| blk: {
         if (!std.mem.eql(u8, setup, "lan")) return error.UnknownSetup;
         break :blk true;

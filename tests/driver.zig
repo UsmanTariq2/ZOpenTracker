@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const path = config_path orelse return error.MissingConfigPath;
     if (check_only) return if (zt.commands.check(init.io, arena, path, args)) {} else error.ProblemsFound;
-    zt.tls.useOwnMemory();
+    try zt.tls.useOwnMemory();
     return zt.serve(init, path);
 }
 

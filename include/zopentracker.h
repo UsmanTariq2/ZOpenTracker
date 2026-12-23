@@ -42,14 +42,19 @@ enum zt_status {
     ZT_ERROR_NOT_RUNNING = -3,
     ZT_ERROR_BUFFER_TOO_SMALL = -4, /* *out_len holds the required size */
     ZT_ERROR_TIMEOUT = -5,
-    ZT_ERROR_SERVICE = -6
+    ZT_ERROR_SERVICE = -6,
+    ZT_ERROR_TOO_LATE = -7
 };
 
 /* Optional. Lets Mbed TLS take its memory from the library's allocator, not
  * from libc, in the whole process. Call it first of all, and only if nothing
  * in the process has used Mbed TLS yet. Useful in static musl programs, whose
- * libc lets memory grow with each TLS connection. No effect with OpenSSL. */
-void zt_use_own_tls_memory(void);
+ * libc lets memory grow with each TLS connection. No effect with OpenSSL.
+ *
+ * Returns ZT_ERROR_TOO_LATE, and changes nothing, if psa_crypto_init() has
+ * run. It cannot notice Mbed TLS memory from before that, or allocator
+ * functions that the host installed itself. Calling it again returns ZT_OK. */
+int zt_use_own_tls_memory(void);
 
 /* Creates a new, empty data_dir: durable store, first administrator and a
  * zopentracker.json serving a loopback plaintext tracker on tracker_port
