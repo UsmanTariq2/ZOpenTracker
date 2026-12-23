@@ -103,7 +103,8 @@ fi
 
 case "$target" in
   *linux*)
-    for file in zopentracker.service Containerfile certbot-deploy-hook.sh; do
+    for file in zopentracker.service zopentracker-backup.service zopentracker-backup.timer \
+      Containerfile certbot-deploy-hook.sh; do
       add "deploy/$file" "deploy/$file"
     done
     ;;

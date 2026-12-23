@@ -25,8 +25,17 @@ pub const OpenMode = enum {
     create,
     /// Open an existing store read-write and upgrade its format if needed.
     existing,
+    /// Like `existing`, but only while no other process has the store open.
+    exclusive,
     /// Open an existing store read-only; refuses stores that need upgrade.
     read_only,
+    /// Like `read_only`, for a file that nobody else uses. libmdbx opens a
+    /// file on a network drive only this way.
+    exclusive_read_only,
+
+    fn readsOnly(mode: OpenMode) bool {
+        return mode == .read_only or mode == .exclusive_read_only;
+    }
 };
 
 const Shared = struct {
@@ -123,6 +132,15 @@ pub const Store = struct {
         return store;
     }
 
+    /// Opens an existing store for writing and keeps every other process
+    /// out. error.Busy when one, such as a running tracker, has it open.
+    pub fn openExclusive(allocator: std.mem.Allocator, path: []const u8) !Store {
+        var store = try acquire(allocator, path, .exclusive);
+        errdefer store.close();
+        try store.checkFormat(true);
+        return store;
+    }
+
     pub fn close(self: *Store) void {
         lockRegistry();
         defer unlockRegistry();
@@ -150,13 +168,14 @@ pub const Store = struct {
         while (cursor) |entry| : (cursor = entry.next) {
             if (std.mem.eql(u8, entry.path, path)) {
                 if (mode == .create) return error.DatabaseAlreadyOpen;
+                if (mode == .exclusive or mode == .exclusive_read_only) return error.Busy;
                 if (entry.read_only and mode != .read_only) return error.DatabaseOpenReadOnly;
                 entry.references += 1;
                 return .{ .allocator = allocator, .shared = entry };
             }
         }
         if (mode != .create and isLegacySqlite(path)) return error.LegacySqliteDatabase;
-        if (mode == .existing) {
+        if (mode == .existing or mode == .exclusive) {
             // libmdbx creates missing files on read-write open; probe with
             // a read-only open first so a missing store is an error.
             var probe = mdbx.Env.open(path, .{ .read_only = true }) catch |err| switch (err) {
@@ -171,25 +190,29 @@ pub const Store = struct {
             .path = try std.heap.page_allocator.dupe(u8, path),
             .env = undefined,
             .dbi = 0,
-            .read_only = mode == .read_only,
+            .read_only = mode.readsOnly(),
             .references = 1,
             .next = registry,
         };
         errdefer std.heap.page_allocator.free(shared.path);
         shared.env = mdbx.Env.open(path, .{
-            .read_only = mode == .read_only,
+            .read_only = mode.readsOnly(),
             .create = mode == .create,
+            .exclusive = mode == .exclusive or mode == .exclusive_read_only,
         }) catch |err| switch (err) {
             error.FileNotFound => return if (mode == .create) err else error.DatabaseNotFound,
             else => return err,
         };
         errdefer shared.env.close();
         {
-            var txn = try shared.env.begin(mode == .read_only);
-            errdefer txn.abort();
-            // The unnamed main map holds every key space.
-            shared.dbi = try txn.openDbi(null, false);
-            if (mode == .read_only) txn.abort() else try txn.commit();
+            var txn = try shared.env.begin(mode.readsOnly());
+            // The unnamed main map holds every key space. A commit ends the
+            // transaction even if it fails, so only this may abort it.
+            shared.dbi = txn.openDbi(null, false) catch |err| {
+                txn.abort();
+                return err;
+            };
+            if (mode.readsOnly()) txn.abort() else try txn.commit();
         }
         registry = shared;
         return .{ .allocator = allocator, .shared = shared };
@@ -332,13 +355,14 @@ pub const Store = struct {
         if (destination.len == 0) return error.InvalidBackupPath;
         self.shared.env.copyTo(destination, true) catch |err| switch (err) {
             error.FileExists => return error.BackupAlreadyExists,
-            else => return error.BackupFailed,
+            else => return err,
         };
     }
 
     pub fn verifyBackup(allocator: std.mem.Allocator, path: []const u8) !void {
-        var backup = try Store.open(allocator, path, true);
+        var backup = try acquire(allocator, path, .exclusive_read_only);
         defer backup.close();
+        try backup.checkFormat(false);
         try backup.integrityCheck(allocator);
     }
 

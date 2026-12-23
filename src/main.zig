@@ -1,4 +1,5 @@
-//! Standalone, zero-argument service. Management is available via the UI/API.
+//! The standalone tracker: without arguments the service itself, otherwise one
+//! of the commands in runtime/commands.zig.
 const std = @import("std");
 const builtin = @import("builtin");
 const zt = @import("zopentracker");
@@ -21,10 +22,14 @@ fn stdLog(
 }
 
 pub fn main(init: std.process.Init) u8 {
-    configureLogging(init);
+    const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 1;
+    var buffer: [512]u8 = undefined;
+    const parsed = zt.commands.parse(args[@min(1, args.len)..], &buffer);
+    const serving = parsed == .command and parsed.command == .serve;
+    configureLogging(init, serving);
+    if (!serving) return command(init, parsed, args);
     run(init) catch |err| {
         switch (err) {
-            error.ArgumentsUnsupported => zt.logging.err("ZOpenTracker takes no command-line arguments. Its settings are in {s}, which the first start creates.", .{zt.bootstrap.config_path}),
             error.InvalidDataDirectory => zt.logging.err("tracker-data must be a directory, but something else has that name here. Rename or move it.", .{}),
             error.UnknownSetup => zt.logging.err("The environment variable ZOPENTRACKER_SETUP can only be \"lan\". Correct it or leave it out.", .{}),
             else => {},
@@ -39,9 +44,29 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
+/// The exit status: 1 for a failure or a problem found, 2 for a wrong command line.
+fn command(init: std.process.Init, parsed: zt.commands.Parsed, args: []const [:0]const u8) u8 {
+    const arena = init.arena.allocator();
+    const path = zt.bootstrap.config_path;
+    const text = switch (parsed) {
+        .invalid => |reason| {
+            zt.logging.err("{s}", .{reason});
+            return 2;
+        },
+        .command => |selected| switch (selected) {
+            .serve => unreachable,
+            .check => return @intFromBool(!zt.commands.check(init.io, arena, path, args)),
+            .backup => |output| return @intFromBool(!zt.commands.backup(init.io, arena, path, output, args)),
+            .reset_admin => |name| return @intFromBool(!zt.commands.resetAdmin(init.io, arena, path, name, args)),
+            .help => zt.commands.help,
+            .version => "zopentracker " ++ zt.version.string ++ "\n",
+        },
+    };
+    std.Io.File.stdout().writeStreamingAll(init.io, text) catch return 1;
+    return 0;
+}
+
 fn run(init: std.process.Init) !void {
-    if ((try init.minimal.args.toSlice(init.arena.allocator())).len != 1)
-        return error.ArgumentsUnsupported;
     const lan = if (init.environ_map.get("ZOPENTRACKER_SETUP")) |setup| blk: {
         if (!std.mem.eql(u8, setup, "lan")) return error.UnknownSetup;
         break :blk true;
@@ -54,17 +79,19 @@ fn run(init: std.process.Init) !void {
     } else if (lan) {
         zt.logging.info("ZOPENTRACKER_SETUP has no effect: tracker-data already exists, and its settings are used.", .{});
     }
-    try zt.serve(init, zt.bootstrap.config_path, false);
+    try zt.serve(init, zt.bootstrap.config_path);
 }
 
-/// Readable lines on a terminal, JSON for everything else.
-fn configureLogging(init: std.process.Init) void {
+/// Readable lines on a terminal. Elsewhere JSON for the service, which a log
+/// collector reads, and plain text for a command.
+fn configureLogging(init: std.process.Init, serving: bool) void {
     const stderr = std.Io.File.stderr();
     var selected = zt.logging.choosePresentation(
         stderr.isTty(init.io) catch false,
         init.environ_map.get("NO_COLOR"),
         init.environ_map.get("TERM"),
     );
+    if (!serving and selected == .structured) selected = .human_plain;
     // A Windows console may need escape sequences switched on first.
     if (selected == .human_color)
         stderr.enableAnsiEscapeCodes(init.io) catch {

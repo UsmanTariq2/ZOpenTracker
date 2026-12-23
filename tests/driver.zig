@@ -41,7 +41,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const path = config_path orelse return error.MissingConfigPath;
-    return zt.serve(init, path, check_only);
+    if (check_only) return if (zt.commands.check(init.io, arena, path, args)) {} else error.ProblemsFound;
+    return zt.serve(init, path);
 }
 
 fn runInit(
@@ -177,7 +178,9 @@ fn runBackup(
     }
     const directory = data_dir orelse return error.MissingDataDirectory;
     const path = output orelse return error.MissingBackupPath;
-    try zt.bootstrap.backup(io, allocator, directory, path);
+    const database = try std.fs.path.join(allocator, &.{ directory, "zopentracker.db" });
+    defer allocator.free(database);
+    try zt.bootstrap.backup(io, allocator, database, path);
     std.debug.print("backup created and verified: {s}\n", .{path});
 }
 

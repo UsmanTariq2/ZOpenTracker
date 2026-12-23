@@ -105,7 +105,6 @@ pub const Host = struct {
             self.io,
             arena.allocator(),
             config_path,
-            false,
             .{ .context = self, .attach = attach },
         );
     }

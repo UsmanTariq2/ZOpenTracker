@@ -69,7 +69,7 @@ the program is in the current directory. Otherwise, write its path instead.
 
 ## 2. First start
 
-ZOpenTracker takes no command-line arguments. Create an empty working
+Without arguments, the program runs the tracker. Create an empty working
 directory for the service account and start the binary there:
 
 ```powershell
@@ -90,7 +90,8 @@ The first start creates `tracker-data/` atomically and then serves it:
 - `tracker-data/tls/`, a self-signed `localhost` tracker certificate and key;
 - `tracker-data/initial-admin.token`, the first administrator token.
 
-Every later start reuses `tracker-data/` and never reissues credentials. A
+Every later start reuses `tracker-data/` and never reissues credentials (if you
+lose them, see [`reset-admin`](administrator-guide.md#when-no-administrator-can-sign-in)). A
 partial or damaged `tracker-data/` is refused rather than replaced.
 
 Copy the token from `initial-admin.token` into a password manager and delete
@@ -185,7 +186,7 @@ ZOpenTracker is running. Press Ctrl+C to stop it.
 
 The admin token lines disappear when you delete the file. If `network.bind` is
 `::`, the URLs say `SERVER`: put the name or address of this computer there. With
-`local_network`, the addresses to use are listed below the overview.
+`local_network`, the overview refers to the list of addresses that follows it.
 
 Warnings and errors start with that word. Lines printed later also have the
 local time:

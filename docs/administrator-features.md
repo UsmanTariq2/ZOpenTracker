@@ -13,12 +13,23 @@ and bonus points are micropoints (`1000000` = 1 point).
 
 ## 1. Service lifecycle
 
-The executable takes no arguments. Started in a working directory it either
+Without arguments, the program runs the tracker. In its working directory it either
 creates `tracker-data/` atomically (configuration, durable store, self-signed
 `localhost` certificate, first administrator and `initial-admin.token`) or
 serves the existing one. Configuration, schema and TLS material are validated
 before any listener opens; a damaged or partial `tracker-data/` is refused and
-left untouched. There is no separate offline command set.
+left untouched.
+
+| Command | Purpose |
+|---|---|
+| `zopentracker check` | Check settings, certificates, keys and database; exit status 0 or 1 |
+| `zopentracker backup FILE` | Consistent, checked copy of the database in a new file |
+| `zopentracker reset-admin NAME` | New token for an administrator, in a file; only while the tracker is stopped |
+| `zopentracker --version`, `--help` | Version, and this list |
+
+`check` and `backup` work while the tracker runs. See the
+[administrator guide](administrator-guide.md#12-backups-migration-and-recovery).
+A wrong command line has exit status 2.
 
 ## 2. Certificate handling
 

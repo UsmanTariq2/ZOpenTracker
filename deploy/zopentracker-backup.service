@@ -1,0 +1,53 @@
+# Backs up the database of a tracker that runs with zopentracker.service, and
+# deletes backups older than 14 days. zopentracker-backup.timer starts it every
+# night. Setup, as root:
+#
+#   install -m 644 zopentracker-backup.service zopentracker-backup.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now zopentracker-backup.timer
+#
+# Try it with: systemctl start zopentracker-backup
+#
+# It runs as the user of the tracker, not as root, and systemd creates the
+# folder for the backups, /var/lib/zopentracker-backup, for that user. Copy them to another
+# machine, along with the files that the command lists in the journal. Those
+# include secret keys.
+
+[Unit]
+Description=Backup of the ZOpenTracker database
+Documentation=https://github.com/UsmanTariq2/ZOpenTracker
+
+[Service]
+Type=oneshot
+# What an interrupted backup left. First, because it can fill the drive.
+ExecStartPre=-/usr/bin/find ${STATE_DIRECTORY} -maxdepth 1 -type f -name "tracker-*.db.incomplete*" -mmin +1440 -delete
+# A backup that fails deletes no older one: the second command runs only after it.
+ExecStart=/bin/sh -c 'exec /usr/local/bin/zopentracker backup "$STATE_DIRECTORY/tracker-$(date +%%Y-%%m-%%d-%%H%%M%%S).db"'
+ExecStart=/usr/bin/find ${STATE_DIRECTORY} -maxdepth 1 -name "tracker-*.db" -mtime +14 -delete
+User=zopentracker
+Group=zopentracker
+StateDirectory=zopentracker-backup
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/zopentracker
+# The database's lock file is there.
+ReadWritePaths=/var/lib/zopentracker
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

@@ -15,6 +15,17 @@
 # the terminal was closed and stops the tracker, instead of making it check the
 # certificate files.
 #
+# The commands of the program, the last one with the container stopped:
+#
+#   podman exec zopentracker /zopentracker check
+#   podman exec zopentracker /zopentracker backup /data/tracker-data/backup.db
+#   podman run --rm -v zopentracker:/data zopentracker reset-admin admin
+#
+# They need /data/tracker-data and what is in it to belong to the container's
+# root, as the tracker creates it. Copy the backup out and delete it there:
+#
+#   podman cp zopentracker:/data/tracker-data/backup.db .
+#
 # IPv6 must be on, also to serve only IPv4 clients. With --network host, as
 # above, the container has what the machine has, and the tracker sees the real
 # addresses of its clients, which it needs to hand them out. On a network of

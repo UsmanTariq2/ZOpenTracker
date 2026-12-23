@@ -1,0 +1,594 @@
+//! `check`, `backup`, `reset-admin`, `--version` and `--help` of the shipped
+//! program, beside a running tracker and on a stopped one.
+const std = @import("std");
+const t = @import("harness");
+
+const Harness = t.Harness;
+const Result = struct { code: u8, output: []const u8 };
+const is_windows = @import("builtin").os.tag == .windows;
+
+/// Runs the program in the folder that holds `tracker-data`.
+fn command(h: *Harness, args: []const []const u8) !Result {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(h.gpa, h.tracker);
+    try argv.appendSlice(h.gpa, args);
+    const p = try h.spawn(args[0], argv.items, .{ .cwd = h.root });
+    const term = p.waitFor(60_000) orelse return t.fail("{s} did not end", .{args[0]});
+    return .{ .code = switch (term) {
+        .exited => |code| code,
+        else => return t.fail("{s} {f}: {s}", .{ args[0], term, p.log() }),
+    }, .output = p.log() };
+}
+
+fn expect(result: Result, code: u8, texts: []const []const u8) !void {
+    try t.check(result.code == code, "exit status {d} instead of {d}: {s}", .{ result.code, code, result.output });
+    for (texts) |text| try t.expectContains(result.output, text);
+    // For people, not for log collectors.
+    try t.expectNotContains(result.output, "{\"level\"");
+}
+
+/// Tracker data as the first start leaves it, on free ports.
+const Site = struct {
+    h: *Harness,
+    api: t.Api,
+    config: std.json.Value,
+
+    const config_file = "tracker-data/zopentracker.json";
+    const database = "tracker-data/zopentracker.db";
+    const token_file = "tracker-data/reset-admin.token";
+
+    fn init(h: *Harness) !Site {
+        const token = try h.bootstrap(h.path("tracker-data"), "admin");
+        const ports = try h.freePorts(2);
+        var config = try h.loadJson(h.path(config_file));
+        h.setJson(&config, "network.mode", "ipv6_only");
+        h.setJson(&config, "network.bind", "::1");
+        h.setJson(&config, "network.tracker_tcp_port", ports[0]);
+        h.setJson(&config, "network.tracker_udp_port", ports[0]);
+        h.setJson(&config, "network.tcp_workers", 2);
+        h.setJson(&config, "admin", .{ .enabled = true, .bind = "::1", .port = ports[1] });
+        try h.writeJsonValue(h.path(config_file), config);
+        return .{ .h = h, .api = .{ .h = h, .port = ports[1], .token = token }, .config = config };
+    }
+
+    fn with(s: Site, token: []const u8) Site {
+        var changed = s;
+        changed.api = s.api.withToken(token);
+        return changed;
+    }
+
+    fn start(s: Site) !*t.Process {
+        const p = try s.h.spawn("tracker", &.{s.h.tracker}, .{ .cwd = s.h.root });
+        try s.h.waitHealthy(p, s.api);
+        return p;
+    }
+
+    /// How many of user-0, user-1, ... exist. A gap would mean that a backup
+    /// has a later change but not an earlier one.
+    fn users(s: Site) !usize {
+        const h = s.h;
+        var seen: usize = 0;
+        var route: []const u8 = "users?limit=100";
+        while (true) {
+            const page = try h.parseJson(try s.api.get(route));
+            for (page.object.get("users").?.array.items) |user| {
+                try t.check(std.mem.eql(u8, user.object.get("name").?.string, h.fmt("user-{d}", .{seen})), "user-{d} is missing", .{seen});
+                seen += 1;
+            }
+            const next = page.object.get("next_cursor").?;
+            if (next == .null) return seen;
+            route = h.fmt("users?limit=100&cursor={s}", .{next.string});
+        }
+    }
+};
+
+fn entries(h: *Harness, path: []const u8) !usize {
+    var dir = try std.Io.Dir.cwd().openDir(h.io, path, .{ .iterate = true });
+    defer dir.close(h.io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(h.io)) |_| count += 1;
+    return count;
+}
+
+fn expectPrivate(h: *Harness, path: []const u8) !void {
+    if (is_windows) return;
+    const stat = try std.Io.Dir.cwd().statFile(h.io, path, .{});
+    const mode = stat.permissions.toMode() & 0o777;
+    try t.check(mode == 0o600, "{s} has mode {o}", .{ path, mode });
+}
+
+test "commands: help, version and wrong command lines" {
+    const h = try Harness.create("commands");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    try expect(try command(h, &.{"--help"}), 0, &.{ "zopentracker backup FILE", "zopentracker reset-admin NAME", "zopentracker check" });
+    try expect(try command(h, &.{"--version"}), 0, &.{"zopentracker 0."});
+    try expect(try command(h, &.{"serve"}), 2, &.{ "There is no command serve", "--help" });
+    try expect(try command(h, &.{"backup"}), 2, &.{"needs the name of one new file"});
+    try expect(try command(h, &.{ "reset-admin", "a", "b" }), 2, &.{"needs the name of one administrator"});
+    // Only a start without arguments creates the data.
+    for ([_][]const []const u8{ &.{"check"}, &.{ "backup", "b.db" }, &.{ "reset-admin", "admin" } }) |args|
+        try expect(try command(h, args), 1, &.{ "There is no tracker-data/zopentracker.json here", "folder where the tracker runs" });
+    try t.check(!h.exists(h.path("tracker-data")) and !h.exists(h.path("b.db")), "a command created files", .{});
+}
+
+test "commands: check finds problems, changes nothing and needs no port" {
+    const h = try Harness.create("check");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var site = try Site.init(h);
+    const running = try site.start();
+    try expect(try command(h, &.{"check"}), 0, &.{ "Settings       good", "Database       good", "Accounting key good", "The tracker can start" });
+    running.stop(10_000);
+
+    const config_before = try h.readFile(h.path(Site.config_file));
+    const database_before = try h.readFile(h.path(Site.database));
+    const count = try entries(h, h.path("tracker-data"));
+    try expect(try command(h, &.{"check"}), 0, &.{});
+    try t.check(std.mem.eql(u8, config_before, try h.readFile(h.path(Site.config_file))), "check changed the settings", .{});
+    try t.check(std.mem.eql(u8, database_before, try h.readFile(h.path(Site.database))), "check changed the database", .{});
+    try t.check(try entries(h, h.path("tracker-data")) == count, "check left files behind", .{});
+
+    // Certificates.
+    const chain = h.path("tracker-data/chain.pem");
+    const key = h.path("tracker-data/key.pem");
+    try h.selfSigned("localhost", "3", chain, key);
+    h.setJson(&site.config, "tracker_tcp", .{ .transport = "tls", .tls = .{ .certificate_chain_file = "chain.pem", .private_key_file = "key.pem" } });
+    try h.writeJsonValue(h.path(Site.config_file), site.config);
+    try expect(try command(h, &.{"check"}), 0, &.{"Certificate    good until 20"});
+    try h.writeFile(key, "not a key");
+    try expect(try command(h, &.{"check"}), 1, &.{ "key.pem cannot be used", "Problems were found" });
+    try h.writeFile(h.path("tracker-data/accounting-history.key"), "short");
+    // Every problem at once.
+    try expect(try command(h, &.{"check"}), 1, &.{ "key.pem cannot be used", "accounting-history.key is damaged" });
+
+    // The database.
+    const damaged = try h.gpa.dupe(u8, database_before);
+    @memset(damaged[4096 * 4 ..], 0xa5);
+    try h.writeFile(h.path(Site.database), damaged);
+    try expect(try command(h, &.{"check"}), 1, &.{"Cannot use the database"});
+    try h.deleteFile(h.path(Site.database));
+    try expect(try command(h, &.{"check"}), 1, &.{ "Cannot use the database", "it does not exist" });
+    try t.check(!h.exists(h.path(Site.database)), "check created a database", .{});
+
+    // The settings.
+    try h.writeFile(h.path(Site.config_file), "{\n\"version\": 2,\n\"tracker_tcp\": {\"transport\": \"plaintext\"},\n\"nonsense\": 1}");
+    try expect(try command(h, &.{"check"}), 1, &.{ "line 4", "\"nonsense\" is not a known field" });
+}
+
+test "commands: a backup under load is consistent, and a restored one starts" {
+    const h = try Harness.create("backup");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const site = try Site.init(h);
+    const running = try site.start();
+    var created: usize = 0;
+    while (created < 150) : (created += 1) _ = try site.api.post("users", .{ .name = h.fmt("user-{d}", .{created}) }, null);
+
+    // New users arrive while each copy is made.
+    var before: usize = 0;
+    for (0..4) |index| {
+        before = created;
+        const p = try h.spawn("backup", &.{ h.tracker, "backup", h.fmt("copy {d}.db", .{index}) }, .{ .cwd = h.root });
+        while (!p.exited()) : (created += 1)
+            _ = try site.api.post("users", .{ .name = h.fmt("user-{d}", .{created}) }, null);
+        try expect(.{ .code = if (p.waitFor(0).?.success()) 0 else 1, .output = p.log() }, 0, &.{
+            "complete and was checked", "copy ", Site.config_file, "accounting-history.key", "To restore",
+        });
+        try expectPrivate(h, h.path(h.fmt("copy {d}.db", .{index})));
+        try t.check(!h.exists(h.path(h.fmt("copy {d}.db.incomplete", .{index}))), "the temporary copy is still there", .{});
+        try t.check(!h.exists(h.path(h.fmt("copy {d}.db.incomplete-lck", .{index}))), "the copy's lock file is still there", .{});
+    }
+    try t.check(created > before, "nothing was written during the backups", .{});
+
+    // Existing files, also those of an interrupted backup, stay as they are.
+    try h.writeFile(h.path("taken"), "keep");
+    try expect(try command(h, &.{ "backup", "taken" }), 1, &.{"taken already exists"});
+    try h.writeFile(h.path("new.db.incomplete"), "keep");
+    try expect(try command(h, &.{ "backup", "new.db" }), 1, &.{"new.db.incomplete or its lock file"});
+    for ([_][]const u8{ "taken", "new.db.incomplete" }) |name|
+        try t.check(std.mem.eql(u8, try h.readFile(h.path(name)), "keep"), "{s} was changed", .{name});
+    try expect(try command(h, &.{ "backup", "missing/new.db" }), 1, &.{"the folder does not exist"});
+    try expect(try command(h, &.{ "backup", Site.database }), 1, &.{"already exists"});
+
+    if (t.is_linux and std.os.linux.geteuid() != 0) {
+        const locked = try h.mkdir("locked");
+        try std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o500), .{});
+        defer std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o700), .{}) catch {};
+        try expect(try command(h, &.{ "backup", "locked/new.db" }), 1, &.{ "Cannot write the backup", "permission denied" });
+        try t.check(try entries(h, locked) == 0, "a failed backup left files", .{});
+    }
+    running.stop(10_000);
+
+    // Restore the last copy beside the old lock file and start.
+    try h.deleteFile(h.path(Site.database));
+    try h.copyFile(h.path("copy 3.db"), h.path(Site.database));
+    try expect(try command(h, &.{"check"}), 0, &.{});
+    const restored = try site.start();
+    const users = try site.users();
+    try t.check(users >= before and users <= created, "the copy has {d} users; {d} existed before it and {d} after", .{ users, before, created });
+    _ = try site.api.post("users", .{ .name = "after-restore" }, null);
+    restored.stop(10_000);
+}
+
+test "commands: reset-admin needs a stopped tracker and changes one administrator" {
+    const h = try Harness.create("reset-admin");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const site = try Site.init(h);
+    const token_path = h.path(Site.token_file);
+    var running = try site.start();
+    const added = try site.api.post("admins", .{ .name = "bob" }, null);
+    const bob = site.api.withToken((try t.expectFind(added, "\"token\":{\"id\":#,\"value\":\"%\"")).get(1));
+    _ = try site.api.post("admin-state", .{ .name = "bob", .state = "disabled" }, null);
+
+    try expect(try command(h, &.{ "reset-admin", "admin" }), 1, &.{ "The tracker is running", "Stop it first", "Nothing was changed" });
+    try t.check(!h.exists(token_path), "a refused reset wrote a token", .{});
+    _ = try site.api.get("health");
+    // A killed tracker does not count as running.
+    running.forceKill();
+
+    try expect(try command(h, &.{ "reset-admin", "carol" }), 1, &.{ "There is no administrator carol", "admin", "bob (disabled)" });
+    try t.check(!h.exists(token_path), "a refused reset wrote a token", .{});
+    try h.writeFile(token_path, "keep");
+    try expect(try command(h, &.{ "reset-admin", "bob" }), 1, &.{ "already exists", "does not work", "Nothing was changed" });
+    try t.check(std.mem.eql(u8, try h.readFile(token_path), "keep"), "an existing token file was changed", .{});
+    try h.deleteFile(token_path);
+
+    const reset = try command(h, &.{ "reset-admin", "bob" });
+    try expect(reset, 0, &.{ "The administrator bob has a new token", Site.token_file, "enabled again", "no longer work (1 revoked)" });
+    const token = try h.readFile(token_path);
+    try t.check(token.len == 64, "the token file has {d} bytes", .{token.len});
+    try t.expectNotContains(reset.output, token);
+    try expectPrivate(h, token_path);
+
+    try expect(try command(h, &.{ "reset-admin", "bob" }), 1, &.{ "already exists, and the token in it works", "Nothing was changed" });
+
+    running = try site.start();
+    try t.check(bob.status("GET", "health", null, null) == 401, "the old token still works", .{});
+    const fresh = site.api.withToken(token);
+    try t.expectContains(try fresh.get("whoami"), "\"name\":\"bob\"");
+    // Other administrators keep theirs.
+    const audit = try site.api.get("audit");
+    try t.expectContains(audit, "\"operation\":\"admin.reset\"");
+    try t.expectNotContains(audit, token);
+    running.stop(10_000);
+    try t.expectNotContains(running.log(), token);
+
+    if (t.is_linux and std.os.linux.geteuid() != 0) {
+        try h.deleteFile(token_path);
+        const directory = h.path("tracker-data");
+        try std.Io.Dir.cwd().setFilePermissions(h.io, directory, .fromMode(0o500), .{});
+        defer std.Io.Dir.cwd().setFilePermissions(h.io, directory, .fromMode(0o700), .{}) catch {};
+        try expect(try command(h, &.{ "reset-admin", "bob" }), 1, &.{ "Cannot write", "permission denied", "Nothing was changed" });
+    }
+    running = try site.start();
+    _ = try fresh.get("health");
+    running.stop(10_000);
+}
+
+// Needs a file system of its own, so Linux user namespaces.
+test "commands: a full disk stops backup and reset-admin without damage" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("full-disk");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    _ = try h.requireTool("unshare");
+    const site = try Site.init(h);
+    const running = try site.start();
+    running.stop(10_000);
+    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount" };
+    _ = try h.mkdir("small");
+    const probe = try h.run(&(isolated ++ [_][]const u8{ "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", h.path("small") }), 10_000);
+    if (!probe.ok()) return error.SkipZigTest;
+
+    // The disk is full except for $2 bytes.
+    try h.writeFile(h.path("backup.sh"),
+        \\mount -t tmpfs -o size=1m,mode=755 tmpfs small || exit 90
+        \\head -c 2m /dev/zero > small/filler 2>/dev/null
+        \\truncate -s "-$2" small/filler
+        \\"$1" backup small/new.db; result=$?
+        \\test "$(ls -A small)" = filler || echo "files were left"
+        \\exit $result
+    );
+    try h.writeFile(h.path("reset.sh"),
+        \\mount -t tmpfs -o size=2m,mode=755 tmpfs small || exit 90
+        \\cp -r --sparse=always tracker-data small/ && cd small || exit 91
+        \\head -c 4m /dev/zero > filler 2>/dev/null
+        \\truncate -s "-$2" filler
+        \\"$1" reset-admin admin; result=$?
+        \\rm filler
+        \\"$1" check || exit 92
+        \\test -e tracker-data/reset-admin.token && echo "token file exists"
+        \\exit $result
+    );
+    const script = struct {
+        fn run(harness: *Harness, name: []const u8, free: []const u8) !Result {
+            const p = try harness.spawn(name, &(isolated ++ [_][]const u8{ "sh", name, harness.tracker, free }), .{ .cwd = harness.root });
+            const term = p.waitFor(60_000) orelse return t.fail("{s} did not end", .{name});
+            return .{ .code = switch (term) {
+                .exited => |code| code,
+                else => 255,
+            }, .output = p.log() };
+        }
+    };
+    // From no room at all to enough: every step can be the one that fails.
+    var succeeded = [2]usize{ 0, 0 };
+    var free: usize = 0;
+    while (free <= 128 * 1024) : (free += 8 * 1024) {
+        const room = h.fmt("{d}", .{free});
+        const copied = try script.run(h, "backup.sh", room);
+        if (copied.code == 0) {
+            succeeded[0] += 1;
+            try expect(copied, 0, &.{ "complete and was checked", "files were left" });
+        } else {
+            try expect(copied, 1, &.{ "Cannot write the backup small/new.db", "no space left" });
+            try t.expectNotContains(copied.output, "files were left");
+        }
+        const reset = try script.run(h, "reset.sh", room);
+        try t.expectContains(reset.output, "The tracker can start");
+        if (reset.code == 0) {
+            succeeded[1] += 1;
+            try expect(reset, 0, &.{ "has a new token", "token file exists" });
+        } else {
+            try expect(reset, 1, &.{"no space left"});
+            try t.expectNotContains(reset.output, "token file exists");
+        }
+        if (free == 0) try t.check(copied.code == 1 and reset.code == 1, "a full disk went unnoticed", .{});
+    }
+    for (succeeded) |count| try t.check(count > 0, "never had enough room", .{});
+}
+
+// User namespaces with a range of user numbers, from /etc/subuid, stand in for
+// root and other users. 12345 has no name.
+test "commands: root leaves the data of another user alone" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("root");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    for ([_][]const u8{ "unshare", "runuser", "setpriv" }) |tool| _ = try h.requireTool(tool);
+    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--map-auto", "--mount" };
+    const probe = try h.run(&(isolated ++ [_][]const u8{ "sh", "-c", "runuser -u daemon -- true && setpriv --reuid=12345 --regid=12345 --clear-groups -- true" }), 10_000);
+    if (!probe.ok()) return error.SkipZigTest;
+    const site = try Site.init(h);
+    (try site.start()).stop(10_000);
+
+    // A tmpfs of its own for each run, so nothing with foreign owners is left.
+    try h.writeFile(h.path("root.sh"),
+        \\set -u
+        \\fail() { echo "FAILED: $*"; exit 1; }
+        \\umask 022
+        \\mount -t tmpfs tmpfs site || fail mount
+        \\cp "$1" site/zopentracker && cp -r tracker-data site/ && cd site || fail copy
+        \\chown -R 0:0 . ; chmod 755 . zopentracker; chmod 700 tracker-data
+        \\z=./zopentracker; lck=tracker-data/zopentracker.db-lck
+        \\echo 0123456789 > victim; : > out
+        \\list() { find . ! -name out -exec stat -c '%n %u %g %a %s %Y' {} + | sort; }
+        \\
+        \\# Every command is refused, says $1, and changes nothing.
+        \\refused() {
+        \\  for c in "check" "backup new.db" "reset-admin admin"; do
+        \\    before=$(list); $z $c > out 2>&1; code=$?
+        \\    [ $code = 1 ] || fail "$c: status $code, $(cat out)"
+        \\    grep -qF -e "$1" out || fail "$c: no '$1' in $(cat out)"
+        \\    grep -q panic out && fail "$c: panic"
+        \\    [ "$before" = "$(list)" ] || fail "$c changed something: $(list)"
+        \\  done
+        \\}
+        \\
+        \\# Root with its own data, also without a lock file, as after a restore.
+        \\rm -f $lck
+        \\$z check || fail "check as root"
+        \\$z backup root.db || fail "backup as root"
+        \\$z reset-admin admin || fail "reset as root"
+        \\rm root.db tracker-data/reset-admin.token
+        \\
+        \\$z backup "$PWD/root.db" || fail "backup to a whole path"
+        \\grep -q '"level"' out && fail "log lines"
+        \\rm root.db
+        \\
+        \\# Links in root's own folder, also those that a chown made root's.
+        \\for owner in 12345 0; do
+        \\  rm $lck; ln -s ../victim $lck; chown -h $owner $lck; refused "zopentracker.db-lck is a link"
+        \\  ln -sfn ../created $lck; chown -h $owner $lck; refused "zopentracker.db-lck is a link"
+        \\done
+        \\rm $lck; ln victim $lck; refused "zopentracker.db-lck is a link"
+        \\[ "$(cat victim)" = 0123456789 ] || fail "the target of a link was changed"
+        \\[ -e created ] && fail "the target of a link was created"
+        \\rm $lck; mv tracker-data/zopentracker.db real.db
+        \\ln -s ../real.db tracker-data/zopentracker.db; chown -h 12345 tracker-data/zopentracker.db
+        \\refused "zopentracker.db is a link"
+        \\chown -h 0 tracker-data/zopentracker.db; refused "zopentracker.db is a link"
+        \\rm tracker-data/zopentracker.db; mv real.db tracker-data/zopentracker.db
+        \\mv tracker-data real; ln -s real tracker-data; refused "tracker-data is a link"
+        \\rm tracker-data; mv real tracker-data
+        \\# The group of root counts too: it can be an access control list.
+        \\for mode in 777 770; do chmod $mode tracker-data; refused "chmod go-w tracker-data"; done
+        \\chmod 700 tracker-data
+        \\if setfacl -m u:12345:rwx tracker-data 2>/dev/null; then
+        \\  refused "chmod go-w tracker-data"; setfacl -b tracker-data; chmod 700 tracker-data
+        \\fi
+        \\
+        \\# Somebody puts another folder in the place of the one that was checked.
+        \\if command -v strace > /dev/null; then
+        \\  cp -r tracker-data evil; ln -s ../victim evil/zopentracker.db-lck; chown -R -h 12345 evil
+        \\  for c in "check" "backup new.db" "reset-admin admin"; do
+        \\    strace -f -o trace -e trace=fchdir -e inject=fchdir:delay_exit=1500000:when=1 $z $c > out 2>&1 & pid=$!
+        \\    n=0; until grep -q fchdir trace 2>/dev/null; do n=$((n+1)); [ $n -lt 200 ] || fail "no fchdir"; sleep 0.05; done
+        \\    mv tracker-data good; mv evil tracker-data
+        \\    wait $pid || fail "$c after a swap: $(cat out)"
+        \\    mv tracker-data evil; mv good tracker-data; rm trace
+        \\    [ "$(cat victim)" = 0123456789 ] || fail "$c followed a link in a swapped folder"
+        \\  done
+        \\  [ -e evil/reset-admin.token ] && fail "the token went to the swapped folder"
+        \\  rm -r evil new.db tracker-data/reset-admin.token
+        \\fi
+        \\
+        \\# The tracker itself.
+        \\rm -f $lck; timeout 3 $z > out 2>&1; [ $? = 124 ] || fail "root's tracker: $(cat out)"
+        \\chown -R 12345 tracker-data; rm -f $lck; ln -s ../victim $lck; chown -h 12345 $lck
+        \\timeout 10 $z > out 2>&1; [ $? = 1 ] || fail "the tracker followed a link: $(cat out)"
+        \\grep -q "lock file.* is a link" out || fail "the tracker: $(cat out)"
+        \\[ "$(cat victim)" = 0123456789 ] || fail "the tracker emptied the target of a link"
+        \\rm $lck; chown -R 0:0 tracker-data
+        \\
+        \\# Where root puts a backup.
+        \\mkdir -m 755 theirs; chown 12345 theirs; mkdir -m 1777 shared
+        \\for d in theirs shared; do
+        \\  $z backup $d/new.db > out 2>&1 && fail "backup to $d"
+        \\  grep -q "Choose a folder" out || fail "backup to $d: $(cat out)"
+        \\  [ -z "$(ls -A $d)" ] || fail "backup left files in $d"
+        \\done
+        \\
+        \\# The data of a user with a name, with the lock file missing.
+        \\name=$(id -un 1); chown -R 1:1 tracker-data; rm -f $lck
+        \\refused "runuser -u $name -- ./zopentracker"
+        \\[ -e $lck ] && fail "root created the lock file"
+        \\# Links that this user could make.
+        \\ln -s ../victim $lck; chown -h 1:1 $lck; refused "runuser -u $name"
+        \\[ "$(cat victim)" = 0123456789 ] || fail "the target of a link was changed"
+        \\ln -sfn ../created $lck; chown -h 1:1 $lck; refused "runuser -u $name"
+        \\[ -e created ] && fail "the target of a link was created"
+        \\rm $lck
+        \\# The settings name a database in another user's folder.
+        \\chown 0:0 tracker-data tracker-data/*
+        \\mkdir moved; mv tracker-data/zopentracker.db moved/; chown -R 1:1 moved
+        \\cp tracker-data/zopentracker.json keep.json
+        \\sed -i 's#"zopentracker.db"#"../moved/zopentracker.db"#' tracker-data/zopentracker.json
+        \\refused "moved belongs to the user $name"
+        \\mv keep.json tracker-data/zopentracker.json; mv moved/zopentracker.db tracker-data/
+        \\
+        \\# The printed commands work, by name and by number.
+        \\for id in 1 12345; do
+        \\  chown -R $id:$id tracker-data; rm -f $lck; mkdir -m 700 "for $id"; chown $id:$id "for $id"
+        \\  $z backup "for $id/it's.db" > out 2>&1 && fail "root made a backup"
+        \\  sh -c "$(tail -n 1 out)" || fail "the printed command: $(tail -n 1 out)"
+        \\  [ "$(stat -c '%u %a' "for $id/it's.db" $lck)" = "$id 600
+        \\$id 600" ] || fail "owners: $(ls -ln "for $id" tracker-data)"
+        \\  $z reset-admin admin > out 2>&1 && fail "root reset"
+        \\  sh -c "$(tail -n 1 out)" || fail "the printed command: $(tail -n 1 out)"
+        \\  [ "$(stat -c '%u %a' tracker-data/reset-admin.token)" = "$id 600" ] || fail "token owner"
+        \\  rm tracker-data/reset-admin.token
+        \\done
+        \\# In a container there is neither program.
+        \\for file in $(readlink -f $(command -v runuser setpriv)); do mount --bind /dev/null "$file" || fail bind; done
+        \\$z check > out 2>&1; grep -q "podman exec --user 12345:12345 CONTAINER ./zopentracker check" out || fail "container: $(cat out)"
+        \\$z reset-admin admin > out 2>&1
+        \\grep -q "podman run --rm --user 12345:12345 -v VOLUME:/data IMAGE reset-admin admin" out || fail "container: $(cat out)"
+        \\echo "ALL GOOD"
+    );
+    _ = try h.mkdir("site");
+    const p = try h.spawn("root", &(isolated ++ [_][]const u8{ "sh", "root.sh", h.tracker }), .{ .cwd = h.root });
+    const term = p.waitFor(120_000) orelse return t.fail("root.sh did not end", .{});
+    try t.check(term.success(), "root.sh {f}: {s}", .{ term, p.log()[p.log().len -| 3000..] });
+    try t.expectContains(p.log(), "ALL GOOD");
+}
+
+// libmdbx takes every FUSE file system for a network drive.
+test "commands: a backup to a network drive" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("network-drive");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    for ([_][]const u8{ "unshare", "fuse-overlayfs" }) |tool| _ = try h.requireTool(tool);
+    const site = try Site.init(h);
+    (try site.start()).stop(10_000);
+    _ = try h.mkdir("drive");
+    try h.writeFile(h.path("drive.sh"),
+        \\mount -t tmpfs -o mode=755 tmpfs drive && mkdir drive/lower drive/upper drive/work drive/mount || exit 90
+        \\fuse-overlayfs -o lowerdir=drive/lower,upperdir=drive/upper,workdir=drive/work drive/mount || exit 90
+        \\"$1" backup drive/mount/new.db; result=$?
+        \\echo "files: $(ls -A drive/mount)"
+        \\cp -r tracker-data drive/mount/ && (cd drive/mount && "$1" check)
+        \\umount drive/mount
+        \\exit $result
+    );
+    const p = try h.spawn("drive", &.{ "unshare", "--user", "--map-root-user", "--mount", "sh", "drive.sh", h.tracker }, .{ .cwd = h.root });
+    const term = p.waitFor(60_000) orelse return t.fail("drive.sh did not end", .{});
+    if (term == .exited and term.exited == 90) return error.SkipZigTest;
+    try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 0, &.{ "complete and was checked", "files: new.db\n", "cannot be used on a network drive" });
+}
+
+test "commands: a tracker in another PID namespace counts as running" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("pid-namespace");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    _ = try h.requireTool("unshare");
+    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child" };
+    if (!(try h.run(&(isolated ++ [_][]const u8{"true"}), 10_000)).ok()) return error.SkipZigTest;
+    const site = try Site.init(h);
+    const running = try h.spawn("tracker", &(isolated ++ [_][]const u8{h.tracker}), .{ .cwd = h.root });
+    try h.waitHealthy(running, site.api);
+    try expect(try command(h, &.{ "reset-admin", "admin" }), 1, &.{ "The tracker is running", "Nothing was changed" });
+    // From a third namespace, where process numbers can be the same.
+    const p = try h.spawn("elsewhere", &(isolated ++ [_][]const u8{ h.tracker, "reset-admin", "admin" }), .{ .cwd = h.root });
+    const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
+    try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 1, &.{ "The tracker is running", "Nothing was changed" });
+    _ = try site.api.get("health");
+    running.forceKill();
+}
+
+// Every step at which the lock file is opened fails once.
+test "commands: reset-admin never deletes a token that may be the only valid one" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("uncertain");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    _ = try h.requireTool("strace");
+    const site = try Site.init(h);
+    (try site.start()).stop(10_000);
+    const token_path = h.path(Site.token_file);
+    var uncertain: usize = 0;
+    var finished = false;
+    for (1..20) |step| {
+        const p = try h.spawn("strace", &.{
+            "strace", "-f",                                                       "-o",      "/dev/null",   "-P",    Site.database ++ "-lck", "-e", "trace=open,openat",
+            "-e",     h.fmt("inject=open,openat:error=EMFILE:when={d}", .{step}), h.tracker, "reset-admin", "admin",
+        }, .{ .cwd = h.root });
+        const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
+        finished = term.success();
+        if (finished or t.contains(p.log(), "not certain")) {
+            // The file has the token that works now.
+            const running = try site.with(try h.readFile(token_path)).start();
+            running.stop(10_000);
+            try h.deleteFile(token_path);
+            if (!finished) uncertain += 1;
+        } else {
+            if (step == 1 and t.contains(p.log(), "ptrace")) return error.SkipZigTest;
+            try t.expectContains(p.log(), "Cannot use the database");
+            try t.check(!h.exists(token_path), "a failed reset left a token", .{});
+        }
+        if (finished) break;
+    }
+    try t.check(finished and uncertain > 0, "finished: {}, uncertain results: {d}", .{ finished, uncertain });
+}
+
+// strace makes one write to the database file fail, each one in turn.
+test "commands: a failed write while the database opens is an error, not a crash" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("write-error");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    _ = try h.requireTool("strace");
+    const site = try Site.init(h);
+    (try site.start()).stop(10_000);
+    const original = try h.readFile(h.path(Site.database));
+    const calls = "pwrite64,pwritev,fdatasync,fsync,ftruncate";
+    var failures: usize = 0;
+    for (1..40) |step| {
+        try h.writeFile(h.path(Site.database), original);
+        if (h.exists(h.path(Site.token_file))) try h.deleteFile(h.path(Site.token_file));
+        const p = try h.spawn("strace", &.{
+            "strace", "-f",                                                        "-o",      "/dev/null",   "-P",    Site.database, "-e", "trace=" ++ calls,
+            "-e",     h.fmt("inject=" ++ calls ++ ":error=EIO:when={d}", .{step}), h.tracker, "reset-admin", "admin",
+        }, .{ .cwd = h.root });
+        const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
+        if (step == 1 and t.contains(p.log(), "ptrace")) return error.SkipZigTest;
+        try t.check(term == .exited and term.exited <= 1, "write {d}: {f}", .{ step, term });
+        if (term.success()) break;
+        failures += 1;
+    } else return t.fail("every reset failed", .{});
+    try t.check(failures > 0, "no write failed", .{});
+}

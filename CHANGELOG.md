@@ -25,6 +25,18 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Added
 
+- Commands for the program itself. Without arguments it still runs the tracker.
+  - `zopentracker check` checks the settings, certificates and database, also while
+    the tracker runs. The exit status is 0 if all is well and 1 if not.
+  - `zopentracker backup FILE` makes a consistent, checked copy of the database
+    while the tracker runs. It never replaces a file.
+  - `zopentracker reset-admin NAME` gives an administrator a new token when no
+    other works. The tracker must be stopped. The older tokens of that
+    administrator stop working.
+  - `--help` and `--version`.
+  - On Linux, root is refused if the data belongs to another user, or others can
+    write to its folder, and is shown what to run instead.
+- A systemd timer in `deploy/` for daily backups.
 - Local networks: a new optional `local_network` block for trackers on a
   company or home network, over IPv6 alone if need be. It prefers peers on the
   requester's own link and site, answers for `zopentracker.local` (Linux),
@@ -71,6 +83,15 @@ do not work there. See [the guide](docs/administrator-guide.md#going-back-to-031
 
 ### Fixed
 
+- Started as root on Linux, the tracker no longer follows a link in the place of
+  the database's lock file, `zopentracker.db-lck`. Whoever could write to the
+  data folder could make root empty any file that way. It now refuses to start.
+- The screen after a start only points to `initial-admin.token` while the token in
+  it works.
+- A failed first write while opening the database is reported as an error. Before,
+  the program aborted.
+- A completely full disk could end the start with a bus error on Linux. The
+  tracker now says that there is no space left.
 - On a Linux machine with several addresses, UDP replies come from the address the
   client asked. Before, they could come from another one, and libtorrent
   clients such as qBittorrent ignored them. This applies when the tracker

@@ -252,14 +252,33 @@ default mode.
     an incident.
   - The seed-time union over coverage intervals keeps overlapping sessions
     from double-crediting.
-- **Backup.** Operators stop the tracker and copy `tracker-data/`
-  ([administrator guide](administrator-guide.md#12-backups-migration-and-recovery)).
-  The tracker itself has no backup command. In the test driver,
-  `backup create` uses `mdbx_env_copy` with compaction for a consistent copy
-  while the tracker runs, writes to a path that must not
-  exist, and then opens the copy read-only and runs the integrity check.
-  `backup verify` repeats that check. To restore, stop the tracker and
-  replace `zopentracker.db` with the backup. Delete any stale `-lck` file.
+- **Backup.** `zopentracker backup FILE`
+  ([administrator guide](administrator-guide.md#12-backups-migration-and-recovery))
+  makes a consistent copy with `mdbx_env_copy` and compaction while the tracker
+  runs. The copy is called `FILE.incomplete` until it has passed the integrity
+  check, so a file with the final name is always a complete backup. To restore,
+  stop the tracker and put it in the place of `zopentracker.db`.
+
+  A split database will keep this command and its meaning. `FILE` stays the
+  copy of the main file, which holds the manifest, and each partition is copied to
+  `FILE.pNN` beside it. All snapshots are opened during one short pause of the
+  writers, and `FILE` gets its name last. It therefore still marks a complete
+  backup, and the site ID and generation in each file show whether the
+  files belong together. No target may exist beforehand.
+- **Access from other processes.** `reset-admin` opens the file with
+  `MDBX_EXCLUSIVE`. libmdbx then refuses while any other process has it open, and
+  keeps a tracker from opening it until the change is done. The kernel releases the
+  lock of a killed process, so a crash leaves no stale lock.
+  A finished backup is verified with `MDBX_EXCLUSIVE | MDBX_RDONLY`, the only way
+  in which libmdbx opens a file on a network drive.
+- **Links.** libmdbx opens the lock file by name and empties it, also through a
+  link. As root on Linux, `Env.open` refuses a lock file that is a link, and the
+  commands also refuse a folder where anybody else can write. A tracker that
+  runs as root in such a folder has no full protection: a link can appear
+  between the check and the open.
+- **Full disk.** libmdbx writes to its lock file through a memory map, which kills
+  the process if there is no space. `Env.open` therefore reserves the space first
+  (Linux).
 
 ## Format versions and migration
 

@@ -596,6 +596,83 @@ pub const Service = struct {
         return last;
     }
 
+    /// Whether an administrator can sign in with `token` now.
+    fn adminTokenWorks(self: *Service, token: []const u8, now: i64) !bool {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
+        var tx = try self.store.read();
+        defer tx.deinit();
+        const found = try model.AdminTokens.getUnique(&tx, 0, .{digest}) orelse return false;
+        const admin = try model.Admins.get(&tx, .{found.admin_id}) orelse return false;
+        return admin.enabled and liveToken(found, now);
+    }
+
+    pub fn tokenFileWorks(self: *Service, path: []const u8, now: i64) bool {
+        var contents: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &contents);
+        const token = std.Io.Dir.cwd().readFile(self.io, path, &contents) catch return false;
+        return self.adminTokenWorks(std.mem.trim(u8, token, " \r\n"), now) catch false;
+    }
+
+    pub const AdminReset = struct {
+        /// How many tokens stopped working.
+        revoked: usize,
+        was_disabled: bool,
+        created: bool,
+    };
+
+    /// For whoever has the tracker's files but no token that works: gives
+    /// `name` a new token, revokes the older ones and enables the
+    /// administrator. Creates one only if the store has none at all.
+    pub fn resetAdmin(self: *Service, name: []const u8, token_digest: [32]u8, now: i64) !AdminReset {
+        try validateDisplayName(name);
+        var tx = try self.beginWrite();
+        defer tx.deinit();
+        var result: AdminReset = .{ .revoked = 0, .was_disabled = false, .created = false };
+        const admin = try model.Admins.getUnique(&tx, 0, .{name}) orelse blk: {
+            var admins = try model.Admins.scan(&tx, .{}, .{});
+            defer admins.deinit();
+            if (try admins.next() != null) return error.NamedObjectNotFound;
+            result.created = true;
+            break :blk try insertRow(model.Admins, &tx, .{ .name = name, .created_at = now });
+        };
+        if (!admin.enabled) {
+            result.was_disabled = true;
+            var enabled = admin;
+            enabled.enabled = true;
+            try updateRow(model.Admins, &tx, enabled);
+        }
+        for (try model.AdminTokens.collect(&tx, .{})) |token| {
+            // Also one that is not valid yet: `now` may be wrong.
+            if (token.admin_id != admin.id or token.revoked_at != null) continue;
+            if (liveToken(token, now)) result.revoked += 1;
+            var revoked = token;
+            revoked.revoked_at = now;
+            try updateRow(model.AdminTokens, &tx, revoked);
+        }
+        _ = try insertRow(model.AdminTokens, &tx, .{
+            .admin_id = admin.id,
+            .digest = token_digest,
+            .created_at = now,
+            .label = "reset-admin",
+        });
+        _ = try bumpSystemGeneration(&tx, now);
+        _ = try model.Audit.insert(&tx, .{
+            .occurred_at = now,
+            .operation = "admin.reset",
+            .target_type = "admin",
+            .target_id = admin.id,
+            .success = true,
+            .detail_json = try std.fmt.allocPrint(
+                tx.allocator(),
+                "{{\"source\":\"command\",\"revoked_tokens\":{d},\"enabled\":{},\"created\":{}}}",
+                .{ result.revoked, result.was_disabled, result.created },
+            ),
+        });
+        try tx.commit();
+        return result;
+    }
+
     pub fn issueAdminToken(
         self: *Service,
         principal: AdminPrincipal,
@@ -6824,6 +6901,46 @@ test "passkey rotation keeps one bounded grace credential and revokes safely" {
     );
     defer after_expiry.deinit();
     try std.testing.expectEqual(@as(usize, 0), after_expiry.credentials.count());
+}
+
+test "an administrator reset works when no administrator can sign in" {
+    var fixture = try TestStore.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    const store = &fixture.store;
+    var service = testService(store);
+    const last = [2]Service.AdminReset{
+        .{ .revoked = 0, .was_disabled = false, .created = true },
+        .{ .revoked = 1, .was_disabled = true, .created = false },
+    };
+    // A store without any administrator gets one.
+    try std.testing.expectEqual(last[0], try service.resetAdmin("root", @splat(1), 100));
+    // Names are not guessed: a typing error must not create an administrator.
+    try std.testing.expectError(error.NamedObjectNotFound, service.resetAdmin("rot", @splat(2), 101));
+    try std.testing.expectEqual(null, try service.adminAccessEnds(101));
+
+    // The only one is disabled, and a token has expired.
+    try writeFixture(store, struct {
+        fn f(tx: *Tx) !void {
+            var admin = (try model.Admins.getUnique(tx, 0, .{"root"})).?;
+            admin.enabled = false;
+            try model.Admins.update(tx, admin);
+            _ = try model.AdminTokens.insert(tx, .{ .admin_id = admin.id, .digest = @splat(3), .created_at = 100, .expires_at = 150 });
+        }
+    }.f);
+    try std.testing.expectEqual(0, try service.adminAccessEnds(200));
+    try std.testing.expectEqual(last[1], try service.resetAdmin("root", @splat(4), 200));
+    try std.testing.expectEqual(null, try service.adminAccessEnds(200));
+
+    var tx = try store.read();
+    defer tx.deinit();
+    for ([_]u8{ 1, 3, 4 }) |byte| {
+        const token = (try model.AdminTokens.getUnique(&tx, 0, .{@as([32]u8, @splat(byte))})).?;
+        // The expired one too: the clock may have been wrong.
+        try std.testing.expectEqual(byte == 4, token.revoked_at == null);
+    }
+    const audit = try model.Audit.collect(&tx, .{});
+    try std.testing.expectEqualStrings("admin.reset", audit[audit.len - 1].operation);
+    try std.testing.expectEqual(null, audit[audit.len - 1].admin_id);
 }
 
 test "left-over settings are ignored and the generation never goes back" {

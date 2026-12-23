@@ -2,7 +2,10 @@
 
 Open **http://[::1]:9090/admin/** on the host with the sample configuration.
 Substitute the configured admin port if it differs. Use the administrator token
-that the first start wrote to `tracker-data/initial-admin.token`. Remote operators use the same path on the
+that the first start wrote to `tracker-data/initial-admin.token`. If no token works
+any more, `zopentracker reset-admin`
+([administrator guide](administrator-guide.md#when-no-administrator-can-sign-in))
+issues one. Remote operators use the same path on the
 separate TLS management listener when enabled. Use a trusted certificate and
 the hostname covered by that certificate. Never put a token in a URL.
 

@@ -16,7 +16,7 @@ pub fn loadOrCreate(
     };
 }
 
-fn load(
+pub fn load(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,

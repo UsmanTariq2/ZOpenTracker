@@ -90,8 +90,9 @@ mkdir run && cd run
 ../zig-out/release/release-fast/linux-x86_64/bin/zopentracker
 ```
 
-The program takes no arguments. Its first start creates `tracker-data/` in
-the current directory:
+Without arguments, the program runs the tracker; `--help` lists its few commands,
+such as `backup`. The first start creates `tracker-data/` in the current
+directory:
 
 | File | Purpose |
 | --- | --- |

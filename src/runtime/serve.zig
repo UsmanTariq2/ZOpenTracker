@@ -4,8 +4,8 @@ const zt = @import("../root.zig");
 const embedded = @import("features").embedded;
 const log = zt.logging;
 
-pub fn serve(init: std.process.Init, path: []const u8, check_only: bool) !void {
-    return serveWith(init.io, init.arena.allocator(), path, check_only, null);
+pub fn serve(init: std.process.Init, path: []const u8) !void {
+    return serveWith(init.io, init.arena.allocator(), path, null);
 }
 
 /// Lets an embedding host reach the running server in-process. `attach` is
@@ -21,7 +21,6 @@ pub fn serveWith(
     io: std.Io,
     arena: std.mem.Allocator,
     path: []const u8,
-    check_only: bool,
     hooks: ?Hooks,
 ) !void {
     const allocator = std.heap.smp_allocator;
@@ -73,7 +72,7 @@ pub fn serveWith(
     var control_store = zt.control_store.ControlStore.open(
         allocator,
         config.data.database_file,
-        check_only,
+        false,
     ) catch |err| return fileError("database", config.data.database_file, err);
     defer control_store.close();
     var snapshot = try zt.control_cache.Snapshot.build(
@@ -88,53 +87,6 @@ pub fn serveWith(
         &snapshot,
         now,
     );
-    if (check_only) {
-        if (config.tcpTransport() == .tls) {
-            const tls_config = config.tracker_tcp.tls.?;
-            var error_buffer: [zt.tls.error_buffer_length]u8 = @splat(0);
-            zt.tls.validateFiles(
-                allocator,
-                tls_config.certificate_chain_file,
-                tls_config.private_key_file,
-                switch (tls_config.minimum_version) {
-                    .tls1_2 => .tls1_2,
-                    .tls1_3 => .tls1_3,
-                },
-                &error_buffer,
-            ) catch |err| {
-                log.err(
-                    "TLS certificate/key validation failed: {s}: {s}",
-                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
-                );
-                return err;
-            };
-        }
-        if (config.management.remote_enabled) {
-            const tls_config = config.management.tls.?;
-            var error_buffer: [zt.tls.error_buffer_length]u8 = @splat(0);
-            zt.tls.validateFiles(
-                allocator,
-                tls_config.certificate_chain_file,
-                tls_config.private_key_file,
-                switch (tls_config.minimum_version) {
-                    .tls1_2 => .tls1_2,
-                    .tls1_3 => .tls1_3,
-                },
-                &error_buffer,
-            ) catch |err| {
-                log.err(
-                    "remote management TLS certificate/key validation failed: {s}: {s}",
-                    .{ @errorName(err), std.mem.sliceTo(&error_buffer, 0) },
-                );
-                return err;
-            };
-        }
-        std.debug.print(
-            "configuration and referenced state valid: {s}\n",
-            .{path},
-        );
-        return;
-    }
     var rate_limiter = zt.rate_limit.RateLimiter.init(
         io,
         allocator,
@@ -283,11 +235,17 @@ pub fn serveWith(
 }
 
 fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(err) {
-    log.err("Cannot use the " ++ what ++ " {s}: {s}.", .{ path, @errorName(err) });
+    log.err("Cannot use the " ++ what ++ " {s}: {s}.", .{
+        path,
+        if (@as(anyerror, err) == error.LockFileIsLink)
+            "its lock file, with -lck at the end, is a link, which root does not follow. Find out who made it, then delete the link"
+        else
+            @errorName(err),
+    });
     return err;
 }
 
-fn loadConnectionTokens(
+pub fn loadConnectionTokens(
     io: std.Io,
     allocator: std.mem.Allocator,
     config: zt.config.Config,

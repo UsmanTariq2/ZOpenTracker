@@ -6,6 +6,7 @@ comptime {
     _ = @import("management.zig");
     _ = @import("policy.zig");
     _ = @import("refusals.zig");
+    _ = @import("commands.zig");
     _ = @import("remote_management.zig");
     _ = @import("local_network.zig");
 }

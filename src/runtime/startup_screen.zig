@@ -5,6 +5,8 @@ const std = @import("std");
 const features = @import("features");
 const log = @import("../logging.zig");
 const config_mod = @import("../config.zig");
+const Store = @import("../storage/control_store.zig").ControlStore;
+const Service = @import("../management/service.zig").Service;
 
 pub fn show(io: std.Io, config: config_mod.Config, udp: config_mod.UdpPlan, http3: bool) void {
     if (!log.isHuman()) return;
@@ -16,15 +18,17 @@ pub fn show(io: std.Io, config: config_mod.Config, udp: config_mod.UdpPlan, http
     const host = hostName(&host_buffer, network.bind);
 
     log.title("ZOpenTracker is running. Press Ctrl+C to stop it.", .{});
-    log.field("Announce URLs", "{s}://{s}:{d}/announce", .{ scheme, host, tcp_port });
-    log.field("", "udp://{s}:{d}/announce", .{ host, udp_port });
+    const listed = config.local_network.enabled;
+    if (listed) {
+        log.field("Announce URLs", "in the list of addresses below", .{});
+    } else {
+        log.field("Announce URLs", "{s}://{s}:{d}/announce", .{ scheme, host, tcp_port });
+        log.field("", "udp://{s}:{d}/announce", .{ host, udp_port });
+    }
     if (config.private.enabled)
         log.field("Private URL", "{s}://{s}:{d}/PASSKEY/announce", .{ scheme, host, tcp_port });
-    if (std.mem.eql(u8, host, any_host))
-        log.field("", "{s}", .{if (config.local_network.enabled)
-            "The addresses to use are listed below."
-        else
-            "Replace " ++ any_host ++ " with the name or address of this computer."});
+    if (std.mem.eql(u8, host, any_host) and (!listed or config.private.enabled))
+        log.field("", "Replace " ++ any_host ++ " with the name or address of this computer.", .{});
     if (isAddress(network.bind, .loopback(0))) {
         log.field("Open to", "this computer only (network.bind is \"{s}\")", .{network.bind});
     } else {
@@ -59,17 +63,32 @@ pub fn show(io: std.Io, config: config_mod.Config, udp: config_mod.UdpPlan, http
     });
 }
 
-/// Reminds of the first administrator token until its file is deleted. Names
+/// Reminds of an administrator token in a file until that is deleted. Names
 /// the file, never the token.
 fn showToken(io: std.Io, database_file: []const u8) void {
     var buffer: [512]u8 = undefined;
-    const path = std.fmt.bufPrint(&buffer, "{s}{c}initial-admin.token", .{
-        std.fs.path.dirname(database_file) orelse ".",
-        std.fs.path.sep,
-    }) catch return;
-    std.Io.Dir.cwd().access(io, path, .{}) catch return;
+    const path = findToken(io, database_file, &buffer) orelse return;
     log.field("Admin token", "in the file {s}", .{path});
     log.field("", "Save it in a password manager, then delete the file.", .{});
+}
+
+/// The file with an administrator token that works.
+fn findToken(io: std.Io, database_file: []const u8, buffer: []u8) ?[]const u8 {
+    const allocator = std.heap.smp_allocator;
+    // The tracker has it open already, so this only adds a reference.
+    var store = Store.open(allocator, database_file, true) catch return null;
+    defer store.close();
+    var service: Service = .{ .io = io, .allocator = allocator, .store = &store };
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    for ([_][]const u8{ "reset-admin.token", "initial-admin.token" }) |name| {
+        const path = std.fmt.bufPrint(buffer, "{s}{c}{s}", .{
+            std.fs.path.dirname(database_file) orelse ".",
+            std.fs.path.sep,
+            name,
+        }) catch return null;
+        if (service.tokenFileWorks(path, now)) return path;
+    }
+    return null;
 }
 
 const any_host = "SERVER";
@@ -92,4 +111,36 @@ test "announce URLs name the address, or a placeholder when there are many" {
     try std.testing.expectEqualStrings("SERVER", hostName(&buffer, "0:0:0:0:0:0:0:0"));
     try std.testing.expect(isAddress("0:0::1", .loopback(0)));
     try std.testing.expect(!isAddress("::", .loopback(0)));
+}
+
+test "only a token that works is pointed out" {
+    const bootstrap = @import("../admin/bootstrap.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/data", .{&temporary.sub_path});
+    defer allocator.free(directory);
+    const created = try bootstrap.initialize(io, allocator, .{ .data_dir = directory, .plaintext = true }, 1);
+    const database = try std.fs.path.join(allocator, &.{ directory, "zopentracker.db" });
+    defer allocator.free(database);
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqual(null, findToken(io, database, &buffer));
+
+    try temporary.dir.writeFile(io, .{ .sub_path = "data/initial-admin.token", .data = &created.credential.token });
+    // An aborted reset left one that was never valid.
+    try temporary.dir.writeFile(io, .{ .sub_path = "data/reset-admin.token", .data = &@as([64]u8, @splat('0')) });
+    try std.testing.expect(std.mem.endsWith(u8, findToken(io, database, &buffer).?, "initial-admin.token"));
+
+    var store = try Store.open(allocator, database, false);
+    defer store.close();
+    var service: Service = .{ .io = io, .allocator = allocator, .store = &store };
+    const token: [64]u8 = @splat('1');
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&token, &digest, .{});
+    _ = try service.resetAdmin("admin", digest, 2);
+    // The first token is revoked.
+    try std.testing.expectEqual(null, findToken(io, database, &buffer));
+    try temporary.dir.writeFile(io, .{ .sub_path = "data/reset-admin.token", .data = &token });
+    try std.testing.expect(std.mem.endsWith(u8, findToken(io, database, &buffer).?, "reset-admin.token"));
 }

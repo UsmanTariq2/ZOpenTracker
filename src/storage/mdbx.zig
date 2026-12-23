@@ -64,6 +64,9 @@ pub const Durability = enum {
 pub const OpenOptions = struct {
     read_only: bool = false,
     create: bool = false,
+    /// Fails with error.Busy while any other process has the file open, and
+    /// keeps others out until the environment is closed.
+    exclusive: bool = false,
     durability: Durability = .durable,
     /// Hard upper bound of the data file. 32-bit targets map the whole file
     /// into a 2-4 GiB address space: libmdbx caps them at MAX_MAPSIZE32
@@ -102,6 +105,7 @@ pub const Env = struct {
         var flags: c.MDBX_env_flags_t = c.MDBX_NOSUBDIR | c.MDBX_NOSTICKYTHREADS |
             c.MDBX_LIFORECLAIM;
         if (options.read_only) flags |= c.MDBX_RDONLY;
+        if (options.exclusive) flags |= c.MDBX_EXCLUSIVE;
         if (options.durability == .safe_nosync and !options.read_only)
             flags |= c.MDBX_SAFE_NOSYNC;
         var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -112,11 +116,66 @@ pub const Env = struct {
             var wide: [std.fs.max_path_bytes + 1]u16 = undefined;
             const n = std.unicode.utf8ToUtf16Le(&wide, path) catch return error.InvalidArgument;
             wide[n] = 0;
-            try check(c.mdbx_env_openW(env, @ptrCast(&wide), flags, 0o600));
+            try checkOpen(c.mdbx_env_openW(env, @ptrCast(&wide), flags, 0o600));
         } else {
-            try check(c.mdbx_env_open(env, @ptrCast(&path_buffer), flags, 0o600));
+            if (builtin.os.tag == .linux) try reserveLockFile(path_buffer[0..path.len :0]);
+            try checkOpen(c.mdbx_env_open(env, @ptrCast(&path_buffer), flags, 0o600));
         }
         return .{ .handle = env };
+    }
+
+    fn checkOpen(rc: c_int) Error!void {
+        check(rc) catch |err| return if (isHeld(builtin.os.tag, rc)) error.Busy else err;
+    }
+
+    /// Another process has the file open in a way that keeps this one out. On
+    /// Linux that is one in another PID namespace, as in a container.
+    fn isHeld(os: std.Target.Os.Tag, rc: c_int) bool {
+        const sharing_violation = 32;
+        const lock_violation = 33;
+        return if (os == .windows)
+            rc == sharing_violation or rc == lock_violation
+        else
+            rc == @backingInt(std.posix.E.AGAIN);
+    }
+
+    /// libmdbx writes to its lock file through a memory map. On a full disk
+    /// that kills the process, so get the space first, where there is an error
+    /// to return. Whatever else is wrong, libmdbx reports itself.
+    fn reserveLockFile(path: [:0]const u8) !void {
+        const linux = std.os.linux;
+        var buffer: [std.fs.max_path_bytes + 5]u8 = undefined;
+        const lock_path = std.fmt.bufPrintSentinel(&buffer, "{s}-lck", .{path}, 0) catch return;
+        // libmdbx empties the lock file. Root must not do that to whatever
+        // file of the system the owner of the folder made a link to.
+        if (linux.geteuid() == 0 and isLink(lock_path)) return error.LockFileIsLink;
+        // libmdbx explains a missing database, and creates a new one, itself.
+        if (linux.errno(linux.access(path, linux.F_OK)) != .SUCCESS) return;
+        const opened = linux.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+        if (linux.errno(opened) != .SUCCESS) {
+            if (linux.errno(opened) == .NOSPC) return noSpace();
+            return;
+        }
+        const fd: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(fd);
+        // More than 256 readers need. Does not change the size of the file.
+        const keep_size = 1;
+        switch (linux.errno(linux.fallocate(fd, keep_size, 0, 32 * 1024))) {
+            .NOSPC, .DQUOT => return noSpace(),
+            else => {},
+        }
+    }
+
+    fn isLink(path: [:0]const u8) bool {
+        const linux = std.os.linux;
+        var stat: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &stat);
+        return linux.errno(rc) == .SUCCESS and linux.S.ISLNK(stat.mode);
+    }
+
+    fn noSpace() Error {
+        last_code = @backingInt(std.os.linux.E.NOSPC);
+        return error.StorageFailure;
     }
 
     pub fn close(self: *Env) void {
@@ -208,6 +267,12 @@ var logging_configured: std.atomic.Value(bool) = .init(false);
 fn quietLogging() void {
     if (logging_configured.swap(true, .acq_rel)) return;
     _ = c.mdbx_setup_debug(c.MDBX_LOG_ERROR, c.MDBX_DBG_DONTCHANGE, null);
+}
+
+/// For callers that explain every failure themselves.
+pub fn silence() void {
+    logging_configured.store(true, .release);
+    _ = c.mdbx_setup_debug(c.MDBX_LOG_FATAL, c.MDBX_DBG_DONTCHANGE, null);
 }
 
 pub const Txn = struct {
@@ -339,4 +404,11 @@ pub const Cursor = struct {
 
 pub fn version() []const u8 {
     return std.mem.span(c.mdbx_version.git.describe);
+}
+
+test "a file that another process keeps open is busy, not broken" {
+    try std.testing.expect(Env.isHeld(.windows, 32));
+    try std.testing.expect(!Env.isHeld(.windows, 5));
+    try std.testing.expect(Env.isHeld(.linux, @backingInt(std.posix.E.AGAIN)));
+    try std.testing.expect(!Env.isHeld(.linux, 32));
 }

@@ -11,7 +11,7 @@ again. The shared client, process and certificate code is
 | --- | --- | --- |
 | `zig build test` | Unit tests, including the harness, bench and vendor-verifier parsers | |
 | `zig build check` | Format, unit tests, and compilation of every artifact and live suite. Does not run the live suites | |
-| `zig build integration` | Listeners, management API, private tracking and accounting, remote management, WebUI, zero-argument start and [local networks](local-networks.md#what-was-tested) | Free port 6969 for the WebUI test. Linux `unshare` and `ip` for the local network test, which runs in its own network namespaces |
+| `zig build integration` | Listeners, management API, private tracking and accounting, remote management, WebUI, zero-argument start, the [commands](administrator-guide.md#12-backups-migration-and-recovery) and [local networks](local-networks.md#what-was-tested) | Free port 6969 for the WebUI test. Linux `unshare` and `ip` for the local network test, which runs in its own network namespaces; `unshare` also for the full-disk test |
 | `zig build integration-tls` | TLS floors, ALPN, saturation, certificate reload | `openssl` for the pinned-version requests (those checks are omitted without it) |
 | `zig build integration-http3` | HTTP/3, Alt-Svc, post-quantum groups, fallback | `openssl` 3.5+, `curl` with HTTP3, a build with `http3` |
 | `zig build storage-fault` | Interrupted migration and write, backup | |

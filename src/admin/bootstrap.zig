@@ -136,33 +136,79 @@ pub fn migrate(
     return store.schemaVersion(allocator);
 }
 
+/// Copies the database, also while the tracker uses it, to a new file that
+/// only its owner may read. The copy has a temporary name until it is complete
+/// and checked, and it never replaces a file.
 pub fn backup(
     io: std.Io,
     allocator: std.mem.Allocator,
-    data_dir: []const u8,
+    database_path: []const u8,
+    output_path: []const u8,
+) !void {
+    var store = try control_store.ControlStore.open(allocator, database_path, true);
+    defer store.close();
+    try backupStore(io, allocator, &store, output_path);
+}
+
+pub fn backupStore(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    store: *control_store.ControlStore,
     output_path: []const u8,
 ) !void {
     if (output_path.len == 0) return error.InvalidBackupPath;
-    if (std.Io.Dir.cwd().statFile(io, output_path, .{})) |_| {
-        return error.BackupAlreadyExists;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+    const cwd = std.Io.Dir.cwd();
+    const partial = try std.mem.concat(allocator, u8, &.{ output_path, partial_suffix });
+    defer allocator.free(partial);
+    const lock_file = try std.mem.concat(allocator, u8, &.{ partial, "-lck" });
+    defer allocator.free(lock_file);
+    for ([_][]const u8{ output_path, partial, lock_file }) |path| {
+        if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {
+            return if (path.ptr != output_path.ptr) error.BackupIncomplete else error.BackupAlreadyExists;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
     }
+    {
+        // libmdbx creates copies that the group can read.
+        const old_mask = if (is_windows) {} else std.c.umask(0o077);
+        defer if (!is_windows) {
+            _ = std.c.umask(old_mask);
+        };
+        store.backupTo(allocator, partial) catch |err|
+            return if (err == error.BackupAlreadyExists) error.BackupIncomplete else err;
+    }
+    errdefer cwd.deleteFile(io, partial) catch {};
+    {
+        defer cwd.deleteFile(io, lock_file) catch {};
+        control_store.ControlStore.verifyBackup(allocator, partial) catch |err| switch (err) {
+            error.Corrupted, error.IntegrityCheckFailed, error.SchemaNotInitialized => return error.BackupDamaged,
+            else => return err,
+        };
+    }
+    // Take the name first: renaming alone could replace a file that somebody
+    // created meanwhile, and not every file system can rename without that.
+    const reserved = cwd.createFile(io, output_path, .{ .exclusive = true, .permissions = privateKeyPermissions() }) catch |err|
+        return if (err == error.PathAlreadyExists) error.BackupAlreadyExists else err;
+    reserved.close(io);
+    cwd.rename(partial, cwd, output_path, io) catch |err| {
+        cwd.deleteFile(io, output_path) catch {};
+        return err;
+    };
+    syncDirectory(io, output_path);
+}
 
-    const database_path = try std.fs.path.join(
-        allocator,
-        &.{ data_dir, "zopentracker.db" },
-    );
-    defer allocator.free(database_path);
-    var store = try control_store.ControlStore.open(
-        allocator,
-        database_path,
-        true,
-    );
-    defer store.close();
-    try store.backupTo(allocator, output_path);
-    try control_store.ControlStore.verifyBackup(allocator, output_path);
+pub const partial_suffix = ".incomplete";
+const is_windows = @import("builtin").os.tag == .windows;
+
+/// Makes the new name in the directory of `path` survive a power cut, where
+/// the system can do that.
+pub fn syncDirectory(io: std.Io, path: []const u8) void {
+    if (is_windows) return;
+    const directory = std.Io.Dir.cwd().openFile(io, std.fs.path.dirname(path) orelse ".", .{}) catch return;
+    defer directory.close(io);
+    directory.sync(io) catch {};
 }
 
 pub fn verifyBackup(
@@ -394,22 +440,29 @@ test "bootstrap backup is verified and never overwrites" {
         .{ .data_dir = path },
         1234,
     );
-    try backup(
-        std.testing.io,
-        std.testing.allocator,
-        path,
-        output,
-    );
+    const database = try std.fs.path.join(std.testing.allocator, &.{ path, "zopentracker.db" });
+    defer std.testing.allocator.free(database);
+    const io = std.testing.io;
+    const partial = try std.mem.concat(std.testing.allocator, u8, &.{ output, partial_suffix });
+    defer std.testing.allocator.free(partial);
+    // What an interrupted backup left is not touched.
+    try temporary.dir.writeFile(io, .{ .sub_path = "control.backup" ++ partial_suffix, .data = "left" });
+    try std.testing.expectError(error.BackupIncomplete, backup(io, std.testing.allocator, database, output));
+    try temporary.dir.deleteFile(io, "control.backup" ++ partial_suffix);
+
+    try backup(io, std.testing.allocator, database, output);
+    try std.testing.expectError(error.BackupAlreadyExists, backup(io, std.testing.allocator, database, output));
+    // Nothing else stays behind.
+    for ([_][]const u8{ partial_suffix, partial_suffix ++ "-lck" }) |suffix| {
+        const left = try std.mem.concat(std.testing.allocator, u8, &.{ output, suffix });
+        defer std.testing.allocator.free(left);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, left, .{}));
+    }
+    if (!is_windows) {
+        const stat = try std.Io.Dir.cwd().statFile(io, output, .{});
+        try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    }
     try verifyBackup(std.testing.allocator, output);
-    try std.testing.expectError(
-        error.BackupAlreadyExists,
-        backup(
-            std.testing.io,
-            std.testing.allocator,
-            path,
-            output,
-        ),
-    );
 }
 
 fn formatCertificateTime(seconds: u64) ![15:0]u8 {
@@ -435,7 +488,7 @@ fn formatCertificateTime(seconds: u64) ![15:0]u8 {
     return result;
 }
 
-fn privateKeyPermissions() std.Io.File.Permissions {
+pub fn privateKeyPermissions() std.Io.File.Permissions {
     if (comptime @import("builtin").os.tag == .windows)
         return .default_file;
     return std.Io.File.Permissions.fromMode(0o600);

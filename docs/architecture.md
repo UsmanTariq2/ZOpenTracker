@@ -20,7 +20,7 @@ time. The following decisions reconcile them with the source in this checkout.
 |---|---|---|
 | Small single-node public and private tracker | One process with one sharded soft-state store and distinct trust classes | Keep administrative data and private swarm existence out of public responses |
 | No database query on announce | Published in-memory policy plus bounded private observations | Exercise degraded storage, queue pressure, restart reconciliation and stop cleanup |
-| CLI-only administration | WebUI and automation share the authenticated management API; the executable takes no arguments | Keep static assets free of operator data, exercise both management listeners |
+| CLI-only administration | WebUI and automation share the authenticated management API; the few commands of the program only cover what the API cannot do: checking, backing up and regaining access | Keep static assets free of operator data, exercise both management listeners |
 | Embedded storage | The libmdbx control store remains internal to standalone. A separate Zig module provides an in-process tracker | Hosts supply scheduling, security decisions and durability. No C ABI is implied |
 | One keyed shard per announce, work proportional to requested peers | Full-hash routing and bounded output, with a potentially linear search for scarce eligible sessions | Absent and requester-only families can exit early. Sparse eligible addresses can still require a long walk |
 | Cross-platform deployment | Zig 0.17.1 compiler, portable receive path, batched by default on Linux | Run native Linux x86-64, Linux aarch64 and Windows x86-64 tests. Cross-compilation alone only checks the build |
@@ -269,8 +269,8 @@ validation, foreign-key checks and cascades are explicit Zig with tests.
 The file carries a format record. Writable opens migrate older formats in
 one transaction, and newer formats fail closed. Commits are durable, a crash
 loses only uncommitted transactions, and no recovery runs at startup.
-The test driver's `backup create` takes a compacted online copy and verifies
-it; the tracker has no such command. Stores from
+`zopentracker backup` takes a compacted online copy and verifies it
+([commands.zig](../src/runtime/commands.zig)). Stores from
 the SQLite builds are refused (`LegacySqliteDatabase`) and must be
 re-initialised; there is no import before 1.0. [Storage](storage.md) has
 the layout, invariants, recovery, migration rules, measurements and supply

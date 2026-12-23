@@ -9,6 +9,12 @@
 # configuration, which listens on this machine only, and the first
 # administrator token. Edit the configuration and restart.
 #
+# To run its commands, as root:
+#
+#   cd /var/lib/zopentracker && runuser -u zopentracker -- zopentracker check
+#
+# Without runuser they refuse, because the data belongs to that user.
+#
 # The machine needs IPv6 switched on, also to serve only IPv4 clients.
 
 [Unit]

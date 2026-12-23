@@ -288,8 +288,8 @@ requires separate conversion.
    discards later changes unless separately reconciled. Peers repopulate
    through normal announces.
 
-The service executable takes no arguments and has no offline subcommands.
-For rehearsal use the matching fixture harness built by
+The commands `check` and `backup` work on `tracker-data/` in the current
+directory. For rehearsal elsewhere use the matching fixture harness built by
 `zig build install-test-driver` (`zopentracker-test-driver`), which links the
 same storage and configuration code. `$SNAPSHOT` must identify a new file
 outside the active data directory.

@@ -1,0 +1,13 @@
+# Starts zopentracker-backup.service every night. Its first lines explain the
+# setup.
+
+[Unit]
+Description=Nightly backup of the ZOpenTracker database
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,4 +1,5 @@
 pub const serve = @import("runtime/serve.zig").serve;
+pub const commands = @import("runtime/commands.zig");
 pub const embedded = @import("embedded.zig");
 /// In-process hosting and management of the full service (embedded profile).
 pub const host = @import("host.zig");
@@ -52,6 +53,7 @@ pub const tls = @import("tls/mbedtls.zig");
 
 test {
     _ = embedded;
+    _ = commands;
     _ = @import("core/maintenance.zig");
     _ = @import("runtime/connection_queue.zig");
     _ = @import("core/tag_index.zig");

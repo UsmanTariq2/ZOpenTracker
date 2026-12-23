@@ -29,7 +29,8 @@ administrator identity, idempotency records, and audit records are durable.
 ## 2. Files and ownership
 
 The service runs in a working directory containing `tracker-data/`, created on
-first start. That directory contains:
+first start. `zopentracker check`, run there, checks these files. That directory
+contains:
 
 | File | Purpose | Backup requirement |
 |---|---|---|
@@ -416,7 +417,8 @@ safely. The last such token cannot be revoked, and its administrator cannot be
 disabled: the answer is 409 `last_live_admin_token`. A token that expires does
 not count as a replacement, because access would end with it. If every token
 expires, the tracker warns at each start. Rotate one of them to get a token
-that does not.
+that does not. If no token works any more, use
+[`reset-admin`](#when-no-administrator-can-sign-in).
 
 ## 7. Users, passkeys, and groups
 
@@ -638,22 +640,137 @@ Alert at minimum on:
 
 ## 12. Backups, migration, and recovery
 
-Stop the tracker gracefully and copy the complete `tracker-data/` directory
-(configuration, database, accounting-history key and TLS material) to
-protected storage. Never copy the database file while the process is running.
-The database alone is not a complete host recovery set.
+Run the commands of this section in the folder that holds `tracker-data/`, as the
+user that runs the tracker. With the systemd unit from `deploy/`, as root:
 
-Before upgrading:
+```sh
+cd /var/lib/zopentracker
+runuser -u zopentracker -- zopentracker check
+```
 
-1. Back up `tracker-data/` as above.
-2. Start the new binary in the same working directory. It validates the
-   configuration and the database schema before opening listeners, and
-   refuses to start with a logged reason on any failure, leaving the data
-   untouched.
-3. Verify health, readiness, status, and a test announce.
+On Linux, root is refused if `tracker-data/`, the database or its lock file
+belongs to another user or is a link, or if anyone else, also a group or an
+access control list, can write to the folder. Otherwise root could leave files
+there that the tracker cannot open, or empty a file that such a link leads to.
+Nothing is changed, and the message has the command to run instead. The tracker
+itself, started as root, only refuses a lock file that is a link. macOS has
+neither protection: never run the program as root there on another user's data.
 
-For disaster recovery, stop the tracker, preserve the failed directory for
-analysis, restore the backed-up `tracker-data/`, and start under supervision.
+Never run the tracker as root if another user can write to `tracker-data/`.
+
+### Change the owner
+
+If the tracker runs as root, as in a container, `tracker-data/` and what is in it
+must belong to root. After a move to another user, or a restore, they must
+belong to that user. Stop the tracker and every other process of the old owner,
+who could otherwise make new links meanwhile: `ps -u OLDOWNER` should list
+none. Then look for links before you change anything:
+
+```sh
+cd /var/lib/zopentracker
+find tracker-data ! -type d \( ! -type f -o -links +1 \) -ls
+```
+
+This should print nothing. Otherwise find out who made each entry and where it
+leads, and delete it: a link that becomes root's looks like one that root made.
+Then give the folders and plain files, and nothing else, to the new owner:
+
+```sh
+find tracker-data \( -type d -o -type f -links 1 \) -execdir chown -h zopentracker:zopentracker {} +
+```
+
+### Back up
+
+The user that runs the tracker must be able to write to the folder for the
+backups. Create one for it, once, then make a backup:
+
+```sh
+install -d -m 700 -o zopentracker -g zopentracker /mnt/backup/zopentracker
+cd /var/lib/zopentracker
+runuser -u zopentracker -- zopentracker backup /mnt/backup/zopentracker/2026-12-22.db
+```
+
+This also works while the tracker runs. The copy holds the database as it was at
+one moment, is checked before it gets its name, and is readable by its owner only.
+An existing file is never replaced. The folder can be on a network drive; the
+database itself cannot. As root, choose a folder where only root can write. While a large database is copied, its file can
+grow, because changes made meanwhile need new space.
+
+The backup holds the database only. The command lists the files to copy with it:
+the settings, the accounting key, the certificates with their keys and, if you use
+one, the UDP secret. They change rarely. Never copy `zopentracker.db` itself
+while the tracker runs.
+
+`deploy/` has a [service](../deploy/zopentracker-backup.service) and a
+[timer](../deploy/zopentracker-backup.timer) for systemd that make a backup every
+night and delete old ones. Copy the result to another machine: a backup on the
+same drive doesn't survive the drive.
+
+### Restore
+
+1. Stop the tracker. Keep the failed `tracker-data/` under another name.
+2. Create `tracker-data/` again, with mode 0700, from the files that you copied with
+   the backup, and put the backup there as `zopentracker.db`.
+3. Give everything to the user that runs the tracker, as in
+   [Change the owner](#change-the-owner), with mode 0600 for the database and
+   the keys.
+4. Run `zopentracker check` as that user, as above, then start the tracker.
+
+Whatever changed after the backup is lost. Clients report running totals, so
+much of their later traffic is counted at their next announce.
+
+### Check
+
+`zopentracker check` reads the settings, certificates, keys and every record in
+the database, and names each problem. It changes nothing (libmdbx creates its
+lock file, `zopentracker.db-lck`, if that is missing), opens no port and works
+while the tracker runs. The exit status is 0 if the tracker can start and 1 if
+there is a problem, so scripts can use it, for example after an edit of the
+settings and before a restart:
+
+```sh
+cd /var/lib/zopentracker
+runuser -u zopentracker -- zopentracker check && systemctl restart zopentracker
+```
+
+An expired certificate counts as a problem, one that expires soon is only a
+warning. Whether the ports are free is not checked. The messages go to standard
+error.
+
+### Upgrade
+
+1. Make a backup as above with the version that is still installed, and copy the
+   other files.
+2. Replace the program, and run `zopentracker check` with the new one, as the
+   user that runs the tracker.
+3. Start it. It validates the settings and the database before opening
+   listeners. If something is wrong, it says so and leaves the data untouched.
+4. Verify health, readiness, status, and a test announce.
+
+### When no administrator can sign in
+
+If every token is lost or has expired, or no enabled administrator is left:
+
+```sh
+cd /var/lib/zopentracker
+systemctl stop zopentracker
+runuser -u zopentracker -- zopentracker reset-admin admin
+systemctl start zopentracker
+```
+
+- The new token is written to `tracker-data/reset-admin.token`, with mode 0600, and
+  never shown. Save it in a password manager, then delete the file.
+- Every older token of this administrator stops working. A lost token could be in
+  the wrong hands. Programs that used one need a new one.
+- If the administrator was disabled, it is enabled again.
+- Other administrators keep their tokens.
+- The audit log gets an entry `admin.reset` without an administrator, because
+  whoever runs the command is not signed in.
+
+If you don't know the name, enter any: the command lists the administrators that
+exist, and changes nothing. If it cannot tell whether the new token was saved,
+it says so and keeps the file: try that token before you delete it. While the tracker, or anything else, has the database
+open, it refuses to work.
 
 ### Going back to 0.3.1 or 0.3.2
 
@@ -694,6 +811,9 @@ its setup in its first lines:
 - [`zopentracker.service`](../deploy/zopentracker.service), a systemd unit that
   runs the tracker as its own user with access to nothing but its data
   directory. `systemctl reload` checks the certificate files at once;
+- [`zopentracker-backup.service`](../deploy/zopentracker-backup.service) and
+  [`zopentracker-backup.timer`](../deploy/zopentracker-backup.timer), a backup
+  every night;
 - [`Containerfile`](../deploy/Containerfile), for Podman or Docker;
 - [`certbot-deploy-hook.sh`](../deploy/certbot-deploy-hook.sh), which hands a
   renewed certificate to the tracker without a restart.
