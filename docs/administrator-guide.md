@@ -885,8 +885,8 @@ runuser -u zopentracker -- zopentracker database split
 systemctl start zopentracker
 ```
 
-- It needs about as much free space as the database has, and says how much before it
-  begins.
+- It needs a quarter more free space than the database has, plus 128 MB, and says how
+  much before it begins.
 - You can stop it at any time, also with `kill -9` or a power cut. The tracker then
   starts with the old database, or completes the last step itself.
 - The old database stays as `zopentracker.db.unsplit`. Delete it when the tracker
@@ -1110,8 +1110,10 @@ threads, more than one processor, or a fast network card. What we expect there:
 - HTTP and HTTPS workers share one queue in the kernel, which passes on about 2.4
   million events per second. That is enough for about 1 million short
   connections per second. TLS handshakes need far more CPU time than that queue.
-- Private tracking is written to the database by one thread, whatever the number
-  of workers.
+- Private tracking is reduced by one thread and written to the database by another,
+  whatever the number of workers. After a
+  [split](#split-a-very-large-database) there are up to four such pairs, one for
+  every two CPUs.
 - On machines with several processors, memory of the other processor is slower to
   reach. The tracker does not take that into account.
 
