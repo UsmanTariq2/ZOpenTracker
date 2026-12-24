@@ -328,6 +328,8 @@ test "commands: help, version and wrong command lines" {
     defer h.destroy();
     errdefer h.dumpLogs();
     try expect(try command(h, &.{"--help"}), 0, &.{ "zopentracker backup FILE", "zopentracker reset-admin NAME", "zopentracker check", "zopentracker database split" });
+    for ([_][]const u8{ "backup", "database" }) |name|
+        try expect(try command(h, &.{ name, "--help" }), 0, &.{ "zopentracker backup FILE", "into 65" });
     try expect(try command(h, &.{"--version"}), 0, &.{"zopentracker 0."});
     try expect(try command(h, &.{"serve"}), 2, &.{ "There is no command serve", "--help" });
     try expect(try command(h, &.{"backup"}), 2, &.{"needs the name of one new file"});
@@ -366,6 +368,9 @@ test "commands: check finds problems, changes nothing and needs no port" {
     try expect(try command(h, &.{"check"}), 0, &.{"Certificate    good until 20"});
     try h.writeFile(key, "not a key");
     try expect(try command(h, &.{"check"}), 1, &.{ "key.pem cannot be used", "Problems were found" });
+    try h.deleteFile(key);
+    try expect(try command(h, &.{"check"}), 1, &.{"key.pem cannot be used: the key file does not exist"});
+    try h.writeFile(key, "not a key");
     try h.writeFile(h.path("tracker-data/accounting-history.key"), "short");
     // Every problem at once.
     try expect(try command(h, &.{"check"}), 1, &.{ "key.pem cannot be used", "accounting-history.key is damaged" });

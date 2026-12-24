@@ -2124,10 +2124,10 @@ pub const Server = struct {
     fn openCertificate(self: *Server, slot: *certificates.Slot, tls_config: config_mod.Tls) !void {
         var error_buffer: [tls.error_buffer_length]u8 = @splat(0);
         slot.install(self.io, certificates.open(self.io, self.allocator, tls_config, &error_buffer) catch |err| {
-            log.err("The TLS certificate for {s} cannot be used ({s}: {s}). Check {s} and {s}.", .{
+            const reason = std.mem.sliceTo(&error_buffer, 0);
+            log.err("The TLS certificate for {s} cannot be used: {s}. Check {s} and {s}.", .{
                 slot.name,
-                @errorName(err),
-                std.mem.sliceTo(&error_buffer, 0),
+                if (reason.len != 0) reason else @errorName(err),
                 tls_config.certificate_chain_file,
                 tls_config.private_key_file,
             });

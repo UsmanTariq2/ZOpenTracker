@@ -390,6 +390,12 @@ test "a key of another certificate is refused at start" {
     const p = try h.startTracker("tls-mismatch-start", m.config_path);
     try t.check(p.waitFor(10_000) != null, "the tracker started with a mismatched pair", .{});
     try t.expectContains(p.log(), "The TLS certificate for the tracker cannot be used");
+
+    m.set("tracker_tcp.tls.private_key_file", h.path("gone-key.pem"));
+    try h.writeJsonValue(m.config_path, m.config);
+    const missing = try h.startTracker("tls-missing-key", m.config_path);
+    try t.check(missing.waitFor(10_000) != null, "the tracker started without a key", .{});
+    try t.expectContains(missing.log(), "the key file does not exist. Check");
 }
 
 test "a key of another certificate is refused on reload" {

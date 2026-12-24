@@ -76,7 +76,10 @@ pub const Slot = struct {
             if (err == error.Canceled) return error.Canceled;
             if (self.unreadable and !requested) return .unchanged;
             self.unreadable = true;
-            if (!is_test) log.warn("The TLS certificate files for {s} cannot be read ({s}), so the current certificate stays in use. Check that both files exist and that ZOpenTracker may read them.", .{ self.name, @errorName(err) });
+            var reason: [tls.error_buffer_length]u8 = @splat(0);
+            _ = explainUnreadable(io, config, &reason);
+            const text = std.mem.sliceTo(&reason, 0);
+            if (!is_test) log.warn("The TLS certificate files for {s} cannot be read ({s}), so the current certificate stays in use. Check {s} and {s}.", .{ self.name, if (text.len != 0) text else @errorName(err), config.certificate_chain_file, config.private_key_file });
             return .refused;
         };
         self.unreadable = false;
@@ -127,6 +130,24 @@ pub const Slot = struct {
 
 const Seen = struct { digest: Digest, lifetime: ?Lifetime };
 
+/// Says which file cannot be read. The TLS libraries only say that one cannot.
+fn explainUnreadable(io: std.Io, config: config_mod.Tls, buffer: *[tls.error_buffer_length]u8) ?anyerror {
+    for ([_][]const u8{ config.certificate_chain_file, config.private_key_file }, [_][]const u8{ "certificate", "key" }) |path, what| {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false }) catch |err| {
+            const reason = switch (err) {
+                error.FileNotFound => "does not exist",
+                error.IsDir => "is a folder",
+                error.AccessDenied, error.PermissionDenied => "cannot be read: permission denied",
+                else => continue,
+            };
+            _ = std.fmt.bufPrintSentinel(buffer, "the {s} file {s}", .{ what, reason }, 0) catch unreachable;
+            return err;
+        };
+        file.close(io);
+    }
+    return null;
+}
+
 fn readFiles(io: std.Io, allocator: std.mem.Allocator, config: config_mod.Tls) !Seen {
     const cwd = std.Io.Dir.cwd();
     const chain = try cwd.readFileAlloc(io, config.certificate_chain_file, allocator, .limited(maximum_file));
@@ -152,7 +173,8 @@ pub fn open(
     config: config_mod.Tls,
     error_buffer: *[tls.error_buffer_length]u8,
 ) !Pair {
-    // The TLS library reports unreadable files in its own words.
+    if (explainUnreadable(io, config, error_buffer)) |err| return err;
+    // The TLS library reports any other problem in its own words.
     const seen: ?Seen = readFiles(io, allocator, config) catch |err|
         if (err == error.Canceled) return error.Canceled else null;
     return load(allocator, config, seen, error_buffer);
