@@ -21,6 +21,8 @@ const WinSock = struct {
     const so_rcvtimeo = 0x1006;
     const tcp_nodelay = 1;
     const wsa_flag_overlapped = 1;
+    const wsa_flag_no_handle_inherit = 0x80;
+    const handle_flag_inherit = 1;
     const poll_read_normal = 0x0100;
     const poll_write_normal = 0x0010;
     const msg_peek = 2;
@@ -151,6 +153,14 @@ const WinSock = struct {
         timeout_milliseconds: c_int,
     ) callconv(.winapi) c_int;
 
+    extern "kernel32" fn SetHandleInformation(object: Socket, mask: u32, flags: u32) callconv(.winapi) c_int;
+
+    /// Keeps child processes from getting the socket. `accept` has no flag for
+    /// it. A failure does no harm to the client, so it is not refused.
+    fn disableInheritance(socket: Socket) void {
+        _ = SetHandleInformation(socket, handle_flag_inherit, 0);
+    }
+
     fn setNonblocking(socket: Socket) !void {
         var enabled: c_ulong = 1;
         if (ioctlsocket(socket, fionbio, &enabled) == socket_error) return error.WinSockIoctlFailed;
@@ -178,7 +188,7 @@ const WinSock = struct {
             protocol,
             null,
             0,
-            wsa_flag_overlapped,
+            wsa_flag_overlapped | wsa_flag_no_handle_inherit,
         );
         if (socket == invalid_socket) return error.WinSockSocketFailed;
         errdefer _ = closesocket(socket);
@@ -575,6 +585,7 @@ pub const TcpServer = struct {
                     else => error.WinSockAcceptFailed,
                 };
                 errdefer _ = WinSock.closesocket(accepted);
+                WinSock.disableInheritance(accepted);
                 try WinSock.setNonblocking(accepted);
                 break :blk .{
                     .source_address = WinSock.toIpAddress(source),
