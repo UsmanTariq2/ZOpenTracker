@@ -277,9 +277,34 @@ const Heap = struct {
             if (len > heap.largest_map or heap.maps_left.load(.monotonic) == 0) return null;
             _ = heap.maps_left.fetchSub(1, .monotonic);
         }
+        if (builtin.os.tag == .windows and alignment.toByteUnits() > windows_granularity) return mapAlignedWindows(len, alignment);
         return PageAllocator.map(len, alignment);
     }
 };
+
+/// Windows aligns whatever it maps to this.
+const windows_granularity = 64 * 1024;
+
+/// `PageAllocator` uses placeholders for this, in ways that Microsoft does not
+/// document as valid. This finds a place that is large enough, frees it, and
+/// maps the aligned part. Another thread may take the place in between.
+fn mapAlignedWindows(len: usize, alignment: Alignment) ?[*]u8 {
+    const windows = std.os.windows;
+    const ntdll = windows.ntdll;
+    const process = windows.GetCurrentProcess();
+    for (0..100) |_| {
+        var base: ?*anyopaque = null;
+        var size: windows.SIZE_T = math.add(usize, len, alignment.toByteUnits() - windows_granularity) catch return null;
+        if (ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &size, .{ .RESERVE = true }, .{ .NOACCESS = true }) != .SUCCESS) return null;
+        const start = alignment.forward(@intFromPtr(base));
+        size = 0;
+        _ = ntdll.NtFreeVirtualMemory(process, @ptrCast(&base), &size, .{ .RELEASE = true });
+        base = @ptrFromInt(start);
+        size = len;
+        if (ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &size, .{ .RESERVE = true, .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS) return @ptrCast(base);
+    }
+    return null;
+}
 
 /// What is wrong with a block that comes back in `state`, if anything.
 fn fault(block: usize, class: usize, state: u8) ?[]const u8 {
@@ -635,6 +660,22 @@ test "a failed mapping is an error and leaves the heap usable" {
     heap.maps_left.store(1, .monotonic);
     a.free(try a.alloc(u8, 1));
     for (blocks[0..count]) |block| a.free(block);
+}
+
+test "small blocks can take much more than the single slabs hold" {
+    var heap: Heap = .{ .slot_count = .init(2) };
+    const a: Allocator = .{ .ptr = &heap, .vtable = &vtable };
+    const single = lone.count.load(.monotonic);
+    // Four times as much, so chunks have to work.
+    const blocks = try std.testing.allocator.alloc(*[1024]u8, 4 * Lone.max * slab_len / 1024);
+    defer std.testing.allocator.free(blocks);
+    for (blocks, 0..) |*block, i| {
+        block.* = try a.create([1024]u8);
+        block.*.* = @splat(@truncate(i));
+    }
+    for (blocks, 0..) |block, i| try std.testing.expect(std.mem.allEqual(u8, block, @truncate(i)));
+    for (blocks) |block| a.destroy(block);
+    try std.testing.expectEqual(single, lone.count.load(.monotonic));
 }
 
 test "slabs are mapped alone when there is no room for a chunk" {
