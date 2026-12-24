@@ -178,20 +178,16 @@ pub const Target = struct {
     /// The main file, which has the policies, anomalies and evidence. The same
     /// store unless the site is split.
     main: *storage.Store,
+    /// Which of the files `records` is, on a split site.
+    partition: u8 = 0,
 
     fn split(self: Target) bool {
         return self.records.shared != self.main.shared;
     }
 };
 
-const number_key = [_]u8{ 0, 0, 'b' };
-
 /// The number of the last batch in the file.
-pub fn lastBatch(tx: *Tx) !u64 {
-    const raw = try tx.getRaw(&number_key) orelse return 0;
-    if (raw.len != 8) return error.CorruptRecord;
-    return std.mem.readInt(u64, raw[0..8], .little);
-}
+pub const lastBatch = storage.partitions.lastBatch;
 
 const running_key = [_]u8{ 0, 0, 't' };
 
@@ -211,35 +207,52 @@ pub const Time = struct { now: i64, running: i64 };
 /// a batch that did reach the file, although its commit reported an error, is
 /// not applied again. An error means that the batch must be kept and tried again
 /// with the same number: it is about the store, never about one record.
-pub fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Result {
+///
+/// `attempted` is null at the first attempt and the same variable at each of
+/// the next, so that the records that were left out are known in any case.
+///
+/// If `hasEvidence` then says so, `writeMain` must follow.
+pub fn writeRecords(target: Target, batch: *const Batch, number: u64, time: Time, attempted: *?Result) !Result {
     if (time.now < 0) return error.InvalidCommitTime;
     const pairs = try batch.sorted(batch.allocator);
     defer batch.allocator.free(pairs);
     // Bad records are rare, so savepoints are used only after one was found.
-    const result = try writeAll(target, batch, pairs, number, time, false) orelse
-        try writeAll(target, batch, pairs, number, time, true) orelse unreachable;
-    if (target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0)) {
-        // The accounts are safe already. Evidence may be lost, never credit.
-        var tx = try target.main.write();
-        defer tx.deinit();
-        var records = try target.records.read();
-        defer records.deinit();
-        try writeEvidence(target.main, &tx, &records, batch, true);
-        try tx.commit();
-    }
-    return result;
+    return try writeAll(target, batch, pairs, number, time, false, attempted) orelse
+        try writeAll(target, batch, pairs, number, time, true, attempted) orelse unreachable;
+}
+
+/// Whether a part of the batch belongs into another file than its records.
+pub fn hasEvidence(target: Target, batch: *const Batch) bool {
+    return target.split() and (batch.events.count() != 0 or batch.evidence.items.len != 0);
+}
+
+/// Writes the evidence of a batch whose records are in their file. It may be
+/// lost, credit never. The main file has a number for each partition too, so
+/// that a batch that is tried again does not count its anomalies twice.
+pub fn writeMain(target: Target, batch: *const Batch, number: u64) !void {
+    var tx = try target.main.write();
+    defer tx.deinit();
+    const key = storage.partitions.batchKey(target.partition);
+    if (try storage.partitions.readNumber(&tx, &key) >= number) return;
+    var raw: [8]u8 = undefined;
+    std.mem.writeInt(u64, &raw, number, .little);
+    try tx.putRaw(&key, &raw);
+    var records = try target.records.read();
+    defer records.deinit();
+    try writeEvidence(target.main, &tx, &records, batch, true);
+    try tx.commit();
 }
 
 /// Null when a record failed and `isolate` is false.
-fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u64, time: Time, isolate: bool) !?Result {
+fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u64, time: Time, isolate: bool, attempted: *?Result) !?Result {
     var tx = try target.records.write();
     defer tx.deinit();
     var result: Result = .{ .committed = batch.evidence.items.len };
     for (pairs) |pair| result.committed += pair.observations;
-    if (try lastBatch(&tx) >= number) return result;
+    if (try lastBatch(&tx) >= number) return attempted.* orelse result;
     var raw_number: [8]u8 = undefined;
     std.mem.writeInt(u64, &raw_number, number, .little);
-    try tx.putRaw(&number_key, &raw_number);
+    try tx.putRaw(&storage.partitions.batch_key, &raw_number);
     const running = @max(time.running, try runningSeconds(&tx));
     var raw_running: [8]u8 = undefined;
     std.mem.writeInt(i64, &raw_running, running, .little);
@@ -301,6 +314,7 @@ fn writeAll(target: Target, batch: *const Batch, pairs: []const *Pair, number: u
         try requireRecordError(err);
         return null;
     };
+    attempted.* = result;
     try tx.commit();
     return result;
 }
@@ -759,7 +773,8 @@ pub fn applyBatch(
         for (observations) |observation|
             _ = try reduce(&batch, .{ .records = &tx, .main = &tx }, policy, options, observation, &rejections);
     }
-    var result = try write(.{ .records = store, .main = store }, &batch, number, .{ .now = now, .running = running });
+    var attempted: ?Result = null;
+    var result = try writeRecords(.{ .records = store, .main = store }, &batch, number, .{ .now = now, .running = running }, &attempted);
     if (rejections.last) |last|
         result.rejections.add(.{ .user_id = last.user_id, .torrent_id = last.torrent_id }, rejections.count, last.reason, last.damaged);
     return result;
@@ -1741,6 +1756,57 @@ test "one member with thousands of clients keeps every one, and they count" {
     try std.testing.expectEqual(clients, try model.Clients.count(&tx));
     try std.testing.expectEqual(clients, try model.Snatches.count(&tx));
     try std.testing.expectEqual(clients * (clients - 1) / 2, (try model.UserTotalsTable.get(&tx, .{@as(i64, 1)})).?.raw_uploaded);
+}
+
+/// Both files, as by a process that knows nothing of earlier attempts.
+fn write(target: Target, batch: *const Batch, number: u64, time: Time) !Result {
+    var attempted: ?Result = null;
+    const result = try writeRecords(target, batch, number, time, &attempted);
+    if (hasEvidence(target, batch)) try writeMain(target, batch, number);
+    return result;
+}
+
+test "a batch that is tried again is recognised in both files" {
+    var main_fixture = try storage.TestStore.init(std.testing.allocator);
+    defer main_fixture.deinit(std.testing.allocator);
+    var records_fixture = try storage.TestStore.init(std.testing.allocator);
+    defer records_fixture.deinit(std.testing.allocator);
+    const main = &main_fixture.store;
+    const records = &records_fixture.store;
+    try seedIdentity(main, "Alice");
+    const target: Target = .{ .records = records, .main = main, .partition = 1 };
+    var batch: Batch = .{ .allocator = std.testing.allocator };
+    defer batch.deinit();
+    var rejections: Rejections = .{};
+    {
+        var tx = try records.read();
+        defer tx.deinit();
+        var main_tx = try main.read();
+        defer main_tx.deinit();
+        var first = fixture(1, 1);
+        first.client_classification = .warned;
+        const policy = try batch_mod.Policy.load(&main_tx);
+        _ = try reduce(&batch, .{ .records = &tx, .main = &main_tx }, policy, testing_options, first, &rejections);
+        var second = fixture(2, 2);
+        second.uploaded += 50;
+        _ = try reduce(&batch, .{ .records = &tx, .main = &main_tx }, policy, testing_options, second, &rejections);
+    }
+    // As after a commit whose outcome was not known, to one file or both.
+    for (0..3) |_| try std.testing.expectEqual(2, (try write(target, &batch, 1, .{ .now = 1100, .running = 1 })).committed);
+    {
+        var tx = try main.read();
+        defer tx.deinit();
+        try std.testing.expectEqual(1, try anomalyCount(&tx, "client_claim_warning"));
+        var part = try records.read();
+        defer part.deinit();
+        try std.testing.expectEqual(50, (try model.UserTotalsTable.get(&part, .{@as(i64, 1)})).?.raw_uploaded);
+        try std.testing.expectEqual(null, try model.UserTotalsTable.get(&tx, .{@as(i64, 1)}));
+    }
+    // Another partition counts on its own.
+    _ = try write(.{ .records = records, .main = main, .partition = 2 }, &batch, 1, .{ .now = 1100, .running = 1 });
+    var tx = try main.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(2, try anomalyCount(&tx, "client_claim_warning"));
 }
 
 test "evidence that cannot be written is left out" {

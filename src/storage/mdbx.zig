@@ -250,23 +250,6 @@ pub const Env = struct {
         return .{ .handle = raw.?, .read_only = false };
     }
 
-    /// Consistent online copy. `compact` rewrites pages densely.
-    pub fn copyTo(self: *Env, destination: []const u8, compact: bool) !void {
-        var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
-        if (destination.len >= path_buffer.len) return error.InvalidArgument;
-        @memcpy(path_buffer[0..destination.len], destination);
-        path_buffer[destination.len] = 0;
-        const flags: c.MDBX_copy_flags_t = if (compact) c.MDBX_CP_COMPACT else 0;
-        if (builtin.os.tag == .windows) {
-            var wide: [std.fs.max_path_bytes + 1]u16 = undefined;
-            const n = std.unicode.utf8ToUtf16Le(&wide, destination) catch return error.InvalidArgument;
-            wide[n] = 0;
-            try check(c.mdbx_env_copyW(self.handle, @ptrCast(&wide), flags));
-        } else {
-            try check(c.mdbx_env_copy(self.handle, @ptrCast(&path_buffer), flags));
-        }
-    }
-
     pub const Info = struct {
         map_size: u64,
         last_txn_id: u64,
@@ -311,6 +294,28 @@ pub fn silence() void {
 pub const Txn = struct {
     handle: *c.MDBX_txn,
     read_only: bool,
+
+    /// Which state of the file a read transaction sees. Every commit counts up.
+    pub fn number(self: Txn) u64 {
+        return c.mdbx_txn_id(self.handle);
+    }
+
+    /// Writes the state that a read transaction sees to a new file, with its
+    /// pages packed densely.
+    pub fn copyTo(self: Txn, destination: []const u8) !void {
+        var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (destination.len >= path_buffer.len) return error.InvalidArgument;
+        @memcpy(path_buffer[0..destination.len], destination);
+        path_buffer[destination.len] = 0;
+        if (builtin.os.tag == .windows) {
+            var wide: [std.fs.max_path_bytes + 1]u16 = undefined;
+            const n = std.unicode.utf8ToUtf16Le(&wide, destination) catch return error.InvalidArgument;
+            wide[n] = 0;
+            try check(c.mdbx_txn_copy2pathnameW(self.handle, @ptrCast(&wide), c.MDBX_CP_COMPACT));
+        } else {
+            try check(c.mdbx_txn_copy2pathname(self.handle, @ptrCast(&path_buffer), c.MDBX_CP_COMPACT));
+        }
+    }
 
     pub fn commit(self: *Txn) !void {
         const rc = c.mdbx_txn_commit_ex(self.handle, null);

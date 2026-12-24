@@ -100,7 +100,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener:
     if (!exists(io, names.database)) {
         // Interrupted between the two renames?
         if (!exists(io, names.kept) or !exists(io, names.new)) return .none;
-        const mark = try inspect(allocator, names.new);
+        const mark = try inspect(allocator, names.new, mark_key);
         if (mark != .complete) return .none;
         listener.started(listener.context, .{ .old_size = sizeOf(io, names.kept), .needed = 0, .free = null, .resumes = true });
         try takePlace(io, allocator, names, mark.complete);
@@ -112,7 +112,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener:
         defer if (open) source.close();
         if (exists(io, names.kept)) return error.UpgradeKeptFileExists;
         const state = try State.of(&source);
-        const ready = exists(io, names.new) and switch (try inspect(allocator, names.new)) {
+        const ready = exists(io, names.new) and switch (try inspect(allocator, names.new, mark_key)) {
             .complete => |other| std.meta.eql(other, state),
             .unfinished => false,
             .foreign => return error.UpgradeFileInTheWay,
@@ -182,7 +182,7 @@ pub fn requirement(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !
 
 // ------------------------------------------------------------------- files
 
-const Names = struct {
+pub const Names = struct {
     database: []const u8,
     lock: []const u8,
     new: []const u8,
@@ -193,6 +193,10 @@ const Names = struct {
     /// A link stays a link: the files change where it points to. Null when it
     /// cannot be followed.
     fn init(io: std.Io, arena: std.mem.Allocator, path: []const u8) !?Names {
+        return with(io, arena, path, unfinished_suffix, kept_suffix);
+    }
+
+    pub fn with(io: std.Io, arena: std.mem.Allocator, path: []const u8, new: []const u8, kept: []const u8) !?Names {
         if (path.len == 0) return null;
         const cwd = std.Io.Dir.cwd();
         var database = path;
@@ -206,36 +210,36 @@ const Names = struct {
                 try std.fs.path.join(arena, &.{ std.fs.path.dirname(database) orelse ".", target });
         } else return null;
         const named = struct {
-            fn f(a: std.mem.Allocator, base: []const u8, suffix: []const u8) ![]const u8 {
-                return std.mem.concat(a, u8, &.{ base, suffix });
+            fn f(a: std.mem.Allocator, base: []const u8, suffix: []const u8, more: []const u8) ![]const u8 {
+                return std.mem.concat(a, u8, &.{ base, suffix, more });
             }
         }.f;
         return .{
             .database = database,
-            .lock = try named(arena, database, "-lck"),
-            .new = try named(arena, database, unfinished_suffix),
-            .new_lock = try named(arena, database, unfinished_suffix ++ "-lck"),
-            .kept = try named(arena, database, kept_suffix),
-            .kept_lock = try named(arena, database, kept_suffix ++ "-lck"),
+            .lock = try named(arena, database, "-lck", ""),
+            .new = try named(arena, database, new, ""),
+            .new_lock = try named(arena, database, new, "-lck"),
+            .kept = try named(arena, database, kept, ""),
+            .kept_lock = try named(arena, database, kept, "-lck"),
         };
     }
 };
 
-fn exists(io: std.Io, path: []const u8) bool {
+pub fn exists(io: std.Io, path: []const u8) bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch |err| return err != error.FileNotFound;
     return true;
 }
 
-fn sizeOf(io: std.Io, path: []const u8) u64 {
+pub fn sizeOf(io: std.Io, path: []const u8) u64 {
     return (std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0).size;
 }
 
-fn remove(io: std.Io, path: []const u8) !void {
+pub fn remove(io: std.Io, path: []const u8) !void {
     std.Io.Dir.cwd().deleteFile(io, path) catch |err| if (err != error.FileNotFound) return err;
 }
 
 /// Makes renames survive a power cut, where the system can do that.
-fn syncFolder(io: std.Io, path: []const u8) void {
+pub fn syncFolder(io: std.Io, path: []const u8) void {
     if (builtin.os.tag == .windows) return;
     const folder = std.Io.Dir.cwd().openFile(io, std.fs.path.dirname(path) orelse ".", .{}) catch return;
     defer folder.close(io);
@@ -243,12 +247,12 @@ fn syncFolder(io: std.Io, path: []const u8) void {
 }
 
 /// Tells whether a file is still the one that was converted.
-const State = struct {
+pub const State = struct {
     transaction: u64,
     created_at: i64,
     size: u64,
 
-    fn of(store: *Store) !State {
+    pub fn of(store: *Store) !State {
         const info = try store.info();
         var tx = try store.read();
         defer tx.deinit();
@@ -260,16 +264,16 @@ const State = struct {
 /// made from. It stays there.
 const mark_key = [_]u8{ 0, 0, 'u' };
 
-fn putMark(tx: *Tx, complete: bool, state: State) !void {
+pub fn putMark(tx: *Tx, key: [3]u8, complete: bool, state: State) !void {
     var raw: [25]u8 = undefined;
     raw[0] = @intFromBool(complete);
     std.mem.writeInt(u64, raw[1..9], state.transaction, .little);
     std.mem.writeInt(i64, raw[9..17], state.created_at, .little);
     std.mem.writeInt(u64, raw[17..25], state.size, .little);
-    try tx.putRaw(&mark_key, &raw);
+    try tx.putRaw(&key, &raw);
 }
 
-const Mark = union(enum) {
+pub const Mark = union(enum) {
     complete: State,
     /// Also a file that cannot be read or has nothing in it.
     unfinished,
@@ -277,12 +281,12 @@ const Mark = union(enum) {
     foreign,
 };
 
-fn inspect(allocator: std.mem.Allocator, path: []const u8) !Mark {
+pub fn inspect(allocator: std.mem.Allocator, path: []const u8, key: [3]u8) !Mark {
     var store = Store.openSource(allocator, path) catch |err| return if (err == error.Busy) err else .unfinished;
     defer store.close();
     var tx = store.read() catch return .unfinished;
     defer tx.deinit();
-    const found = tx.getRaw(&mark_key) catch return .unfinished;
+    const found = tx.getRaw(&key) catch return .unfinished;
     const raw = found orelse {
         _ = store.formatVersion() catch return .unfinished;
         return .foreign;
@@ -302,7 +306,7 @@ fn peekFormat(allocator: std.mem.Allocator, path: []const u8) !u32 {
 }
 
 /// The old file makes way and the new one follows. Both are closed.
-fn takePlace(io: std.Io, allocator: std.mem.Allocator, names: Names, expected: State) !void {
+pub fn takePlace(io: std.Io, allocator: std.mem.Allocator, names: Names, expected: State) !void {
     const cwd = std.Io.Dir.cwd();
     if (exists(io, names.database)) {
         try cwd.rename(names.database, cwd, names.kept, io);
@@ -336,7 +340,7 @@ fn takePlace(io: std.Io, allocator: std.mem.Allocator, names: Names, expected: S
 
 extern fn zot_free_space(folder: [*:0]const if (builtin.os.tag == .windows) u16 else u8, bytes: *u64) c_int;
 
-fn freeSpace(arena: std.mem.Allocator, folder: []const u8) ?u64 {
+pub fn freeSpace(arena: std.mem.Allocator, folder: []const u8) ?u64 {
     var bytes: u64 = 0;
     const name = if (builtin.os.tag == .windows)
         std.unicode.utf8ToUtf16LeAllocZ(arena, folder) catch return null
@@ -379,7 +383,7 @@ fn isEssential(comptime T: type) bool {
 
 /// What there is to do, counted before anything is written. The rows are needed
 /// for the conversion anyway.
-const Work = struct {
+pub const Work = struct {
     /// Bytes of the new file, plus a quarter.
     needed: u64,
     /// In units of the time that reading a row of the history takes.
@@ -478,7 +482,7 @@ fn build(
         var tx = try target.write();
         defer tx.deinit();
         try store_mod.writeFormat(&tx, state.created_at);
-        try putMark(&tx, false, state);
+        try putMark(&tx, mark_key, false, state);
         try tx.commit();
     }
     if (interruption == .early) return error.Interrupted;
@@ -506,14 +510,14 @@ fn build(
     {
         var tx = try target.write();
         defer tx.deinit();
-        try putMark(&tx, true, state);
+        try putMark(&tx, mark_key, true, state);
         try tx.commit();
     }
     try target.sync();
     return damage;
 }
 
-const Meter = struct {
+pub const Meter = struct {
     io: std.Io,
     listener: Listener,
     began: std.Io.Timestamp,
@@ -524,7 +528,7 @@ const Meter = struct {
     done: u64 = 0,
     since_look: u64 = 0,
 
-    fn init(io: std.Io, listener: Listener, work: Work) Meter {
+    pub fn init(io: std.Io, listener: Listener, work: Work) Meter {
         const now = std.Io.Clock.awake.now(io);
         return .{ .io = io, .listener = listener, .began = now, .last = now, .work = work };
     }
@@ -549,7 +553,7 @@ const Meter = struct {
         });
     }
 
-    fn check(self: *Meter) void {
+    pub fn check(self: *Meter) void {
         self.phase = .verify;
         self.done = self.work.convert;
     }

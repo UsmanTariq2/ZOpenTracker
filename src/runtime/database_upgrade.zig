@@ -80,7 +80,7 @@ fn explain(path: []const u8, err: anyerror) void {
     }
 }
 
-fn duration(buffer: []u8, seconds: u64) []const u8 {
+pub fn duration(buffer: []u8, seconds: u64) []const u8 {
     const number, const unit = if (seconds < 90)
         .{ @max(seconds, 1), "second" }
     else if (seconds < 90 * 60)

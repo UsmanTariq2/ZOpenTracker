@@ -8,6 +8,8 @@ const log = zt.logging;
 const Config = zt.config.Config;
 const Store = zt.control_store.ControlStore;
 const mdbx = zt.control_store.mdbx;
+const partitions = zt.control_store.partitions;
+const database_split = @import("database_split.zig");
 
 pub const Command = union(enum) {
     serve,
@@ -18,6 +20,7 @@ pub const Command = union(enum) {
     backup: []const u8,
     /// The administrator's name.
     reset_admin: []const u8,
+    database_split,
 };
 
 pub const Parsed = union(enum) {
@@ -39,6 +42,10 @@ pub fn parse(args: []const [:0]const u8, buffer: []u8) Parsed {
         .{ .command = .{ .reset_admin = admin } }
     else
         .{ .invalid = "The command reset-admin needs the name of one administrator, for example: zopentracker reset-admin admin" };
+    if (is(name, "database")) return if (operand != null and is(operand.?, "split"))
+        .{ .command = .database_split }
+    else
+        .{ .invalid = "The command database needs the word split: zopentracker database split" };
     const command: Command = if (is(name, "check"))
         .check
     else if (is(name, "--help") or is(name, "-h") or is(name, "help"))
@@ -67,6 +74,8 @@ pub const help =
     \\  zopentracker backup FILE       Copy the database to a new file and check it.
     \\  zopentracker reset-admin NAME  Give an administrator a new token, in a file.
     \\                                 Stop the tracker first.
+    \\  zopentracker database split    Divide the database of a very large site into 64
+    \\                                 files. It stays so. Stop the tracker first.
     \\  zopentracker --version         Show the version.
     \\  zopentracker --help            Show this text.
     \\
@@ -106,10 +115,14 @@ pub fn check(io: std.Io, arena: std.mem.Allocator, path: []const u8, argv: []con
 }
 
 fn checkDatabase(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) bool {
-    openAndCheck(io, arena, site.database, now) catch |err| {
+    openAndCheck(io, arena, site, now) catch |err| {
         const path = site.shown(site.config.data.database_file);
         if (err == error.SchemaUpgradeRequired) return checkUpgrade(io, site.database, path);
-        explainDatabase(path, err);
+        if (err == error.DatabaseNotFound and zt.control_store.split.isWaiting(io, std.heap.smp_allocator, site.database)) {
+            log.warn("A split of the database {s} was interrupted. The next start completes it.", .{path});
+            return true;
+        }
+        if (err != error.Explained) site.explain(io, err);
         return false;
     };
     return true;
@@ -129,15 +142,27 @@ fn checkUpgrade(io: std.Io, database: []const u8, path: []const u8) bool {
     return false;
 }
 
-fn openAndCheck(io: std.Io, arena: std.mem.Allocator, path: []const u8, now: i64) !void {
-    var store = try Store.open(std.heap.smp_allocator, path, true);
+fn openAndCheck(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) !void {
+    var store = try Store.open(std.heap.smp_allocator, site.database, true);
     defer store.close();
     try store.integrityCheck(arena);
+    const shown = site.shown(site.config.data.database_file);
+    var set = database_split.open(io, std.heap.smp_allocator, &store, site.database, shown, .{ .read_only = true }) catch return error.Explained;
+    defer set.close();
+    set.check(&store) catch |err| {
+        database_split.explainFiles(shown, err);
+        return error.Explained;
+    };
+    database_split.warnOfExtra(io, arena, site.database, shown, set.files.len);
     // The rows that every start loads.
     var snapshot = try zt.control_cache.Snapshot.build(std.heap.smp_allocator, &store, now);
     snapshot.deinit();
-    log.field("Database", "good, {Bi:.1}", .{(try store.info()).file_size});
-    var service: zt.management_service.Service = .{ .io = io, .allocator = arena, .store = &store };
+    const size = (try store.info()).file_size;
+    if (set.files.len == 0)
+        log.field("Database", "good, {Bi:.1}", .{size})
+    else
+        log.field("Database", "good, {Bi:.1} in {d} files", .{ size + try set.size(), set.files.len + 1 });
+    var service: zt.management_service.Service = .{ .io = io, .allocator = arena, .store = &store, .partitions = &set };
     if (try service.adminAccessEnds(now)) |end| if (end == 0)
         log.warn("No administrator has a valid token, so nobody can manage this tracker. Stop it and run: zopentracker reset-admin NAME", .{});
 }
@@ -205,28 +230,43 @@ pub fn backup(io: std.Io, arena: std.mem.Allocator, path: []const u8, output: []
     // Verifying the copy creates a lock file beside it, too.
     const target = site.outputFolder(arena, output) orelse return false;
     log.info("Copying the database {s}. This can take a while if it is large.", .{database});
+    var count: usize = 0;
     {
         var store = Store.open(std.heap.smp_allocator, site.database, true) catch |err| {
-            explainDatabase(database, err);
+            site.explain(io, err);
             return false;
         };
         defer store.close();
+        var set = database_split.open(io, std.heap.smp_allocator, &store, site.database, database, .{ .read_only = true }) catch return false;
+        defer set.close();
+        count = set.files.len;
         target.enter();
-        zt.bootstrap.backupStore(io, std.heap.smp_allocator, &store, target.name) catch |err| {
+        zt.bootstrap.backupStore(io, std.heap.smp_allocator, &store, &set, target.name) catch |err| {
             switch (err) {
                 error.BackupAlreadyExists => log.err("{s} already exists, and a backup never replaces a file. Choose another name.", .{output}),
-                error.BackupIncomplete => log.err("{s}{s} or its lock file, with -lck at the end, already exists. If no other backup is running, an interrupted one left it: delete it and try again.", .{ output, zt.bootstrap.partial_suffix }),
+                error.BackupIncomplete => if (count != 0)
+                    log.err("Files whose names begin with {s}{s} or {s}.p already exist. If no other backup is running, an interrupted one left them: delete them and try again.", .{ output, zt.bootstrap.partial_suffix, output })
+                else
+                    log.err("{s}{s} or its lock file, with -lck at the end, already exists. If no other backup is running, an interrupted one left it: delete it and try again.", .{ output, zt.bootstrap.partial_suffix }),
                 error.BackupDamaged => log.err("The copy was damaged, so it was deleted. Run zopentracker check to find out whether the database itself is good.", .{}),
                 error.Corrupted => explainDatabase(database, err),
+                error.Busy => log.err("The database changes too fast for a backup at the moment. Try again. Nothing was left behind.", .{}),
                 else => log.err("Cannot write the backup {s}: {s}. Nothing was left behind.", .{ output, if (err == error.FileNotFound) "the folder does not exist" else reasonFor(err) }),
             }
             return false;
         };
     }
-    const size = if (std.Io.Dir.cwd().statFile(io, target.name, .{})) |stat| stat.size else |_| 0;
+    var size = if (std.Io.Dir.cwd().statFile(io, target.name, .{})) |stat| stat.size else |_| 0;
+    for (0..count) |number| {
+        const name = std.mem.concat(arena, u8, &.{ target.name, &partitions.suffix(@intCast(number)) }) catch return outOfMemory();
+        size += if (std.Io.Dir.cwd().statFile(io, name, .{})) |stat| stat.size else |_| 0;
+    }
     site.enterSettings();
     log.title("The backup is complete and was checked.", .{});
-    log.field("Backup", "{s}, {Bi:.1}", .{ output, size });
+    if (count == 0)
+        log.field("Backup", "{s}, {Bi:.1}", .{ output, size })
+    else
+        log.field("Backup", "{s} and {s}.p00 to .p{d}, {Bi:.1} together", .{ output, output, count - 1, size });
     log.field("Copy these too", "{s}", .{path});
     if (config.accounting.enabled) also(io, site, config.accounting.history_key_file);
     for ([_]?zt.config.Tls{ config.tracker_tcp.tls, config.management.tls }) |entry| if (entry) |tls| {
@@ -235,7 +275,10 @@ pub fn backup(io: std.Io, arena: std.mem.Allocator, path: []const u8, output: []
     };
     if (config.udp.connection_secret_file) |secret| also(io, site, secret);
     log.field("", "They hold secret keys: keep them where only you can read them.", .{});
-    log.field("To restore", "Stop the tracker and put the backup in the place of {s}.", .{database});
+    if (count == 0)
+        log.field("To restore", "Stop the tracker and put the backup in the place of {s}.", .{database})
+    else
+        log.field("To restore", "Stop the tracker and put all {d} files in the place of {s} and {s}.p00 to .p{d}. Never replace only some of them.", .{ count + 1, database, database, count - 1 });
     log.gap();
     return true;
 }
@@ -257,7 +300,7 @@ pub fn resetAdmin(io: std.Io, arena: std.mem.Allocator, path: []const u8, name: 
         if (err == error.Busy)
             log.err("The tracker is running, or another command uses the database. Stop it first. Nothing was changed.", .{})
         else
-            explainDatabase(database, err);
+            site.explain(io, err);
         return false;
     };
     var open = true;
@@ -334,6 +377,13 @@ pub fn resetAdmin(io: std.Io, arena: std.mem.Allocator, path: []const u8, name: 
     log.field("Next", "Start the tracker again.", .{});
     log.gap();
     return true;
+}
+
+/// Divides the database into many files while the tracker is stopped.
+pub fn splitDatabase(io: std.Io, arena: std.mem.Allocator, path: []const u8, argv: []const [:0]const u8) bool {
+    mdbx.silence();
+    const site = Site.open(io, arena, path, argv) orelse return false;
+    return database_split.run(io, std.heap.smp_allocator, site.database, site.shown(site.config.data.database_file));
 }
 
 fn hasToken(database: []const u8, digest: [32]u8) !bool {
@@ -475,6 +525,15 @@ const Site = struct {
         return std.fs.path.join(self.arena, &.{ directory, path }) catch path;
     }
 
+    fn explain(self: Site, io: std.Io, err: anyerror) void {
+        const path = self.shown(self.config.data.database_file);
+        // The advice for a missing database would undo the split.
+        if (err == error.DatabaseNotFound and zt.control_store.split.isWaiting(io, std.heap.smp_allocator, self.database))
+            log.err("A split of the database {s} was interrupted. Start the tracker once to complete it, or run: zopentracker database split", .{path})
+        else
+            explainDatabase(path, err);
+    }
+
     fn enterSettings(self: Site) void {
         if (is_linux) if (self.root) |root| enterFolder(root.settings);
     }
@@ -509,12 +568,18 @@ const Site = struct {
             },
         }
         self.database = std.fs.path.basename(path);
-        for ([_][]const u8{ "", "-lck" }) |suffix| {
+        var suffixes: [2 * (partitions.count + 1)][]const u8 = undefined;
+        for (0..partitions.count + 1) |number| {
+            const file = if (number == 0) "" else self.arena.dupe(u8, &partitions.suffix(@intCast(number - 1))) catch return outOfMemory();
+            suffixes[2 * number] = file;
+            suffixes[2 * number + 1] = std.mem.concat(self.arena, u8, &.{ file, "-lck" }) catch return outOfMemory();
+        }
+        for (suffixes) |suffix| {
             const name = std.fmt.allocPrintSentinel(self.arena, "{s}{s}", .{ self.database, suffix }, 0) catch return outOfMemory();
             const shown_name = std.mem.concat(self.arena, u8, &.{ shown_path, suffix }) catch return outOfMemory();
             var stat: linux.Statx = undefined;
             if (linux.errno(linux.statx(linux.AT.FDCWD, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .UID = true, .GID = true, .NLINK = true }, &stat)) != .SUCCESS) continue;
-            const lock_file = suffix.len != 0;
+            const lock_file = std.mem.endsWith(u8, suffix, "-lck");
             // Hard links count for the lock file: it has another name somewhere.
             const reason: Distrust = if (linux.S.ISLNK(stat.mode) or (lock_file and stat.nlink > 1))
                 if (lock_file) .{ .lock_link = shown_name } else .{ .database_link = shown_name }
@@ -638,7 +703,7 @@ fn ownerCommand(arena: std.mem.Allocator, owner: Owner, argv: []const [:0]const 
         std.fmt.allocPrint(arena, "runuser -u {s} -- {s}", .{ quoted(arena, owner.name), command })
     else if (hasProgram("setpriv"))
         std.fmt.allocPrint(arena, "setpriv --reuid={d} --regid={d} --clear-groups -- {s}", .{ owner.uid, owner.gid, command })
-    else if (argv.len > 1 and is(argv[1], "reset-admin"))
+    else if (argv.len > 1 and (is(argv[1], "reset-admin") or is(argv[1], "database")))
         std.fmt.allocPrint(arena, "podman run --rm --user {d}:{d} -v VOLUME:/data IMAGE {s}", .{ owner.uid, owner.gid, commandLine(arena, argv[1..]) })
     else
         std.fmt.allocPrint(arena, "podman exec --user {d}:{d} CONTAINER {s}", .{ owner.uid, owner.gid, command });
@@ -677,14 +742,15 @@ test "command lines" {
     var buffer: [256]u8 = undefined;
     try std.testing.expect(parse(&.{}, &buffer).command == .serve);
     try std.testing.expect(parse(&.{"check"}, &buffer).command == .check);
+    try std.testing.expect(parse(&.{ "database", "split" }, &buffer).command == .database_split);
     try std.testing.expect(parse(&.{"--help"}, &buffer).command == .help);
     try std.testing.expect(parse(&.{"--version"}, &buffer).command == .version);
     try std.testing.expectEqualStrings("a b.db", parse(&.{ "backup", "a b.db" }, &buffer).command.backup);
     try std.testing.expectEqualStrings("admin", parse(&.{ "reset-admin", "admin" }, &buffer).command.reset_admin);
     for ([_][]const [:0]const u8{
-        &.{"init"},               &.{""},            &.{ "check", "x" },             &.{"backup"},             &.{ "backup", "" },
-        &.{ "backup", "a", "b" }, &.{"reset-admin"}, &.{ "reset-admin", "--force" }, &.{ "backup", "--help" }, &.{ "--version", "check" },
-        &.{"serve"},
+        &.{"init"},               &.{""},            &.{ "check", "x" },             &.{"backup"},                     &.{ "backup", "" },
+        &.{ "backup", "a", "b" }, &.{"reset-admin"}, &.{ "reset-admin", "--force" }, &.{ "backup", "--help" },         &.{ "--version", "check" },
+        &.{"serve"},              &.{"database"},    &.{ "database", "join" },       &.{ "database", "split", "now" },
     }) |args| try std.testing.expect(parse(args, &buffer) == .invalid);
 }
 
