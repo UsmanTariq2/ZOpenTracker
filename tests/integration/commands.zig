@@ -762,12 +762,21 @@ test "commands: reset-admin never deletes a token that may be the only valid one
     var uncertain: usize = 0;
     var finished = false;
     for (1..20) |step| {
+        // Root opens the files by their bare names, from inside the folder, and
+        // strace compares the names as they are.
         const p = try h.spawn("strace", &.{
-            "strace", "-f",                                                       "-o",      "/dev/null",   "-P",    Site.database ++ "-lck", "-e", "trace=open,openat",
-            "-e",     h.fmt("inject=open,openat:error=EMFILE:when={d}", .{step}), h.tracker, "reset-admin", "admin",
+            "strace",  "-f",
+            "-o",      "/dev/null",
+            "-P",      Site.database ++ "-lck",
+            "-P",      "zopentracker.db-lck",
+            "-e",      "trace=open,openat",
+            "-e",      h.fmt("inject=open,openat:error=EMFILE:when={d}", .{step}),
+            h.tracker, "reset-admin",
+            "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
         finished = term.success();
+        try t.check(step > 1 or !finished, "strace injected no error: is the lock file opened by another name?", .{});
         if (finished or t.contains(p.log(), "not certain")) {
             // The file has the token that works now.
             const running = try site.with(try h.readFile(token_path)).start();
