@@ -214,9 +214,10 @@ That shows the code compiles; no run of the aarch64 binary is recorded here.
   scan, C ABI and header version checks), `example-embedded`,
   `example-host`, `integration`, `integration-tls`, `integration-http3`,
   `storage-fault` and `overload` (x86_64). It installs strace, iproute,
-  fuse-overlayfs and util-linux for the tests that need them. A container may
-  not allow user namespaces, mounts or FUSE. The tests for those then skip and
-  print the reason.
+  fuse-overlayfs and util-linux for the tests that need them. The
+  container does not allow mounts in a user namespace, so four `integration` tests
+  skip there and print the reason: the full disk, root and other users, the network
+  drive, and local networks. They run only on a system that allows it.
 - **linux-static**: Ubuntu, Mbed TLS: unit tests with and without TLS 1.2,
   `integration-tls`, and `webui-e2e` in the preinstalled Chrome
   (`ZOT_BROWSER`).
