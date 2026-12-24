@@ -22,8 +22,7 @@
       "certificate_chain_file": "tls/tracker-chain.pem",
       "private_key_file": "tls/tracker-key.pem",
       "minimum_version": "tls1_2",
-      "handshake_timeout_seconds": 5,
-      "max_concurrent_handshakes": 512
+      "handshake_timeout_seconds": 5
     }
   },
   "http3": {
