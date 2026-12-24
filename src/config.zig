@@ -662,7 +662,7 @@ fn plaintextTestConfig() Config {
 
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| {
-        log.err("Cannot read the configuration file {s}: {s}.", .{ path, @errorName(err) });
+        log.err("{s}", .{try startup_error.describeUnreadable(io, allocator, path, err)});
         return err;
     };
     defer allocator.free(bytes);

@@ -536,7 +536,7 @@ test "startup errors name the field, the file or the address" {
     const f = try Fixture.init(h, .dual_stack);
     const Case = struct { field: []const u8, value: []const u8, expected: []const u8 };
     for ([_]Case{
-        .{ .field = "udp.connection_secret_file", .value = "missing.secret", .expected = "missing.secret: FileNotFound" },
+        .{ .field = "udp.connection_secret_file", .value = "missing.secret", .expected = "missing.secret: it does not exist" },
         .{ .field = "admin.bind", .value = "::2", .expected = "admin.bind" },
         .{ .field = "admin.bnd", .value = "::1", .expected = "admin.bnd" },
         .{ .field = "network.mode", .value = "ipv4_only", .expected = "network.mode" },

@@ -432,8 +432,19 @@ fn explainDatabase(path: []const u8, err: anyerror) void {
     } });
 }
 
+/// The first start could not create `tracker-data`.
+pub fn explainFirstStart(io: std.Io, arena: std.mem.Allocator, err: anyerror) void {
+    const folder = @import("run_lock.zig").folderOf(io, arena, "tracker-data");
+    switch (err) {
+        error.InvalidDataDirectory => log.err("tracker-data must be a directory, but something else has that name in {s}. Rename or move it.", .{folder}),
+        error.FirstStartUnfinished => log.err("{s} already has a folder {s}. Either another first start is at work, or one was interrupted. If no tracker is starting, delete that folder and start again.", .{ folder, zt.bootstrap.staging }),
+        else => log.err("Cannot create the folder tracker-data in {s}: {s}.", .{ folder, reasonFor(err) }),
+    }
+}
+
 pub fn reasonFor(err: anyerror) []const u8 {
     return switch (err) {
+        error.FileNotFound => "it does not exist",
         error.AccessDenied, error.PermissionDenied, error.ReadOnly => "permission denied. Run this as the user that runs the tracker, and use a folder where that user may write",
         error.ReadOnlyFileSystem => "this file system is read-only",
         error.NoSpaceLeft, error.DiskQuota, error.MapFull => "there is no space left. Free some space or use another drive",

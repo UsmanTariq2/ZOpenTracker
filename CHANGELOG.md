@@ -138,6 +138,8 @@ For programs that use the API:
 - The terminal output is new. The start shows the announce URLs, who can reach the
   tracker, the admin console and, until you delete it, the file with the first admin
   token. A repeated warning appears once a minute with a count.
+- A start without the right to write, or without a settings file, names the folder or
+  file and says what to do.
 - The tracker needs less memory for each worker.
 - The tracker raises its own limit on open files as far as the system allows,
   and warns if `network.max_connections` does not fit. The embedded library

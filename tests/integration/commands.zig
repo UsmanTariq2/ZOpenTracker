@@ -876,3 +876,31 @@ test "commands: a second tracker with the same database does not start" {
     try t.expectContains(loser.log(), "A tracker is already running");
     try site.stop(winner);
 }
+
+/// Starts the tracker in `folder`, which it must refuse with these texts.
+fn refuseStart(h: *Harness, folder: []const u8, texts: []const []const u8) !void {
+    const p = try h.spawn("refused", &.{h.tracker}, .{ .cwd = folder });
+    const term = p.waitFor(20_000) orelse return t.fail("the tracker started", .{});
+    try t.check(!term.success(), "the tracker ended well", .{});
+    for (texts) |text| try t.expectContains(p.log(), text);
+}
+
+test "commands: a start without its folder or settings names them" {
+    const h = try Harness.create("no-folder");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const unfinished = try h.mkdir("unfinished");
+    _ = try h.mkdir("unfinished/.tracker-data.initializing");
+    try refuseStart(h, unfinished, &.{ unfinished, ".tracker-data.initializing", "delete that folder" });
+    const empty = try h.mkdir("empty");
+    const data = try h.mkdir("empty/tracker-data");
+    try refuseStart(h, empty, &.{"The folder tracker-data is empty"});
+    try h.writeFile(h.fmt("{s}/zopentracker.db", .{data}), "");
+    try refuseStart(h, empty, &.{"tracker-data/zopentracker.json does not exist"});
+    // Permissions stop neither root nor, in this way, Windows.
+    if (is_windows or (t.is_linux and std.os.linux.geteuid() == 0)) return;
+    const locked = try h.mkdir("locked");
+    try std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o500), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o700), .{}) catch {};
+    try refuseStart(h, locked, &.{ "Cannot create the folder tracker-data in", locked, "permission denied" });
+}

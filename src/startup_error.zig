@@ -16,6 +16,27 @@ const Goal = union(enum) {
     offset: u64,
 };
 
+/// The settings in `path` could not be read.
+pub fn describeUnreadable(io: std.Io, allocator: std.mem.Allocator, path: []const u8, err: anyerror) ![]const u8 {
+    const folder = std.fs.path.dirname(path) orelse ".";
+    return switch (err) {
+        error.FileNotFound => if (isEmpty(io, folder))
+            std.fmt.allocPrint(allocator, "The folder {s} is empty, so there are no settings. Delete it, and the next start creates a new one. If your data was in it, put that back from your backup instead.", .{folder})
+        else
+            std.fmt.allocPrint(allocator, "The settings file {s} does not exist. Put it back from your backup.", .{path}),
+        error.AccessDenied, error.PermissionDenied => std.fmt.allocPrint(allocator, "Cannot read the settings file {s}: permission denied. Start the tracker as the user that owns the file.", .{path}),
+        error.StreamTooLong => std.fmt.allocPrint(allocator, "The settings file {s} is larger than 1 MB, so it is something else.", .{path}),
+        else => std.fmt.allocPrint(allocator, "Cannot read the settings file {s}: {s}.", .{ path, @errorName(err) }),
+    };
+}
+
+fn isEmpty(io: std.Io, path: []const u8) bool {
+    var folder = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
+    defer folder.close(io);
+    var entries = folder.iterate();
+    return (entries.next(io) catch return false) == null;
+}
+
 /// `bytes` could not be parsed; the parser stopped at `offset`.
 pub fn describeParse(
     allocator: std.mem.Allocator,

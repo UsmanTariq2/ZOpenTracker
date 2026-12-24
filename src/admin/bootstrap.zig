@@ -658,7 +658,7 @@ const embedded_config =
     \\
 ;
 
-const staging = ".tracker-data.initializing";
+pub const staging = ".tracker-data.initializing";
 pub const config_path = "tracker-data/zopentracker.json";
 const local_config =
     \\{
@@ -718,7 +718,8 @@ pub fn ensureLocal(io: std.Io, allocator: std.mem.Allocator, lan: bool) !bool {
     if (comptime @import("builtin").os.tag == .windows) {
         try createPrivateWindowsDirectory();
     } else {
-        try cwd.createDir(io, staging, .fromMode(0o700));
+        cwd.createDir(io, staging, .fromMode(0o700)) catch |err|
+            return if (err == error.PathAlreadyExists) error.FirstStartUnfinished else err;
     }
     // Only the process that created this directory can populate or clean it.
     errdefer cwd.deleteTree(io, staging) catch {};
@@ -754,6 +755,7 @@ fn createPrivateWindowsDirectory() !void {
         extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) i32;
         extern "kernel32" fn LocalFree(?*anyopaque) callconv(.winapi) ?*anyopaque;
         extern "kernel32" fn CreateDirectoryW([*:0]const u16, *const Attributes) callconv(.winapi) i32;
+        extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     };
     // Protected DACL. Only the owner and SYSTEM inherit access to the files.
     const sddl = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
@@ -762,5 +764,11 @@ fn createPrivateWindowsDirectory() !void {
         return error.CannotProtectDataDirectory;
     defer _ = win.LocalFree(attrs.descriptor);
     if (win.CreateDirectoryW(std.unicode.utf8ToUtf16LeStringLiteral(staging), &attrs) == 0)
-        return error.CannotCreateDataDirectory;
+        return switch (win.GetLastError()) {
+            5 => error.AccessDenied,
+            19 => error.ReadOnlyFileSystem,
+            112 => error.NoSpaceLeft,
+            183 => error.FirstStartUnfinished,
+            else => error.CannotCreateDataDirectory,
+        };
 }
