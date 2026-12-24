@@ -1,15 +1,5 @@
-# Legacy policy import fixtures
+# Policy files of an early version
 
-These files exist only as input examples for the explicit, read-only migration
-validator:
-
-```text
-zopentracker import-v1 \
-  --credentials examples/import-v1/credentials.json \
-  --torrents examples/import-v1/torrents.json \
-  --dry-run
-```
-
-They are not ZOpenTracker runtime configuration. ZOpenTracker 0.2 uses store-backed
-management state and does not load policy or credential JSON files while
-serving.
+These two files show how a version before the database kept passkeys and torrents.
+They are only here as a record: ZOpenTracker does not read them, no test uses them, and
+the command that once checked them is gone.
