@@ -8,7 +8,7 @@ first ones. This page describes what the workflows do.
 | Workflow | Trigger | Purpose | Wall time (estimate) |
 | --- | --- | --- | --- |
 | [`ci.yml`](../.github/workflows/ci.yml) | Pull requests, pushes to `main`, manual | Lint, native tests on Linux and Windows, cross builds of the release matrix | ~15 min |
-| [`nightly.yml`](../.github/workflows/nightly.yml) | 03:17 UTC daily, manual | Windows on Arm, QEMU unit tests, macOS compile canary, kernel 7.3 VM, Transmission interop, benchmarks | ~45 min |
+| [`nightly.yml`](../.github/workflows/nightly.yml) | Manual, once before each release | "Before a release": Windows on Arm, riscv64 unit tests under QEMU, macOS compile canary, kernel 7.3 VM, Transmission interop, benchmarks | ~45 min |
 | [`release.yml`](../.github/workflows/release.yml) | Tag `vX.Y.Z` or `vX.Y.Z-rc.N` | Verify the tag, build and package every artifact, checksums, provenance, GitHub release | ~25 min |
 
 [Releasing](releasing.md) covers versioning and the release procedure.
@@ -56,7 +56,7 @@ the user-facing summary.
 | glibc (native Linux `standard`) | 2.38 | Highest symbol version the binary imports; in practice any distribution with OpenSSL 4. On Fedora arm64 Zig does not find the system glibc and links as for 2.31, so build.zig lets system OpenSSL's newer glibc symbols resolve at run time |
 | Mbed TLS | 4.3.0, vendored | Static builds; classical key exchange only |
 | Windows | Windows 11 24H2 / Server 2025 | x86_64 and aarch64 (`windows-2025`, `windows-11-arm` runners) |
-| macOS | Not supported | Compile-only canary in nightly |
+| macOS | Not supported | Compile-only canary before a release |
 | FreeBSD | Not supported | Does not build: libmdbx needs BSD types Zig's FreeBSD libc headers hide |
 | 32-bit targets (x86, x32, armv7, x86 Windows, any other) | Not supported | Only 64-bit targets: x86_64, aarch64, riscv64. See "32-bit targets" below |
 | WebUI toolchain | Bun 1.5.0, Node 26.15.1 | Only to rebuild `src/admin/app.bundle` |
@@ -92,7 +92,7 @@ How CI deals with the gaps:
   should run on the hosted runners' 7.0 kernels; only tests that
   specifically exercise io_uring features probe for them at run time and
   skip with a notice when they are absent (`platform-report.sh` reports the
-  kernel and io_uring state in the summary). The nightly `kernel-vm` job covers the target kernel: it runs
+  kernel and io_uring state in the summary). The `kernel-vm` job of `nightly.yml` covers the target kernel: it runs
   the unit and integration tests in a KVM guest that boots a pinned
   Linux >= 7.3 kernel with the runner's userland
   through virtme-ng. It is enabled by setting two repository variables:
@@ -107,7 +107,7 @@ How CI deals with the gaps:
 ## Variants
 
 [`build-variant.sh`](../.github/scripts/build-variant.sh) is the single
-definition of the variant flags; CI, nightly, release and local builds
+definition of the variant flags; `ci.yml`, `nightly.yml`, release and local builds
 all call it.
 
 | Variant | Flags | Artifact |
@@ -147,11 +147,11 @@ report only.
 | Target | `standard` | `minimal` | `embedded` | Where | Reason |
 | --- | --- | --- | --- | --- | --- |
 | x86_64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault, overload (Fedora 45, OpenSSL 4) | Build (musl), plus Mbed TLS unit tests, TLS and WebUI e2e on Ubuntu | Build (gnu) | PR | Primary platform |
-| aarch64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault (Fedora 45 on `ubuntu-26.04-arm`) | Build (musl); QEMU unit tests nightly | Build (gnu) | PR | Primary platform, native runner available |
-| riscv64 Linux | Build (musl, Mbed TLS) | Build (musl) | Build (gnu) | PR; QEMU unit tests nightly | No hosted runner; libmdbx supports riscv64 (`vendor/libmdbx-0.14.4/mdbx.h` detects it) |
+| aarch64 Linux | Run: check, integration, TLS, HTTP/3, storage-fault (Fedora 45 on `ubuntu-26.04-arm`) | Build (musl) | Build (gnu) | PR | Primary platform, native runner available |
+| riscv64 Linux | Build (musl, Mbed TLS) | Build (musl) | Build (gnu) | PR; QEMU unit tests before a release | No hosted runner; libmdbx supports riscv64 (`vendor/libmdbx-0.14.4/mdbx.h` detects it) |
 | x86_64 Windows | Run: check, unit tests, integration, TLS, storage-fault (`windows-2025`); build | Build | Build | PR | Supported platform |
-| aarch64 Windows | Build in PR; run nightly (`windows-11-arm`) | Build | Build | PR + nightly | Supported; arm runner kept out of PR CI for queue time |
-| aarch64 / x86_64 macOS | Build | Build | Build | Nightly | Not supported; cheap canary for POSIX portability |
+| aarch64 Windows | Build in PR; run before a release (`windows-11-arm`) | Build | Build | PR + before a release | Supported; arm runner kept out of PR CI for queue time |
+| aarch64 / x86_64 macOS | Build | Build | Build | Before a release | Not supported; cheap canary for POSIX portability |
 | Any 32-bit target (x86, x32, armv7, x86 Windows) | n/a | n/a | n/a | | Not supported, see below |
 | riscv64 Windows | n/a | n/a | n/a | | Windows has no riscv64 port |
 | FreeBSD | n/a | n/a | n/a | | Does not build, see below |
@@ -160,7 +160,7 @@ Why PR CI stops there: each extra job costs runner minutes and queue
 time on every push. The PR matrix covers every artifact the release
 publishes (so a release cannot fail on a target PR CI never built) and
 runs tests on each architecture that has a free native runner. The
-nightly workflow adds coverage that is slow (QEMU, the VM, Windows on Arm
+workflow before a release adds coverage that is slow (QEMU, the VM, Windows on Arm
 queue times), noisy (benchmarks) or for unsupported platforms.
 
 ### 32-bit targets
@@ -213,7 +213,10 @@ That shows the code compiles; no run of the aarch64 binary is recorded here.
   `check` (format, unit tests, every artifact, embedded asset
   scan, C ABI and header version checks), `example-embedded`,
   `example-host`, `integration`, `integration-tls`, `integration-http3`,
-  `storage-fault` and `overload` (x86_64).
+  `storage-fault` and `overload` (x86_64). It installs strace, iproute,
+  fuse-overlayfs and util-linux for the tests that need them. A container may
+  not allow user namespaces, mounts or FUSE. The tests for those then skip and
+  print the reason.
 - **linux-static**: Ubuntu, Mbed TLS: unit tests with and without TLS 1.2,
   `integration-tls`, and `webui-e2e` in the preinstalled Chrome
   (`ZOT_BROWSER`).
@@ -227,12 +230,22 @@ That shows the code compiles; no run of the aarch64 binary is recorded here.
 
 ### `nightly.yml`
 
+On GitHub its name is "Before a release". It has no schedule: start it by hand
+on the release branch, once before each release, as
+[Releasing](releasing.md#release-procedure) says. The file keeps its old name
+because GitHub knows a workflow by its file.
+
 `windows-arm64` (native tests), `qemu-user` (`zig build test -fqemu` for
-riscv64 and aarch64 musl; QEMU user mode does not emulate io_uring, so
-those tests must skip), `macos-cross`, `kernel-vm`,
+riscv64 musl), `macos-cross`, `kernel-vm`,
 `interop` (`interop-transmission` with Fedora's transmission-daemon) and
 `bench` (the in-process `bench-*` steps, printed to the summary; hosted
 runners are too noisy to gate on).
+
+QEMU's user mode does not emulate two things, so their tests skip there:
+io_uring, and the robust locks that libmdbx needs (the system call
+`get_robust_list`). The second means that **no test that opens a database runs
+on riscv64**. aarch64 needs no emulation, because `ci.yml` tests it on real
+hardware.
 
 ### `release.yml`
 
@@ -251,8 +264,8 @@ In the first CI runs, from 2026-12-15:
 This is a record of those runs, not the current state. See the
 [Actions page](https://github.com/UsmanTariq2/ZOpenTracker/actions) for that.
 
-No result is recorded here for the nightly or release workflows. That includes
-the QEMU tests for riscv64 and aarch64, the Windows ARM64 tests, the macOS
+No result is recorded here for `nightly.yml` or `release.yml`. That includes
+the QEMU tests for riscv64, the Windows ARM64 tests, the macOS
 builds, the `kernel-vm` job and `interop-transmission`.
 
 [Testing](testing.md#what-has-and-has-not-been-run) lists what did run.

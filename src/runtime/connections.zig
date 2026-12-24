@@ -665,6 +665,9 @@ const Fixture = struct {
     owner: Listener = undefined,
     clients: [Listener.leaving_limit]std.Io.net.Stream = undefined,
     connected: usize = 0,
+    /// For the listener, whose clock stands still: a slow computer makes no
+    /// connection older than the test says.
+    stopped_clock: std.Io.VTable,
 
     fn init(self: *Fixture, options: Options) !void {
         const server = try listener.listenTcp(io, .{ .ip6 = .loopback(0) }, true, 16);
@@ -672,8 +675,14 @@ const Fixture = struct {
             .server = server,
             .port = try listener.boundPort(server.raw()),
             .poll = try .init(io),
+            .stopped_clock = io.vtable.*,
         };
-        self.owner = try .init(io, std.testing.allocator, .tracker, &self.server, &self.poll, &self.stop_at, &self.counters, options);
+        self.stopped_clock.now = struct {
+            fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                return .fromNanoseconds(std.time.ns_per_hour);
+            }
+        }.now;
+        self.owner = try .init(.{ .userdata = io.userdata, .vtable = &self.stopped_clock }, std.testing.allocator, .tracker, &self.server, &self.poll, &self.stop_at, &self.counters, options);
     }
 
     fn deinit(self: *Fixture) void {

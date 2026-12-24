@@ -51,9 +51,13 @@ pub fn lastWasAddressSpace() bool {
     };
 }
 
+/// Valid until the next call in this thread.
 pub fn lastErrorText() []const u8 {
-    return std.mem.span(c.mdbx_strerror(last_code));
+    const text = std.mem.span(c.mdbx_strerror(last_code));
+    return std.fmt.bufPrint(&text_buffer, "{s} (error {d})", .{ text, last_code }) catch text;
 }
+
+threadlocal var text_buffer: [256]u8 = undefined;
 
 fn val(bytes: []const u8) c.MDBX_val {
     return .{ .iov_base = @ptrCast(@constCast(bytes.ptr)), .iov_len = bytes.len };
@@ -157,8 +161,33 @@ pub const Env = struct {
         return .{ .handle = env };
     }
 
-    fn checkOpen(rc: c_int) Error!void {
-        check(rc) catch |err| return if (isHeld(builtin.os.tag, rc)) error.Busy else err;
+    const OpenError = Error || if (builtin.is_test) error{SkipZigTest} else error{};
+
+    fn checkOpen(rc: c_int) OpenError!void {
+        check(rc) catch |err| {
+            if (isHeld(builtin.os.tag, rc)) return error.Busy;
+            if (builtin.is_test and rc == no_system_call and emulatorLacksLocks()) {
+                std.debug.print("skipping: this emulator has no robust locks, which libmdbx needs\n", .{});
+                return error.SkipZigTest;
+            }
+            // A test shows only the name of the error, which says little here.
+            if (builtin.is_test and err == error.StorageFailure)
+                std.debug.print("mdbx_env_open: {s}\n", .{lastErrorText()});
+            return err;
+        };
+    }
+
+    const no_system_call = if (builtin.os.tag == .linux) @backingInt(std.os.linux.E.NOSYS) else -1;
+
+    /// The user mode of QEMU does not have the system call that musl asks
+    /// before it makes a lock that survives the death of its owner. Every real
+    /// kernel has it, so there a failed open stays an error.
+    fn emulatorLacksLocks() bool {
+        if (comptime !(builtin.os.tag == .linux and builtin.abi.isMusl() and @import("features").foreign)) return false;
+        const linux = std.os.linux;
+        var head: usize = undefined;
+        var length: usize = undefined;
+        return linux.errno(linux.syscall3(.get_robust_list, 0, @intFromPtr(&head), @intFromPtr(&length))) == .NOSYS;
     }
 
     /// Another process has the file open in a way that keeps this one out. On

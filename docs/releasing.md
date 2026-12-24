@@ -166,7 +166,10 @@ Releases are cut from `main`. Example: releasing 0.3.0.
      larger than planned (for example a break in what was meant to be a
      patch), raise it now, and keep `include/zopentracker.h`
      `ZT_VERSION_*` equal to it. `zig build check` fails otherwise.
-   - Merge when CI is green. The latest nightly should be green too.
+   - On the Actions page, start **CI** and **Before a release** by hand
+     (**Run workflow**) on the release branch, and correct what fails. Tag only
+     when both are green for the commit that is released.
+   - Merge when CI is green.
 2. **Tag** the merge commit on main, signed:
 
    ```sh

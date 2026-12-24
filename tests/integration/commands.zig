@@ -65,6 +65,12 @@ const Site = struct {
         return p;
     }
 
+    /// `Process.stop` would end it at once on Windows, and what it had not yet
+    /// saved would be missing.
+    fn stop(s: Site, p: *t.Process) !void {
+        return t.stopGraceful(s.api, p);
+    }
+
     /// How many of user-0, user-1, ... exist. A gap would mean that a backup
     /// has a later change but not an earlier one.
     fn users(s: Site) !usize {
@@ -152,7 +158,7 @@ test "commands: a database of 0.3.2 is converted at the start, and is still ther
     try t.expectContains(try site.api.get("audit"), "\"operation\":\"database.upgrade\"");
     // 0.3.2 found a difference here: bob's download ended with `stopped`.
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
-    second.stop(10_000);
+    try site.stop(second);
 
     // An old file in the way is never replaced.
     try h.writeFile(h.path(Site.database), old);
@@ -205,7 +211,7 @@ test "commands: database split, and everything works with all of its files" {
     try announce(site, passkeys[69], 2, 0, 1000);
     try announce(site, passkeys[69], 0, 300, 1000);
     try expect(try command(h, &.{ "database", "split" }), 1, &.{ "The tracker is running", "Nothing was changed" });
-    running.stop(10_000);
+    try site.stop(running);
     try t.check(!h.exists(h.fmt("{s}.p00", .{database})), "a refused split made files", .{});
     const old = try h.readFile(database);
 
@@ -218,17 +224,19 @@ test "commands: database split, and everything works with all of its files" {
     }
 
     // Killed at any time, it leaves a site that starts. The delays grow until
-    // one split ends in time.
+    // one split ends in time, in larger steps where a split takes long.
     var kills: usize = 0;
-    while (kills < 400) : (kills += 1) {
+    var delay: i64 = 0;
+    while (delay < 60_000) : (delay += @max(15, @divTrunc(delay, 10))) {
         const p = try h.spawn("split", &.{ h.tracker, "database", "split" }, .{ .cwd = h.root });
-        if (p.waitFor(@intCast(kills * 15))) |term| {
+        if (p.waitFor(delay)) |term| {
             // The one before may have been killed after its last step.
             try t.check(term.success() or (kills > 0 and t.contains(p.log(), "is split already")), "split: {s}", .{p.log()});
             break;
         }
         p.forceKill();
         if (kills % 8 == 0) try expect(try command(h, &.{"check"}), 0, &.{"The tracker can start"});
+        kills += 1;
     }
     try t.check(kills > 0, "nothing was interrupted", .{});
     try t.check(std.mem.eql(u8, old, try h.readFile(h.fmt("{s}.unsplit", .{database}))), "the split changed the old database", .{});
@@ -251,13 +259,13 @@ test "commands: database split, and everything works with all of its files" {
     try h.writeFile(h.path("other.db.p05"), "keep");
     try expect(try command(h, &.{ "backup", "other.db" }), 1, &.{"other.db.p already exist"});
     try t.check(!h.exists(h.path("other.db")) and std.mem.eql(u8, "keep", try h.readFile(h.path("other.db.p05"))), "a refused backup changed files", .{});
-    running.stop(10_000);
+    try site.stop(running);
     running = try site.start();
     try t.expectContains(try site.api.get("accounting/users/user-69"), "\"raw_uploaded\":500");
     try t.expectContains(try site.api.get("accounting/users/user-69"), "\"credited_uploaded\":507");
     try t.expectContains(try site.api.get("accounting/users/user-1"), "\"snatches\":1");
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
-    running.stop(10_000);
+    try site.stop(running);
 
     // Without one of the files nothing starts, and nothing is created.
     const one = h.fmt("{s}.p05", .{database});
@@ -280,7 +288,7 @@ test "commands: database split, and everything works with all of its files" {
     try expect(try command(h, &.{"check"}), 0, &.{ "zopentracker.db.p64: not a part of the database", "The tracker can start" });
     var warned = try site.start();
     try t.expectContains(warned.log(), "zopentracker.db.p64: not a part of the database");
-    warned.stop(10_000);
+    try site.stop(warned);
     try h.deleteFile(extra);
     const whole = try h.readFile(database);
     try h.copyFile(h.fmt("{s}.unsplit", .{database}), database);
@@ -290,7 +298,7 @@ test "commands: database split, and everything works with all of its files" {
     // The administrator is in the main file.
     try expect(try command(h, &.{ "reset-admin", "admin" }), 0, &.{"has a new token"});
     const fresh = site.with(try h.readFile(h.path(Site.token_file)));
-    (try fresh.start()).stop(10_000);
+    try fresh.stop(try fresh.start());
 
     // The whole backup, put in place.
     for (0..65) |i| {
@@ -300,7 +308,7 @@ test "commands: database split, and everything works with all of its files" {
     try expect(try command(h, &.{"check"}), 0, &.{"in 65 files"});
     running = try site.start();
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
-    running.stop(10_000);
+    try site.stop(running);
 }
 
 test "commands: help, version and wrong command lines" {
@@ -327,7 +335,7 @@ test "commands: check finds problems, changes nothing and needs no port" {
     var site = try Site.init(h);
     const running = try site.start();
     try expect(try command(h, &.{"check"}), 0, &.{ "Settings       good", "Database       good", "Accounting key good", "The tracker can start" });
-    running.stop(10_000);
+    try site.stop(running);
 
     const config_before = try h.readFile(h.path(Site.config_file));
     const database_before = try h.readFile(h.path(Site.database));
@@ -406,7 +414,7 @@ test "commands: a backup under load is consistent, and a restored one starts" {
         try expect(try command(h, &.{ "backup", "locked/new.db" }), 1, &.{ "Cannot write the backup", "permission denied" });
         try t.check(try entries(h, locked) == 0, "a failed backup left files", .{});
     }
-    running.stop(10_000);
+    try site.stop(running);
 
     // Restore the last copy beside the old lock file and start.
     try h.deleteFile(h.path(Site.database));
@@ -416,7 +424,7 @@ test "commands: a backup under load is consistent, and a restored one starts" {
     const users = try site.users();
     try t.check(users >= before and users <= created, "the copy has {d} users; {d} existed before it and {d} after", .{ users, before, created });
     _ = try site.api.post("users", .{ .name = "after-restore" }, null);
-    restored.stop(10_000);
+    try site.stop(restored);
 }
 
 test "commands: reset-admin needs a stopped tracker and changes one administrator" {
@@ -460,7 +468,7 @@ test "commands: reset-admin needs a stopped tracker and changes one administrato
     const audit = try site.api.get("audit");
     try t.expectContains(audit, "\"operation\":\"admin.reset\"");
     try t.expectNotContains(audit, token);
-    running.stop(10_000);
+    try site.stop(running);
     try t.expectNotContains(running.log(), token);
 
     if (t.is_linux and std.os.linux.geteuid() != 0) {
@@ -472,7 +480,7 @@ test "commands: reset-admin needs a stopped tracker and changes one administrato
     }
     running = try site.start();
     _ = try fresh.get("health");
-    running.stop(10_000);
+    try site.stop(running);
 }
 
 // Needs a file system of its own, so Linux user namespaces.
@@ -484,11 +492,11 @@ test "commands: a full disk stops backup and reset-admin without damage" {
     _ = try h.requireTool("unshare");
     const site = try Site.init(h);
     const running = try site.start();
-    running.stop(10_000);
+    try site.stop(running);
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount" };
     _ = try h.mkdir("small");
     const probe = try h.run(&(isolated ++ [_][]const u8{ "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", h.path("small") }), 10_000);
-    if (!probe.ok()) return error.SkipZigTest;
+    if (!probe.ok()) return Harness.skip("no mounts in a user namespace", probe.output);
 
     // The disk is full except for $2 bytes.
     try h.writeFile(h.path("backup.sh"),
@@ -557,9 +565,9 @@ test "commands: root leaves the data of another user alone" {
     for ([_][]const u8{ "unshare", "runuser", "setpriv" }) |tool| _ = try h.requireTool(tool);
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--map-auto", "--mount" };
     const probe = try h.run(&(isolated ++ [_][]const u8{ "sh", "-c", "runuser -u daemon -- true && setpriv --reuid=12345 --regid=12345 --clear-groups -- true" }), 10_000);
-    if (!probe.ok()) return error.SkipZigTest;
+    if (!probe.ok()) return Harness.skip("no user namespace with a range of users", probe.output);
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
 
     // A tmpfs of its own for each run, so nothing with foreign owners is left.
     try h.writeFile(h.path("root.sh"),
@@ -711,7 +719,7 @@ test "commands: a backup to a network drive" {
     errdefer h.dumpLogs();
     for ([_][]const u8{ "unshare", "fuse-overlayfs" }) |tool| _ = try h.requireTool(tool);
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
     _ = try h.mkdir("drive");
     try h.writeFile(h.path("drive.sh"),
         \\mount -t tmpfs -o mode=755 tmpfs drive && mkdir drive/lower drive/upper drive/work drive/mount || exit 90
@@ -725,7 +733,7 @@ test "commands: a backup to a network drive" {
     );
     const p = try h.spawn("drive", &.{ "unshare", "--user", "--map-root-user", "--mount", "sh", "drive.sh", h.tracker }, .{ .cwd = h.root });
     const term = p.waitFor(60_000) orelse return t.fail("drive.sh did not end", .{});
-    if (term == .exited and term.exited == 90) return error.SkipZigTest;
+    if (term == .exited and term.exited == 90) return Harness.skip("no FUSE mount in a user namespace", p.log());
     try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 0, &.{ "complete and was checked", "files: new.db\n", "split.db.p00 to .p63", "cannot be used on a network drive" });
 }
 
@@ -736,7 +744,8 @@ test "commands: a tracker in another PID namespace counts as running" {
     errdefer h.dumpLogs();
     _ = try h.requireTool("unshare");
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child" };
-    if (!(try h.run(&(isolated ++ [_][]const u8{"true"}), 10_000)).ok()) return error.SkipZigTest;
+    const probe = try h.run(&(isolated ++ [_][]const u8{"true"}), 10_000);
+    if (!probe.ok()) return Harness.skip("no PID namespace in a user namespace", probe.output);
     const site = try Site.init(h);
     const running = try h.spawn("tracker", &(isolated ++ [_][]const u8{h.tracker}), .{ .cwd = h.root });
     try h.waitHealthy(running, site.api);
@@ -757,25 +766,34 @@ test "commands: reset-admin never deletes a token that may be the only valid one
     errdefer h.dumpLogs();
     _ = try h.requireTool("strace");
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
     const token_path = h.path(Site.token_file);
     var uncertain: usize = 0;
     var finished = false;
     for (1..20) |step| {
+        // Root opens the files by their bare names, from inside the folder, and
+        // strace compares the names as they are. Not every processor has `open`.
         const p = try h.spawn("strace", &.{
-            "strace", "-f",                                                       "-o",      "/dev/null",   "-P",    Site.database ++ "-lck", "-e", "trace=open,openat",
-            "-e",     h.fmt("inject=open,openat:error=EMFILE:when={d}", .{step}), h.tracker, "reset-admin", "admin",
+            "strace",  "-f",
+            "-o",      "/dev/null",
+            "-P",      Site.database ++ "-lck",
+            "-P",      "zopentracker.db-lck",
+            "-e",      "trace=?open,openat",
+            "-e",      h.fmt("inject=?open,openat:error=EMFILE:when={d}", .{step}),
+            h.tracker, "reset-admin",
+            "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
         finished = term.success();
+        try t.check(step > 1 or !finished, "strace injected no error: is the lock file opened by another name?", .{});
         if (finished or t.contains(p.log(), "not certain")) {
             // The file has the token that works now.
-            const running = try site.with(try h.readFile(token_path)).start();
-            running.stop(10_000);
+            const changed = site.with(try h.readFile(token_path));
+            try changed.stop(try changed.start());
             try h.deleteFile(token_path);
             if (!finished) uncertain += 1;
         } else {
-            if (step == 1 and t.contains(p.log(), "ptrace")) return error.SkipZigTest;
+            if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
             try t.expectContains(p.log(), "Cannot use the database");
             try t.check(!h.exists(token_path), "a failed reset left a token", .{});
         }
@@ -792,7 +810,7 @@ test "commands: a failed write while the database opens is an error, not a crash
     errdefer h.dumpLogs();
     _ = try h.requireTool("strace");
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
     const original = try h.readFile(h.path(Site.database));
     const calls = "pwrite64,pwritev,fdatasync,fsync,ftruncate";
     var failures: usize = 0;
@@ -804,7 +822,7 @@ test "commands: a failed write while the database opens is an error, not a crash
             "-e",     h.fmt("inject=" ++ calls ++ ":error=EIO:when={d}", .{step}), h.tracker, "reset-admin", "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
-        if (step == 1 and t.contains(p.log(), "ptrace")) return error.SkipZigTest;
+        if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
         try t.check(term == .exited and term.exited <= 1, "write {d}: {f}", .{ step, term });
         if (term.success()) break;
         failures += 1;
