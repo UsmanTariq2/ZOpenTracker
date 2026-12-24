@@ -42,6 +42,14 @@ const ssl_options: u64 = (1 << 14) | // SSL_OP_NO_TICKET
     (1 << 22) | // SSL_OP_SERVER_PREFERENCE (CIPHER_SERVER_PREFERENCE)
     (1 << 30); // SSL_OP_NO_RENEGOTIATION
 
+/// Results besides success and failure: the call has to be repeated once the
+/// connection can be read or written. The receive and send callbacks return
+/// `ZOT_TLS_WANT_READ` when they would block, whichever of the two they are.
+pub const ZOT_TLS_WANT_READ = -2;
+pub const ZOT_TLS_WANT_WRITE = -3;
+/// What `zot_tls_handshake` returns if memory ran out.
+pub const zot_tls_no_memory = -4;
+
 pub const zot_tls_recv_fn = ?*const fn (?*anyopaque, [*c]u8, usize) callconv(.c) isize;
 pub const zot_tls_send_fn = ?*const fn (?*anyopaque, [*c]const u8, usize) callconv(.c) isize;
 
@@ -76,9 +84,6 @@ fn setOpenSslError(buffer: [*c]u8, length: usize, fallback: []const u8) void {
     c.ERR_clear_error();
 }
 
-/// What `zot_tls_handshake` returns if memory ran out.
-pub const zot_tls_no_memory: c_int = -2;
-
 /// The first error is the cause; those after it only pass it on.
 fn outOfMemory() bool {
     const reason = c.ERR_reason_error_string(c.ERR_peek_error()) orelse return false;
@@ -98,6 +103,8 @@ pub fn configureContext(context: *c.SSL_CTX, minimum_version: c_int, quic: bool)
             return false;
     }
     _ = c.SSL_CTX_set_options(context, ssl_options);
+    // Waiting connections keep no record buffers.
+    if (!quic) _ = c.SSL_CTX_ctrl(context, c.SSL_CTRL_MODE, c.SSL_MODE_RELEASE_BUFFERS, null);
     if (c.SSL_CTX_set_num_tickets(context, 0) != 1 or
         c.SSL_CTX_set_max_early_data(context, 0) != 1 or
         c.SSL_CTX_set_ciphersuites(context, tls13_suites) != 1 or
@@ -144,6 +151,7 @@ fn bioWrite(bio: ?*c.BIO, data: [*c]const u8, length: usize, written: [*c]usize)
     c.BIO_clear_flags(bio, c.BIO_FLAGS_RWS | c.BIO_FLAGS_SHOULD_RETRY);
     const session: *zot_tls_session = @ptrCast(@alignCast(c.BIO_get_data(bio) orelse return 0));
     const result = session.send(session.io_context, data, length);
+    if (result == ZOT_TLS_WANT_READ) c.BIO_set_flags(bio, c.BIO_FLAGS_WRITE | c.BIO_FLAGS_SHOULD_RETRY);
     if (result < 0 or @as(usize, @intCast(result)) > length) return 0;
     written.* = @intCast(result);
     return 1;
@@ -152,9 +160,8 @@ fn bioWrite(bio: ?*c.BIO, data: [*c]const u8, length: usize, written: [*c]usize)
 fn bioRead(bio: ?*c.BIO, data: [*c]u8, length: usize, read_bytes: [*c]usize) callconv(.c) c_int {
     c.BIO_clear_flags(bio, c.BIO_FLAGS_RWS | c.BIO_FLAGS_SHOULD_RETRY);
     const session: *zot_tls_session = @ptrCast(@alignCast(c.BIO_get_data(bio) orelse return 0));
-    // Blocking sockets with timeouts on the Zig side: EOF (0), errors and
-    // timeouts (<0) are all terminal, never retryable.
     const result = session.receive(session.io_context, data, length);
+    if (result == ZOT_TLS_WANT_READ) c.BIO_set_flags(bio, c.BIO_FLAGS_READ | c.BIO_FLAGS_SHOULD_RETRY);
     if (result <= 0 or @as(usize, @intCast(result)) > length) return 0;
     read_bytes.* = @intCast(result);
     return 1;
@@ -279,10 +286,20 @@ pub fn zot_tls_session_destroy(session: ?*zot_tls_session) void {
     allocator.destroy(value);
 }
 
+/// What an unfinished call waits for; null when it failed.
+fn wants(session: *zot_tls_session) ?c_int {
+    return switch (c.SSL_get_error(session.ssl, 0)) {
+        c.SSL_ERROR_WANT_READ => ZOT_TLS_WANT_READ,
+        c.SSL_ERROR_WANT_WRITE => ZOT_TLS_WANT_WRITE,
+        else => null,
+    };
+}
+
 pub fn zot_tls_handshake(session: ?*zot_tls_session, error_buffer: [*c]u8, error_buffer_length: usize) c_int {
     const value = session orelse return -1;
     c.ERR_clear_error();
     if (c.SSL_accept(value.ssl) != 1) {
+        if (wants(value)) |want| return want;
         const no_memory = outOfMemory();
         setOpenSslError(error_buffer, error_buffer_length, "TLS handshake failed");
         return if (no_memory) zot_tls_no_memory else -1;
@@ -305,6 +322,7 @@ pub fn zot_tls_read(
         setMessage(error_buffer, error_buffer_length, "");
         return @intCast(amount);
     }
+    if (wants(value)) |want| return want;
     if (c.SSL_get_error(value.ssl, 0) == c.SSL_ERROR_ZERO_RETURN) {
         setMessage(error_buffer, error_buffer_length, "");
         return 0;
@@ -324,6 +342,7 @@ pub fn zot_tls_write(
     c.ERR_clear_error();
     var written: usize = 0;
     if (c.SSL_write_ex(value.ssl, buffer, length, &written) != 1) {
+        if (wants(value)) |want| return want;
         setOpenSslError(error_buffer, error_buffer_length, "TLS write failed");
         return -1;
     }

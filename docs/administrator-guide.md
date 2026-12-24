@@ -83,26 +83,70 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 | `tracker_tcp_port` | `6969` | HTTPS or explicit HTTP tracker port |
 | `tracker_udp_port` | `6969` | BEP 15 UDP tracker port |
 | `tcp_backlog` | `4096` | Kernel TCP listen backlog |
-| `tcp_workers` | `0` | `0` selects `min(CPUs, 8, max_connections)` |
+| `tcp_workers` | `0` | `0` chooses by the usable CPUs: see [large machines](#large-machines) |
 | `max_connections` | `50000` | Bounded simultaneous tracker TCP connections |
 | `header_timeout_seconds` | `10` | Complete-request-header deadline |
 | `write_timeout_seconds` | `10` | Response write deadline |
 | `shutdown_grace_seconds` | `20` | Maximum graceful drain interval |
 
-Each connection occupies a worker while its request arrives. With rate limits
-on, one network (IPv4 `/24` or IPv6 `/48`) may occupy a quarter of the workers,
-at least one, and have 64 connections open (or `rate_limits.burst`, if that is
-more); its other connections wait or are closed. This keeps one network from
-blocking the others, not several networks together. Loopback, private,
-link-local and unique local addresses and `100.64.0.0/10` have no such limits,
-because a proxy, a container network or a router there can stand for all
-clients. A proxy or NAT with a public address counts as one network. A
-connection that has not sent its request or finished its handshake after two
-seconds is closed if another one could use its worker. At most 768 connections
-are accepted at a time; more wait in the system's backlog. Remote management
-shares its workers in the same way.
+A connection occupies a worker only while there is something to do for it.
+Clients that are slow to send a request, to finish a TLS handshake or to take
+their answer wait beside the workers, up to `max_connections`. Each has a fixed
+time for that, however steadily single bytes arrive.
 
-Explicit TCP worker counts may be 1–64 and cannot exceed connection capacity.
+There are no limits per network while there is room. When all places are taken, a
+new connection gets the place of another one that waits:
+
+1. of one that has sent nothing for a tenth of a second, or else
+2. of the oldest one of the network with the most connections. A network is an
+   IPv4 `/24` or an IPv6 `/48`. Loopback, private, link-local and unique local
+   addresses and `100.64.0.0/10` count one by one. IPv4 clients behind NAT64
+   or SIIT (`64:ff9b::/96` and `64:ff9b:1::/48`) count by their IPv4 address,
+   here and in the rate limits. A translator with a prefix of its own is not
+   recognized: all its clients share a network.
+
+If no network has more than the one of the new connection, each keeps its
+place for three seconds, or one second for a TLS handshake. Until then the new
+connection is closed. So one network, or a few, cannot keep others out.
+
+This protection has a limit. If an attack comes from more networks than there
+are places, the tracker cannot tell its connections from those of clients. Many
+clients are then refused and have to try again; the ones that get in are served.
+UDP does not need these places and goes on. More `max_connections` help if the
+memory allows it. Otherwise only a firewall or your provider can stop such an
+attack before it reaches the tracker.
+
+The same rules apply to `max_concurrent_handshakes` and to
+remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
+first, not `max_connections`. A handshake needs about 50 KB of memory. One in which
+the client sends more than 32 KB is ended; honest ones need about 2 KB.
+
+Waiting tracker connections together may hold a quarter of the memory that the system or
+the container (cgroup v2, `MemoryMax` in systemd) allows, at least 16 MB and at most
+1 GB. If they hold more, the network that holds most of it gives some back: its
+oldest connection that holds any is closed.
+
+A proxy that passes TCP on stands for all its clients, because the tracker sees
+only the address of the proxy. In a flood, its slow or half-finished requests are
+the first to be closed. Let the proxy collect whole requests, or keep the flood
+away from it.
+
+`zopentracker_connection_rejected_total` counts every connection closed for lack of
+room or memory.
+
+Every connection is an open file. At start, ZOpenTracker raises its own limit as
+far as the system allows. If that is not enough for `max_connections`, it says
+so in the log and accepts fewer. The systemd unit in `deploy/` sets
+`LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus what it has sent
+of its request, up to 16 KB. TLS adds 30 to 40 KB, or up to 60 KB during the
+handshake. The system needs memory of its own for each connection.
+
+On Linux, the number of waiting connections has no effect on speed. Windows and
+macOS look at all of them for each event, so there the tracker gets slower with
+many thousands of slow connections. On macOS, no more than about 10,000 are
+possible.
+
+Explicit TCP worker counts may be 1–1024 and cannot exceed connection capacity.
 The header, write, and TLS handshake timeouts must fit inside the shutdown
 deadline.
 
@@ -118,7 +162,7 @@ TLS fields:
 | `private_key_file` | required | Matching PEM private key |
 | `minimum_version` | `tls1_2` | `tls1_2` or `tls1_3` |
 | `handshake_timeout_seconds` | `5` | Bounded TLS handshake deadline |
-| `max_concurrent_handshakes` | `512` | TLS handshake concurrency capacity |
+| `max_concurrent_handshakes` | `max_connections`, at most 4096 | TLS handshakes at a time |
 | `auto_reload` | `true` | Use changed certificate files without a restart |
 
 `management.tls` has the same fields. TLS failure never falls back to plaintext. Plaintext must be explicit.
@@ -174,7 +218,7 @@ Private operation requires accounting. Private plaintext needs both
 |---|---:|---|
 | `connection_secret_file` | generated in memory if absent | Optional persistent 32-byte secret for connection IDs |
 | `connection_slice_seconds` | `60` | UDP connection-ID time slice, 10–600 seconds |
-| `workers` | `0` | `0` selects `min(usable CPUs, 8)` (affinity and cgroup quota) |
+| `workers` | `0` | `0` chooses by the usable CPUs: see [large machines](#large-machines) |
 | `socket_mode` | `"auto"` | `"auto"`, `"shared"` or `"reuseport"` (Linux) |
 | `io_backend` | `"auto"` | `"auto"`, `"uring"`, `"mmsg"` (Linux) or `"blocking"` |
 | `receive_batch_size` | `0` | Datagrams per `recvmmsg`/`sendmmsg`; `0` is automatic, 1–16 (above 1 Linux only) |
@@ -183,11 +227,11 @@ Private operation requires accounting. Private plaintext needs both
 | `receive_buffer_bytes` | `4194304` | Requested kernel receive buffer |
 | `send_buffer_bytes` | `4194304` | Requested kernel send buffer |
 
-Explicit UDP worker counts may be 1–64. UDP connection IDs are short-lived,
+Explicit UDP worker counts may be 1–1024. UDP connection IDs are short-lived,
 source-bound SipHash-2-4 MACs; they are not transport encryption. With
-`reuseport`, run the tracker under a dedicated service user: any process
-with the same UID can join the port's socket group. See
-[UDP architecture](udp-architecture.md).
+`reuseport`, or more than 8 workers on Linux, run the tracker under a dedicated
+service user: any process with the same UID can join the port's socket group.
+See [UDP architecture](udp-architecture.md).
 
 ### `admin`
 
@@ -212,7 +256,7 @@ TLS-only listener.
 | `port` | `9443` | Remote management port |
 | `network_mode` | `dual_stack` | `dual_stack` or `ipv6_only` |
 | `tcp_backlog` | `128` | Management listen backlog |
-| `workers` | `2` | Fixed management workers, maximum 16 |
+| `workers` | `2` | Management workers, maximum 16; with the local listener there is one more |
 | `max_connections` | `64` | Management connection capacity, maximum 1024 |
 | `header_timeout_seconds` | `5` | Request-header deadline |
 | `write_timeout_seconds` | `5` | Response deadline |
@@ -948,20 +992,62 @@ Planning figures (the first is measured, the others are calculated):
   peers per swarm, less in large swarms. At 300 million peers and 1,800 seconds
   that is an estimated 1 to 5 percent of one core.
 
-Automatic worker counts stop at 8. That cap comes from the scaling runs in
-[UDP](../bench/results/2026-07-26-wsl-udp-comparison.md) and
-[HTTP](../bench/results/2026-07-26-wsl-http-comparison.md).
-
 Scaling properties:
 
 - unrelated info hashes distribute across keyed store shards;
-- TCP workers handle established connections in parallel;
-- UDP workers share one datagram socket; per-worker `SO_REUSEPORT` sockets
-  are opt-in on Linux, see [UDP architecture](udp-architecture.md);
+- TCP workers handle requests in parallel and do not wait for slow clients;
+- up to 8 UDP workers share one socket; on Linux, more get one socket for every
+  four, see [UDP architecture](udp-architecture.md);
 - tracker requests perform no store query;
 - management, accounting, reachability, and maintenance use bounded separate
   work;
 - one extremely hot swarm still contends on its owning shard.
+
+### Large machines
+
+The automatic number of workers follows the usable CPUs, which are those that
+the CPU affinity and the cgroup quota leave. TCP and UDP get this many each:
+
+| Usable CPUs | 1–8 | 16 | 32 | 64 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Workers | one per CPU | 8 | 12 | 20 | 36 | 68 | 132 |
+
+You can set up to 1,024 of each. The TCP workers cannot be more than
+`network.max_connections`.
+
+Measured with the standard Linux build on a machine with 8 cores and 16 threads:
+
+- Memory of the tracker itself after the start, without any peers:
+
+  | TCP + UDP workers | `accounting.enabled` is `true` (default) | `false` |
+  |---|---:|---:|
+  | 8 + 8 | 17 MB | 3 MB |
+  | 512 + 512 | 49 MB | 36 MB |
+  | 1,024 + 1,024 | 82 MB | 68 MB |
+
+- 1,024 + 1,024 workers started 60 times without an error, in 0.1 seconds, the
+  slowest in 0.3. Idle, they used 7 percent of one CPU.
+- With `udp.io_backend = "uring"`, each UDP worker needs 2.5 MB more: 2.5 GB for 1,024.
+- The lock for the access rules, which every announce takes, gets faster with
+  more threads, up to all 16.
+- More workers than CPUs cost speed. With 1,024 UDP workers on 8 busy CPUs,
+  answers came too late for many clients.
+
+Not measured, because we have no such machine: anything with more than 16
+threads, more than one processor, or a fast network card. What we expect there:
+
+- UDP grows with the number of workers until the network card or the kernel's
+  network code is the limit.
+- HTTP and HTTPS workers share one queue in the kernel, which passes on about 2.4
+  million events per second. That is enough for about 1 million short
+  connections per second. TLS handshakes need far more CPU time than that queue.
+- Private tracking is written to the database by one thread, whatever the number
+  of workers.
+- On machines with several processors, memory of the other processor is slower to
+  reach. The tracker does not take that into account.
+
+Test with your own traffic before you rely on a large machine. If it does not get
+faster with more workers, use fewer.
 
 For scale beyond one process, ZOpenTracker currently provides no built-in
 cluster replication. DNS or load balancing alone creates independent swarm

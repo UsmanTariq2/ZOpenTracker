@@ -75,11 +75,47 @@ private request is already trusted by the host. Wire adapters depend on the
 host resolver for private credentials. Neither interface silently inherits
 standalone bans, accounting, audit, TLS or service lifecycle.
 
+## TCP connections and workers
+
+A worker never waits for a client. Sockets are non-blocking, and
+[runtime/poller.zig](../src/runtime/poller.zig) hands each socket that has
+something to do to one worker, which owns the connection until it arms the
+socket again. The worker collects the whole request, runs the handler, which
+writes its response to memory, and sends as much as the client takes. What is
+left waits in the poller, not in a thread. The TLS libraries say when they need
+to read or write. TLS state is created with the first byte of a handshake, so
+a silent connection costs little memory.
+
+[runtime/connections.zig](../src/runtime/connections.zig) keeps the account:
+connections, handshakes and memory per network, deadlines, and who leaves when
+there is no room. Nothing it does under its mutex goes through all connections: each
+question has a list of its own, oldest first. Its mutex decides who owns a connection. Only one that waits can be
+ended, and the worker that gets the resulting event frees it. Every worker
+sweeps for deadlines in turn, twice a second.
+
+Local and remote management share a second poller and their own workers, because
+some of their requests take long. A full scrape can take as long as its client
+wants, up to the write timeout, so it moves to a thread of its own.
+
+Linux uses epoll. Elsewhere one of the waiting workers calls `poll` or
+`WSAPoll` for all, which looks at every waiting socket each time. With 16
+threads and 10,000 waiting connections, epoll served 285,000 connections a
+second in a bare test and poll 21,000. `-Dpoll` builds a Linux tracker with
+poll. The integration suites run a part of their tests with it, so that
+path is tested on Linux too.
+
+All tracker workers wait on one epoll and accept from one socket. One epoll passes
+on about 2.4 million events per second with 16 threads, however many wait, so it
+is the first limit to expect for HTTP on very large machines. In a bare test, 16
+workers with two epolls and two `SO_REUSEPORT` sockets accepted 30 percent more
+connections. The tracker does not do that: the places and the limits per network
+would have to be divided, and any program of the same user could join the port.
+
 ## Transport and encryption
 
 Tracker and management HTTP run over plain TCP, TLS over TCP, or HTTP/3 over
 QUIC. All three feed the same handlers. An HTTP/3 request is rendered as
-an HTTP/1.1 message on an in-memory `transport.Stream` (`Exchange`) and passes
+an HTTP/1.1 message on an in-memory `transport.Stream` and passes
 through `Server.handleConnection` or `handleManagement`. Announce, scrape and
 management semantics, limits and response bytes are therefore identical on
 every transport. The policy source address is the QUIC connection's
@@ -275,11 +311,12 @@ measurements and supply chain.
 
 ## UDP sockets, I/O backends and batching
 
-On Linux, UDP workers share one socket, receive with `recvmmsg` and reply
-with `sendmmsg` in batches of 16 (4 on 1–2 CPU hosts). Per-worker
-`SO_REUSEPORT` sockets (`udp.socket_mode = "reuseport"`) and io_uring with
+On Linux, up to 8 UDP workers share one socket, and more get one
+`SO_REUSEPORT` socket for every four. They receive with `recvmmsg` and reply
+with `sendmmsg` in batches of 16 (4 on 1–2 CPU hosts). A socket per worker
+(`udp.socket_mode = "reuseport"`) and io_uring with
 multishot `RECVMSG` (`udp.io_backend = "uring"`, probed at startup) are
-opt-in, because neither measured faster across worker counts. Windows,
+opt-in. Windows,
 other platforms, the embedded library and boards under 128 MiB use one
 blocking `recvfrom`/`sendto` loop per worker. Connection IDs are
 SipHash-2-4 MACs validated with one MAC. Connects pass a lossy count-min

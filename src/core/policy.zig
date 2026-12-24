@@ -4,6 +4,7 @@ const passkey = @import("passkey.zig");
 const store_mod = @import("store.zig");
 const access_policy = @import("access_policy.zig");
 const control_cache = @import("../control/cache.zig");
+const ReaderLock = @import("reader_lock.zig").ReaderLock;
 
 pub const CredentialFile = struct {
     version: u16 = 1,
@@ -155,7 +156,7 @@ pub const Policy = struct {
 
     io: std.Io,
     allocator: std.mem.Allocator,
-    gate: std.Io.RwLock = .init,
+    gate: ReaderLock = .{},
     credentials: std.AutoHashMapUnmanaged([32]u8, types.Principal) = .empty,
     udp_credentials: std.AutoHashMapUnmanaged(
         [32]u8,
@@ -214,7 +215,7 @@ pub const Policy = struct {
 
     pub fn authenticate(self: *const Policy, token: []const u8) ?types.Principal {
         const mutable: *Policy = @constCast(self);
-        mutable.gate.lockSharedUncancelable(self.io);
+        mutable.gate.lockShared(self.io);
         defer mutable.gate.unlockShared(self.io);
         return self.authenticateLocked(token);
     }
@@ -354,7 +355,7 @@ pub const Policy = struct {
     }
 
     pub fn lockShared(self: *Policy) void {
-        self.gate.lockSharedUncancelable(self.io);
+        self.gate.lockShared(self.io);
     }
 
     pub fn unlockShared(self: *Policy) void {
@@ -494,7 +495,7 @@ pub const Policy = struct {
                 );
             }
         }
-        self.gate.lockUncancelable(self.io);
+        self.gate.lock(self.io);
         defer self.gate.unlock(self.io);
         try tracker_store.applyPolicy(
             scratch,

@@ -24,7 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const listener = @import("listener.zig");
 const address_boundary = @import("address.zig");
-const connection_queue = @import("connection_queue.zig");
+const connections = @import("connections.zig");
 
 pub const enabled = @import("transport_options").http3;
 const tls = if (enabled) @import("tls_backend") else struct {};
@@ -955,7 +955,7 @@ const Engine = struct {
             }
             if (idlest == null or conn.active_ns < idlest.?.active_ns) idlest = conn;
         }
-        const conn = if (network != 0 and same_network >= self.options.max_network_connections)
+        const conn = if (!connections.isLocal(network) and same_network >= self.options.max_network_connections)
             idlest_of_network orelse return false
         else if (open >= self.options.max_connections)
             idlest orelse return false
@@ -969,7 +969,7 @@ const Engine = struct {
     fn acceptConnections(self: *Engine) void {
         while (c.SSL_accept_connection(self.listener, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |incoming| {
             const peer = peerOf(incoming);
-            const network = connection_queue.networkOf(address_boundary.fromSocket(peer));
+            const network = connections.networkOf(address_boundary.fromSocket(peer));
             const admitted = self.handler.admit(self.handler.context, peer) and
                 self.makeRoom(network);
             const conn: ?*Connection = if (admitted) self.allocator.create(Connection) catch null else null;
@@ -1362,7 +1362,7 @@ const LiveTest = struct {
         const peer = c.BIO_ADDR_new() orelse return error.OutOfMemory;
         defer c.BIO_ADDR_free(peer);
         const loopback: [16]u8 = @bitCast(@as(u128, std.mem.nativeToBig(u128, 1)));
-        const port = try listener.boundPort(.{ .handle = .{ .standard = .{ .handle = self.server.engine.listenerFd().?, .address = undefined } } });
+        const port = try listener.boundPort(self.server.engine.listenerFd().?);
         try std.testing.expectEqual(1, c.BIO_ADDR_rawmake(peer, c.AF_INET6, &loopback, loopback.len, std.mem.nativeToBig(u16, port)));
         try std.testing.expectEqual(1, c.SSL_set1_initial_peer_addr(self.client, peer));
         try std.testing.expectEqual(0, c.SSL_set_alpn_protos(self.client, "\x02h3", 3));

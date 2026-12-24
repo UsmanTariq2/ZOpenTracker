@@ -26,6 +26,10 @@ pub const ZOT_TLS_MIN_1_3: c_int = 13;
 /// `-Dtls12=false` removes MBEDTLS_SSL_PROTO_TLS1_2 (see the user config).
 pub const tls12_available = @hasDecl(c, "MBEDTLS_SSL_PROTO_TLS1_2");
 
+/// See openssl_shim.zig.
+pub const ZOT_TLS_WANT_READ = -2;
+pub const ZOT_TLS_WANT_WRITE = -3;
+
 pub const zot_tls_recv_fn = ?*const fn (?*anyopaque, [*c]u8, usize) callconv(.c) isize;
 pub const zot_tls_send_fn = ?*const fn (?*anyopaque, [*c]const u8, usize) callconv(.c) isize;
 
@@ -146,6 +150,7 @@ fn setIdentitySan(san: *c.mbedtls_x509_san_list, hostname: [*c]const u8, ip_addr
 fn receiveAdapter(context: ?*anyopaque, buffer: [*c]u8, length: usize) callconv(.c) c_int {
     const session: *zot_tls_session = @ptrCast(@alignCast(context.?));
     const result = session.receive(session.io_context, buffer, length);
+    if (result == ZOT_TLS_WANT_READ) return c.MBEDTLS_ERR_SSL_WANT_READ;
     if (result < 0) return c.MBEDTLS_ERR_NET_RECV_FAILED;
     if (@as(usize, @intCast(result)) > length or result > std.math.maxInt(i32)) return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return @intCast(result);
@@ -154,6 +159,7 @@ fn receiveAdapter(context: ?*anyopaque, buffer: [*c]u8, length: usize) callconv(
 fn sendAdapter(context: ?*anyopaque, buffer: [*c]const u8, length: usize) callconv(.c) c_int {
     const session: *zot_tls_session = @ptrCast(@alignCast(context.?));
     const result = session.send(session.io_context, buffer, length);
+    if (result == ZOT_TLS_WANT_READ) return c.MBEDTLS_ERR_SSL_WANT_WRITE;
     if (result < 0) return c.MBEDTLS_ERR_NET_SEND_FAILED;
     if (@as(usize, @intCast(result)) > length or result > std.math.maxInt(i32)) return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return @intCast(result);
@@ -269,12 +275,22 @@ pub fn zot_tls_session_destroy(session: ?*zot_tls_session) void {
     allocator.destroy(value);
 }
 
+/// What an unfinished call waits for; null when it is finished or failed.
+fn wants(result: c_int) ?c_int {
+    return switch (result) {
+        c.MBEDTLS_ERR_SSL_WANT_READ => ZOT_TLS_WANT_READ,
+        c.MBEDTLS_ERR_SSL_WANT_WRITE => ZOT_TLS_WANT_WRITE,
+        else => null,
+    };
+}
+
 pub fn zot_tls_handshake(session: ?*zot_tls_session, error_buffer: [*c]u8, error_buffer_length: usize) c_int {
     const value = session orelse {
         setError(c.MBEDTLS_ERR_SSL_BAD_INPUT_DATA, error_buffer, error_buffer_length);
         return -1;
     };
     const result = c.mbedtls_ssl_handshake(&value.ssl);
+    if (wants(result)) |want| return want;
     setError(result, error_buffer, error_buffer_length);
     return result;
 }
@@ -291,6 +307,7 @@ pub fn zot_tls_read(
         return -1;
     }
     const result = c.mbedtls_ssl_read(&session.?.ssl, buffer, length);
+    if (wants(result)) |want| return want;
     if (result == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
         setError(0, error_buffer, error_buffer_length);
         return 0;
@@ -311,6 +328,7 @@ pub fn zot_tls_write(
         return -1;
     }
     const result = c.mbedtls_ssl_write(&session.?.ssl, buffer, length);
+    if (wants(result)) |want| return want;
     setError(if (result < 0) result else 0, error_buffer, error_buffer_length);
     return result;
 }

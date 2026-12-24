@@ -159,18 +159,18 @@ pub const Host = struct {
         self.lock.lockSharedUncancelable(self.io);
         defer self.lock.unlockShared(self.io);
         const server = self.server orelse return error.ServiceNotRunning;
-        var exchange: transport.Exchange = .{
+        var stream: transport.Stream = .{
             .allocator = allocator,
             .request = message,
             .source = std.Io.net.IpAddress.parseIp6("::1", 0) catch unreachable,
             .response_limit = max_response_bytes,
         };
         defer {
-            std.crypto.secureZero(u8, exchange.response.items);
-            exchange.deinit();
+            std.crypto.secureZero(u8, stream.response.items);
+            stream.deinit();
         }
-        try server.handleManagementExchange(&exchange);
-        return parseResponse(allocator, exchange.response.items);
+        try server.handleManagementRequest(&stream);
+        return parseResponse(allocator, stream.response.items);
     }
 };
 

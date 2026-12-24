@@ -1,4 +1,5 @@
 const std = @import("std");
+const RateLimiter = @import("rate_limit.zig").RateLimiter;
 const types = @import("types.zig");
 
 pub const Target = struct {
@@ -151,7 +152,7 @@ pub const PrefixGate = struct {
         source: types.IpAddress,
         now_seconds: u64,
     ) bool {
-        const key = prefixKey(source);
+        const key = RateLimiter.prefixKey(source);
         const hash = std.hash.Wyhash.hash(self.seed, &key);
         const shard = &self.shards[
             @as(usize, @truncate(hash)) & (prefix_shards - 1)
@@ -211,7 +212,7 @@ pub const Manager = struct {
         max_prefixes: usize,
         prefix_interval_seconds: u32,
     ) !Manager {
-        if (announce_workers == 0 or announce_workers > 128 or
+        if (announce_workers == 0 or announce_workers > 2 * 1024 + 1 or
             probe_workers == 0 or probe_workers > 16 or
             probe_workers > announce_workers)
             return error.InvalidWorkerCount;
@@ -296,21 +297,6 @@ pub const Manager = struct {
         return total;
     }
 };
-
-fn prefixKey(source: types.IpAddress) PrefixKey {
-    var key: PrefixKey = @splat(0);
-    switch (source) {
-        .v4 => |bytes| {
-            key[0] = 4;
-            @memcpy(key[1..4], bytes[0..3]);
-        },
-        .v6 => |bytes| {
-            key[0] = 6;
-            @memcpy(key[1..9], bytes[0..8]);
-        },
-    }
-    return key;
-}
 
 test "probe target accepts only publishable observed source and valid identity" {
     const global: types.IpAddress = .{ .v6 = .{
@@ -445,7 +431,7 @@ test "manager preserves one producer consumer ownership and fair draining" {
         4,
         2,
         16,
-        128,
+        4 * prefix_shards, // room for all four in one shard
         10,
     );
     defer manager.deinit();

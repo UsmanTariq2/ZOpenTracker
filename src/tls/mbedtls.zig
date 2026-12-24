@@ -37,7 +37,13 @@ pub const Error = error{
     OutOfMemory,
     ReadFailed,
     WriteFailed,
+    /// Repeat the call when the connection can be read, or written.
+    WantRead,
+    WantWrite,
 };
+
+/// What a `ReceiveFn` or `SendFn` returns instead of waiting.
+pub const would_block: isize = c.ZOT_TLS_WANT_READ;
 
 pub const error_buffer_length = 256;
 
@@ -181,6 +187,7 @@ pub const Session = struct {
     ) Error!void {
         const result = c.zot_tls_handshake(self.handle, error_buffer, error_buffer.len);
         if (result == c.zot_tls_no_memory) return error.OutOfMemory;
+        try checkWants(result);
         if (result != 0) return error.HandshakeFailed;
     }
 
@@ -196,27 +203,33 @@ pub const Session = struct {
             error_buffer,
             error_buffer.len,
         );
+        try checkWants(amount);
         if (amount < 0) return error.ReadFailed;
         return @intCast(amount);
     }
 
-    pub fn writeAll(
+    /// At least one byte. After `WantRead` or `WantWrite`, the next call must
+    /// have the same bytes.
+    pub fn write(
         self: *Session,
         bytes: []const u8,
         error_buffer: *[error_buffer_length]u8,
-    ) Error!void {
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            const amount = c.zot_tls_write(
-                self.handle,
-                bytes[offset..].ptr,
-                bytes.len - offset,
-                error_buffer,
-                error_buffer.len,
-            );
-            if (amount <= 0) return error.WriteFailed;
-            offset += @intCast(amount);
-        }
+    ) Error!usize {
+        const amount = c.zot_tls_write(
+            self.handle,
+            bytes.ptr,
+            bytes.len,
+            error_buffer,
+            error_buffer.len,
+        );
+        try checkWants(amount);
+        if (amount <= 0) return error.WriteFailed;
+        return @intCast(amount);
+    }
+
+    fn checkWants(result: isize) Error!void {
+        if (result == c.ZOT_TLS_WANT_READ) return error.WantRead;
+        if (result == c.ZOT_TLS_WANT_WRITE) return error.WantWrite;
     }
 
     pub fn closeNotify(self: *Session) void {

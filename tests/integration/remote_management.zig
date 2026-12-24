@@ -97,9 +97,8 @@ test "remote management over TLS" {
     const remote: t.Api = .{ .h = h, .port = management_port, .token = m.token, .ca = certificate };
     _ = try local.get("whoami");
 
-    // Two silent TCP clients occupy both workers in the TLS handshake phase,
-    // because local addresses have no share. Local administration stays
-    // responsive.
+    // Two silent TCP clients are open but occupy no worker, and they are not
+    // in a handshake before they have sent anything.
     {
         var slow: [2]std.Io.net.Stream = undefined;
         for (&slow) |*stream| stream.* = try h.tcpConnect(.ip6, management_port, 3000);
@@ -107,7 +106,7 @@ test "remote management over TLS" {
         t.sleepMs(h.io, 250);
         const saturated = try local.get("metrics");
         try t.check(try metric(saturated, "zopentracker_management_active_connections") == 2 and
-            try metric(saturated, "zopentracker_management_active_tls_handshakes") == 2, "slow TLS clients did not occupy the workers", .{});
+            try metric(saturated, "zopentracker_management_active_tls_handshakes") == 0, "silent clients are not shown as open connections", .{});
         try t.expectContains(try local.get("health"), "\"ok\":true");
     }
 
@@ -116,8 +115,8 @@ test "remote management over TLS" {
         t.sleepMs(h.io, 50);
     } else return t.fail("closed management connections were not released", .{});
 
-    // Two established TLS sessions reach capacity; a third is refused and
-    // counted.
+    // Two established TLS sessions reach capacity; a third of the same network
+    // is refused and counted.
     {
         var held: [2]*t.TlsSession = undefined;
         var opened: usize = 0;
