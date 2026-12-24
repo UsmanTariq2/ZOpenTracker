@@ -909,6 +909,8 @@ fn addFeatureOptions(b: *std.Build, module: *std.Build.Module, webui: bool, embe
     const options = b.addOptions();
     options.addOption(bool, "webui", webui);
     options.addOption(bool, "embedded", embedded);
+    // Tests that run here then run in an emulator.
+    options.addOption(bool, "foreign", !hostRuns(b, module.resolved_target.?));
     module.addOptions("features", options);
     module.addOptions("build_version", version_options.?);
 }
