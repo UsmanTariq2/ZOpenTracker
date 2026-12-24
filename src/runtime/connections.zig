@@ -336,11 +336,11 @@ pub const Listener = struct {
         return connection;
     }
 
-    /// Reports a client that got no connection for lack of memory. There can be
+    /// Reports a client that was not served for lack of memory. There can be
     /// thousands a second.
     pub fn turnedAway(self: *Listener, err: anyerror, detail: []const u8) void {
         const count = self.counters.turned_away.note(self.now()) orelse return;
-        log.err("New connections to {s} could not be set up ({s}{s}{s}). Clients turned away since the last report: {d}.", .{
+        log.err("Connections to {s} could not be served ({s}{s}{s}). Clients turned away since the last report: {d}.", .{
             switch (self.kind) {
                 .tracker => "the tracker",
                 .local => "local management",
