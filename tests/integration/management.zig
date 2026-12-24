@@ -104,6 +104,19 @@ test "management API operations" {
     }, "ops-limits-clear");
     try t.expectContains(try api.get("users"), "alice");
 
+    // Valid JSON that does not fit names its field, but repeats no secret.
+    for ([_][3][]const u8{
+        .{ "users", "{\"nam\":\"x\"}", "{\"code\":\"unknown_field\",\"field\":\"nam\"}" },
+        .{ "bonus-policy", "{\"enabled\":false}", "{\"code\":\"missing_field\",\"field\":\"micropoints_per_seed_hour\"}" },
+        .{ "users", "{\"name\":7}", "{\"code\":\"invalid_field\",\"field\":\"name\"}" },
+        .{ "users", "{\"0123456789abcdef\":\"x\"}", "{\"code\":\"unknown_field\"}" },
+        .{ "users", "{\"name\":\"x\"", "{\"code\":\"invalid_json\"}" },
+    }) |case| {
+        const refused = try api.postStatus(case[0], case[1], "ops-unfit");
+        try t.check(refused.status == 400, "{s} with {s} answered {d}", .{ case[0], case[1], refused.status });
+        try t.expectContains(refused.body, case[2]);
+    }
+
     // Torrents and per-torrent policy.
     const info_hash = "0123456789abcdef0123456789abcdef01234567";
     _ = try api.post("torrents", .{ .info_hash = info_hash, .size_bytes = 4294967296, .access = "private" }, "ops-torrent");
