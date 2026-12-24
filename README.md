@@ -136,9 +136,9 @@ certificates and remote administration.
 ## Performance
 
 All figures are from one desktop machine: AMD Ryzen 7 9700X (8 cores, 16
-threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1. Except for the two store figures,
-they come from builds like the release downloads, which run on any CPU of their
-type and keep extra safety checks on.
+threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1. They come from builds like the
+release downloads, which run on any CPU of their type and keep extra safety checks
+on.
 
 **UDP announces, end to end over loopback**, default I/O settings, median of
 five runs:
@@ -152,8 +152,6 @@ five runs:
 | What | Result |
 | --- | ---: |
 | UDP, 8 workers, with 1 million peers already in memory | 2.02 million announces/s |
-| Peer store alone, no network, 4,096 swarms, 16 workers | 21.8 million announces/s |
-| Peer store alone, no network, every request on one 65,536-peer swarm | 1.2 million announces/s |
 | Private accounting alone, saved to disk, 100,000 sessions of 5,000 users on 10,000 torrents | 393,000 announces/s |
 | The same with 500,000 sessions of 25,000 users on 50,000 torrents | 206,000 announces/s |
 | The same with 2,000,000 sessions of 100,000 users on 200,000 torrents | 104,000 announces/s |
@@ -175,11 +173,9 @@ production throughput:
   run out first.
 - The load generator ran on the same CPU as the tracker, with rate limits off.
 - The UDP replies carried swarm counts but no peer addresses, because the clients
-  asked for none. Real replies are larger and cost more. The store figures
-  do include picking up to 50 peers.
+  asked for none. Real replies are larger and cost more.
 - Each test client reused its connection ID. A real client usually needs an
   extra connect round trip for each announce.
-- The two store figures come from a build for speed and predate later changes.
 - TLS and private accounting add work. HTTPS and HTTP/3 announce rates have
   not been measured on this machine.
 - The accounting figures depend on the drive: a WD Blue SN5000 NVMe drive with
@@ -188,8 +184,6 @@ production throughput:
   commit is flushed to the drive.
 
 Sources: [UDP, memory and size](bench/results/2026-12-24-published-build.md),
-[store](docs/core-implementation.md#small-swarms-and-memory),
-[single swarm](docs/core-review.md#evidence-before-the-sparse-family-change),
 [accounting](docs/storage-partitions.md#what-it-is-good-for).
 [bench/README.md](bench/README.md) explains how to run them yourself.
 
