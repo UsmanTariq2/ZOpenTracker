@@ -1,4 +1,4 @@
-//! `check`, `backup`, `reset-admin`, `--version` and `--help` of the shipped
+//! `check`, `backup`, `reset-admin`, `database split`, `--version` and `--help` of the shipped
 //! program, beside a running tracker and on a stopped one.
 const std = @import("std");
 const t = @import("harness");
@@ -162,17 +162,160 @@ test "commands: a database of 0.3.2 is converted at the start, and is still ther
     try t.check(std.mem.eql(u8, old, try h.readFile(kept)) and std.mem.eql(u8, old, try h.readFile(h.path(Site.database))), "a file was changed", .{});
 }
 
+const split_hash: []const u8 = &@as([40]u8, @bitCast(@as([20][2]u8, @splat("5a".*))));
+
+/// Announces as `passkey` to the tracker of `site`, which must accept it.
+fn announce(s: Site, passkey: []const u8, event: u32, uploaded: u64, left: u64) !void {
+    const h = s.h;
+    const port: u16 = @intCast(s.config.object.get("network").?.object.get("tracker_udp_port").?.integer);
+    const action = try t.Udp.policyAnnounce(h, .ip6, port, .{
+        .url_data = h.fmt("/{s}/announce", .{passkey}),
+        .info_hash = @splat(0x5a),
+        .peer_id = t.bytes20("-ZT0001-abcdefghijkl"),
+        .key = 7,
+        .event = event,
+        .uploaded = uploaded,
+        .left = left,
+    });
+    try t.check(action == 1, "the announce was refused", .{});
+}
+
+test "commands: database split, and everything works with all of its files" {
+    const h = try Harness.create("split");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var site = try Site.init(h);
+    for ([_][]const u8{ "private.enabled", "private.allow_insecure_plaintext", "private.allow_udp_bep41_announce" }) |name|
+        h.setJson(&site.config, name, true);
+    h.setJson(&site.config, "tracker.auto_register_public", false);
+    try h.writeJsonValue(h.path(Site.config_file), site.config);
+    const database = h.path(Site.database);
+    var running = try site.start();
+    _ = try site.api.post("torrents", .{ .info_hash = split_hash, .access = "private", .size_bytes = 1000 }, null);
+    _ = try site.api.post("groups", .{ .name = "members" }, null);
+    _ = try site.api.post("torrent-groups", .{ .info_hash = split_hash, .group = "members", .action = "add" }, null);
+    var passkeys: [70][]const u8 = undefined;
+    for (&passkeys, 0..) |*passkey, i| {
+        const name = h.fmt("user-{d}", .{i});
+        _ = try site.api.post("users", .{ .name = name }, null);
+        _ = try site.api.post("user-groups", .{ .user = name, .group = "members", .action = "add" }, null);
+        const reply = try site.api.post("user-passkeys", .{ .user = name, .channel = "udp" }, null);
+        passkey.* = h.gpa.dupe(u8, (try t.expectFind(reply, "\"passkey\":\"%\"")).get(0)) catch unreachable;
+    }
+    try announce(site, passkeys[69], 2, 0, 1000);
+    try announce(site, passkeys[69], 0, 300, 1000);
+    try expect(try command(h, &.{ "database", "split" }), 1, &.{ "The tracker is running", "Nothing was changed" });
+    running.stop(10_000);
+    try t.check(!h.exists(h.fmt("{s}.p00", .{database})), "a refused split made files", .{});
+    const old = try h.readFile(database);
+
+    // No new file can be written.
+    if (@import("builtin").os.tag == .linux) {
+        const full = try h.run(&.{ "sh", "-c", "trap '' XFSZ; ulimit -f 64; cd \"$1\" && exec \"$2\" database split", "sh", h.root, h.tracker }, 60_000);
+        try t.check(!full.ok(), "a split without space succeeded", .{});
+        try t.expectContains(full.output, "zopentracker.db is fine and was not changed");
+        try t.check(!h.exists(h.fmt("{s}.p00", .{database})) and std.mem.eql(u8, old, try h.readFile(database)), "a failed split changed files", .{});
+    }
+
+    // Killed at any time, it leaves a site that starts. The delays grow until
+    // one split ends in time.
+    var kills: usize = 0;
+    while (kills < 400) : (kills += 1) {
+        const p = try h.spawn("split", &.{ h.tracker, "database", "split" }, .{ .cwd = h.root });
+        if (p.waitFor(@intCast(kills * 15))) |term| {
+            // The one before may have been killed after its last step.
+            try t.check(term.success() or (kills > 0 and t.contains(p.log(), "is split already")), "split: {s}", .{p.log()});
+            break;
+        }
+        p.forceKill();
+        if (kills % 8 == 0) try expect(try command(h, &.{"check"}), 0, &.{"The tracker can start"});
+    }
+    try t.check(kills > 0, "nothing was interrupted", .{});
+    try t.check(std.mem.eql(u8, old, try h.readFile(h.fmt("{s}.unsplit", .{database}))), "the split changed the old database", .{});
+    try expect(try command(h, &.{ "database", "split" }), 1, &.{"is split already"});
+    try expect(try command(h, &.{"check"}), 0, &.{"in 65 files"});
+    try expectPrivate(h, h.fmt("{s}.p63", .{database}));
+
+    running = try site.start();
+    // Its session goes on where it was before.
+    try announce(site, passkeys[69], 0, 500, 1000);
+    try announce(site, passkeys[1], 2, 0, 1000);
+    try announce(site, passkeys[1], 1, 0, 0);
+    _ = try site.api.post("accounting/adjust", .{ .user = "user-69", .torrent = split_hash, .upload_credit_delta = 7, .download_charge_delta = 0, .reason = "split" }, "split-adjust");
+
+    // A backup beside the running tracker.
+    const made = try command(h, &.{ "backup", "copy.db" });
+    try expect(made, 0, &.{ "copy.db and copy.db.p00 to .p63", "all 65 files", "Never replace only some" });
+    try expectPrivate(h, h.path("copy.db.p05"));
+    try t.check(!h.exists(h.path("copy.db.incomplete")) and !h.exists(h.path("copy.db.incomplete.p05")), "temporary files are left", .{});
+    try h.writeFile(h.path("other.db.p05"), "keep");
+    try expect(try command(h, &.{ "backup", "other.db" }), 1, &.{"other.db.p already exist"});
+    try t.check(!h.exists(h.path("other.db")) and std.mem.eql(u8, "keep", try h.readFile(h.path("other.db.p05"))), "a refused backup changed files", .{});
+    running.stop(10_000);
+    running = try site.start();
+    try t.expectContains(try site.api.get("accounting/users/user-69"), "\"raw_uploaded\":500");
+    try t.expectContains(try site.api.get("accounting/users/user-69"), "\"credited_uploaded\":507");
+    try t.expectContains(try site.api.get("accounting/users/user-1"), "\"snatches\":1");
+    try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
+    running.stop(10_000);
+
+    // Without one of the files nothing starts, and nothing is created.
+    const one = h.fmt("{s}.p05", .{database});
+    const other = h.fmt("{s}.p06", .{database});
+    const content = try h.readFile(one);
+    try h.deleteFile(one);
+    try expect(try command(h, &.{"check"}), 1, &.{ "zopentracker.db.p05 is missing", "Problems were found" });
+    try expect(try command(h, &.{ "backup", "no.db" }), 1, &.{"zopentracker.db.p05 is missing"});
+    var refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
+    try t.check(refused.waitFor(20_000) != null, "the tracker started", .{});
+    try t.expectContains(refused.log(), "zopentracker.db.p05 is missing");
+    try t.check(!h.exists(one) and !h.exists(h.path("no.db")), "a file was created", .{});
+    try h.copyFile(other, one);
+    try expect(try command(h, &.{"check"}), 1, &.{ "zopentracker.db.p05 does not belong to", "another one" });
+    try h.writeFile(one, content);
+
+    // One too many, and a main file from before the split.
+    const extra = h.fmt("{s}.p64", .{database});
+    try h.copyFile(other, extra);
+    try expect(try command(h, &.{"check"}), 0, &.{ "zopentracker.db.p64: not a part of the database", "The tracker can start" });
+    var warned = try site.start();
+    try t.expectContains(warned.log(), "zopentracker.db.p64: not a part of the database");
+    warned.stop(10_000);
+    try h.deleteFile(extra);
+    const whole = try h.readFile(database);
+    try h.copyFile(h.fmt("{s}.unsplit", .{database}), database);
+    try expect(try command(h, &.{"check"}), 0, &.{ "zopentracker.db.p00 and 63 more like it", "restored alone" });
+    try h.writeFile(database, whole);
+
+    // The administrator is in the main file.
+    try expect(try command(h, &.{ "reset-admin", "admin" }), 0, &.{"has a new token"});
+    const fresh = site.with(try h.readFile(h.path(Site.token_file)));
+    (try fresh.start()).stop(10_000);
+
+    // The whole backup, put in place.
+    for (0..65) |i| {
+        const end = if (i == 64) "" else h.fmt(".p{d:0>2}", .{i});
+        try h.copyFile(h.path(h.fmt("copy.db{s}", .{end})), h.fmt("{s}{s}", .{ database, end }));
+    }
+    try expect(try command(h, &.{"check"}), 0, &.{"in 65 files"});
+    running = try site.start();
+    try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
+    running.stop(10_000);
+}
+
 test "commands: help, version and wrong command lines" {
     const h = try Harness.create("commands");
     defer h.destroy();
     errdefer h.dumpLogs();
-    try expect(try command(h, &.{"--help"}), 0, &.{ "zopentracker backup FILE", "zopentracker reset-admin NAME", "zopentracker check" });
+    try expect(try command(h, &.{"--help"}), 0, &.{ "zopentracker backup FILE", "zopentracker reset-admin NAME", "zopentracker check", "zopentracker database split" });
     try expect(try command(h, &.{"--version"}), 0, &.{"zopentracker 0."});
     try expect(try command(h, &.{"serve"}), 2, &.{ "There is no command serve", "--help" });
     try expect(try command(h, &.{"backup"}), 2, &.{"needs the name of one new file"});
     try expect(try command(h, &.{ "reset-admin", "a", "b" }), 2, &.{"needs the name of one administrator"});
+    try expect(try command(h, &.{"database"}), 2, &.{"zopentracker database split"});
+    try expect(try command(h, &.{ "database", "join" }), 2, &.{"zopentracker database split"});
     // Only a start without arguments creates the data.
-    for ([_][]const []const u8{ &.{"check"}, &.{ "backup", "b.db" }, &.{ "reset-admin", "admin" } }) |args|
+    for ([_][]const []const u8{ &.{"check"}, &.{ "backup", "b.db" }, &.{ "reset-admin", "admin" }, &.{ "database", "split" } }) |args|
         try expect(try command(h, args), 1, &.{ "There is no tracker-data/zopentracker.json here", "folder where the tracker runs" });
     try t.check(!h.exists(h.path("tracker-data")) and !h.exists(h.path("b.db")), "a command created files", .{});
 }
@@ -432,7 +575,7 @@ test "commands: root leaves the data of another user alone" {
         \\
         \\# Every command is refused, says $1, and changes nothing.
         \\refused() {
-        \\  for c in "check" "backup new.db" "reset-admin admin"; do
+        \\  for c in "check" "backup new.db" "reset-admin admin" "database split"; do
         \\    before=$(list); $z $c > out 2>&1; code=$?
         \\    [ $code = 1 ] || fail "$c: status $code, $(cat out)"
         \\    grep -qF -e "$1" out || fail "$c: no '$1' in $(cat out)"
@@ -451,6 +594,17 @@ test "commands: root leaves the data of another user alone" {
         \\$z backup "$PWD/root.db" || fail "backup to a whole path"
         \\grep -q '"level"' out && fail "log lines"
         \\rm root.db
+        \\
+        \\# A split site: the links beside every file count.
+        \\cp -r tracker-data whole; $z database split || fail "split as root"
+        \\$z check || fail "check of a split site"
+        \\part=tracker-data/zopentracker.db.p07
+        \\rm -f $part-lck; ln -s ../victim $part-lck; refused "zopentracker.db.p07-lck is a link"
+        \\[ "$(cat victim)" = 0123456789 ] || fail "the target of a link was changed"
+        \\timeout 10 $z > out 2>&1; [ $? = 1 ] || fail "the tracker followed a link: $(cat out)"
+        \\grep -q "p07-lck is a link" out || fail "the tracker: $(cat out)"
+        \\rm $part-lck; chown 12345 $part; refused "zopentracker.db.p07 belongs to the user"
+        \\rm -r tracker-data; mv whole tracker-data
         \\
         \\# Links in root's own folder, also those that a chown made root's.
         \\for owner in 12345 0; do
@@ -565,13 +719,14 @@ test "commands: a backup to a network drive" {
         \\"$1" backup drive/mount/new.db; result=$?
         \\echo "files: $(ls -A drive/mount)"
         \\cp -r tracker-data drive/mount/ && (cd drive/mount && "$1" check)
+        \\"$1" database split && "$1" backup drive/mount/split.db || result=1
         \\umount drive/mount
         \\exit $result
     );
     const p = try h.spawn("drive", &.{ "unshare", "--user", "--map-root-user", "--mount", "sh", "drive.sh", h.tracker }, .{ .cwd = h.root });
     const term = p.waitFor(60_000) orelse return t.fail("drive.sh did not end", .{});
     if (term == .exited and term.exited == 90) return error.SkipZigTest;
-    try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 0, &.{ "complete and was checked", "files: new.db\n", "cannot be used on a network drive" });
+    try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 0, &.{ "complete and was checked", "files: new.db\n", "split.db.p00 to .p63", "cannot be used on a network drive" });
 }
 
 test "commands: a tracker in another PID namespace counts as running" {

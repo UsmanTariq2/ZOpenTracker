@@ -144,7 +144,19 @@ fn deletePrefix(tx: *Tx, prefix: []const u8) !void {
     }
 }
 
-const Entry = struct { interval: model.SeedingInterval, generation: i64 };
+const Entry = struct {
+    interval: model.SeedingInterval,
+    generation: i64,
+    /// Counts up in the order of arrival.
+    number: usize,
+
+    /// In the order of time, and of arrival where that is the same. No two are
+    /// equal, so every way to sort gives the same order.
+    fn isBefore(_: void, a: Entry, b: Entry) bool {
+        if (a.interval.ended_at != b.interval.ended_at) return a.interval.ended_at < b.interval.ended_at;
+        return a.number < b.number;
+    }
+};
 
 fn settleUser(
     tx: *Tx,
@@ -167,7 +179,7 @@ fn settleUser(
         while (try lists.next()) |list| {
             user_id = list.user_id;
             for (list.intervals) |interval|
-                try due_entries.append(allocator, .{ .interval = interval, .generation = list.policy_generation });
+                try due_entries.append(allocator, .{ .interval = interval, .generation = list.policy_generation, .number = due_entries.items.len });
         }
     }
     result.intervals += @max(due_entries.items.len, 1);
@@ -184,12 +196,7 @@ fn settleUser(
                 return a.torrent_id < b.torrent_id;
             }
         }.lessThan);
-        // In the order of time. The sort keeps the order of arrival otherwise.
-        std.mem.sort(Entry, due_entries.items, {}, struct {
-            fn lessThan(_: void, a: Entry, b: Entry) bool {
-                return a.interval.ended_at < b.interval.ended_at;
-            }
-        }.lessThan);
+        std.mem.sortUnstable(Entry, due_entries.items, {}, Entry.isBefore);
         try award(tx, policy, user_id, due_entries.items, others.items, now, result);
     }
     try deletePrefix(tx, prefix);
@@ -467,6 +474,29 @@ test "random histories earn the same points as with the calculation of 0.3" {
             }
         }
         try std.testing.expect(reference.earned[1] > 0);
+    }
+}
+
+test "intervals that ended at the same time are settled in the order of arrival" {
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    for (0..300) |_| {
+        var buffer: [600]Entry = undefined;
+        const entries = buffer[0..random.uintAtMost(usize, buffer.len)];
+        const times = random.intRangeAtMost(i64, 1, 50);
+        for (entries, 0..) |*entry, number| entry.* = .{
+            .interval = .{ .torrent_id = 1, .ended_at = random.uintLessThan(u32, @intCast(times)), .seconds = 1 },
+            .generation = 1,
+            .number = number,
+        };
+        var stable = buffer;
+        std.mem.sort(Entry, stable[0..entries.len], {}, struct {
+            fn lessThan(_: void, a: Entry, b: Entry) bool {
+                return a.interval.ended_at < b.interval.ended_at;
+            }
+        }.lessThan);
+        std.mem.sortUnstable(Entry, entries, {}, Entry.isBefore);
+        for (entries, stable[0..entries.len]) |a, b| try std.testing.expectEqual(b.number, a.number);
     }
 }
 
