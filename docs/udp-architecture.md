@@ -314,6 +314,11 @@ announce (user and system, without softirq work charged to other tasks):
 | shared, uring | 916 ns | 1,841 ns | 3,775 ns |
 | reuseport, mmsg | — | 1,433 ns | 1,700 ns |
 
+This table compares designs, from a build for speed at the time of the change. The
+published build of 0.4.0 answered 804,000, 1,201,000, 1,998,000 and 2,092,000
+announces per second with 1, 2, 4 and 8 workers
+([result](../bench/results/2026-12-24-published-build.md)).
+
 What this says:
 
 - **mmsg against blocking:** +23% at 1 worker, +13% at 2, +24% at 4 and
