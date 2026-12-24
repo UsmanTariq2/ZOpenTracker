@@ -186,6 +186,11 @@ const TurnedAway = struct {
     /// How many clients to report now, with this one. Null for no line.
     fn note(self: *TurnedAway, now: i64) ?u64 {
         _ = self.count.fetchAdd(1, .monotonic);
+        return self.due(now);
+    }
+
+    fn due(self: *TurnedAway, now: i64) ?u64 {
+        if (self.count.load(.monotonic) == 0) return null;
         const next = self.next.load(.monotonic);
         if (now < next or self.next.cmpxchgStrong(next, now + interval_milliseconds, .monotonic, .monotonic) != null) return null;
         return self.count.swap(0, .monotonic);
@@ -199,6 +204,11 @@ test "clients turned away are reported once in ten seconds with their number" {
     try std.testing.expectEqual(6, turned_away.note(110_000));
     try std.testing.expectEqual(null, turned_away.note(111_000));
     try std.testing.expectEqual(2, turned_away.note(500_000));
+    // Those after the last line are not forgotten.
+    try std.testing.expectEqual(null, turned_away.note(501_000));
+    try std.testing.expectEqual(null, turned_away.due(509_999));
+    try std.testing.expectEqual(1, turned_away.due(510_000));
+    try std.testing.expectEqual(null, turned_away.due(600_000));
 }
 
 pub const Listener = struct {
@@ -340,13 +350,17 @@ pub const Listener = struct {
     /// thousands a second.
     pub fn turnedAway(self: *Listener, err: anyerror, detail: []const u8) void {
         const count = self.counters.turned_away.note(self.now()) orelse return;
+        self.reportTurnedAway(@errorName(err), detail, count);
+    }
+
+    fn reportTurnedAway(self: *const Listener, reason: []const u8, detail: []const u8, count: u64) void {
         log.err("Connections to {s} could not be served ({s}{s}{s}). Clients turned away since the last report: {d}.", .{
             switch (self.kind) {
                 .tracker => "the tracker",
                 .local => "local management",
                 .remote => "remote management",
             },
-            @errorName(err),
+            reason,
             if (detail.len == 0) "" else ": ",
             detail,
             count,
@@ -437,6 +451,7 @@ pub const Listener = struct {
     /// time, because newcomers cannot enter while too many are leaving.
     pub fn sweep(self: *Listener, stopping: bool) bool {
         const time = self.now();
+        if (self.counters.turned_away.due(time)) |count| self.reportTurnedAway("as reported before", "", count);
         const stop_at = self.stop_at.load(.monotonic);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
