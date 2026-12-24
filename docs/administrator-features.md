@@ -119,9 +119,6 @@ passkey is not repeated in the response, the log, the audit log (operation
 [administrator guide](administrator-guide.md#moving-users-from-another-tracker)
 shows how to move users.
 
-An explicitly retained `legacy_shared` scope can exist in upgraded databases;
-operators should rotate it into separate HTTP and UDP credentials.
-
 ## 8. Per-user resource policy
 
 | Request | Purpose |
@@ -176,12 +173,12 @@ generation becomes visible. Historical accounting is preserved.
 
 | Request | Purpose |
 |---|---|
-| `GET accounting/users/<user>` | User totals, exact ratio, policy, and history summary |
+| `GET accounting/users/<user>` | User totals, exact ratio and policy |
 | `GET accounting/torrents/<torrent>` | Torrent totals |
 | `GET accounting/user-torrents/<user>/<torrent>` | One user/torrent aggregate |
-| `GET accounting/sessions` | Bounded recent/current session history |
-| `GET accounting/snatches` | Bounded completion and obligation records |
-| `GET accounting/reconcile` | Verify derived accounting consistency without writes |
+| `GET accounting/sessions` | Each client of a user on a torrent, with its last counters |
+| `GET accounting/snatches` | Completions and their seeding obligations |
+| `GET accounting/reconcile` | Compare the totals of users with those of their torrents. Changes nothing |
 | `POST accounting/adjust {"user","torrent"?,"upload_credit_delta","download_charge_delta","reason"}` | Audited manual correction (signed byte deltas) |
 
 Accounting features:
@@ -193,14 +190,14 @@ Accounting features:
 - completion deduplication;
 - raw and multiplier-adjusted totals;
 - seed-time accumulation;
-- durable sessions and snatches;
-- history-key fingerprinting;
-- periodic durable sync policy;
-- crash recovery and idempotent observation reduction;
+- durable totals, completions and the last counters of each client;
+- fingerprints of clients and addresses with a secret key;
+- every save synced to the drive;
+- a batch that is saved once is never counted twice, also after a crash;
 - fail-closed behavior when a required private observation cannot be retained.
 
-Manual adjustment never rewrites original observations; it adds an audited
-correction.
+An adjustment changes only the credited upload and the charged download, and stays as
+a record with its reason. The raw upload and download are what the client reported.
 
 ## 12. Ratio enforcement
 
@@ -242,7 +239,7 @@ are evaluated without blocking announce workers on database I/O.
 
 | Request | Purpose |
 |---|---|
-| `GET bonus/users/<user>` | Show point balance and bonus history summary |
+| `GET bonus/users/<user>` | Show point balance and bonus history |
 | `POST bonus {"user","action":"grant"\|"deduct","micropoints","upload_credit_bytes":null,"reason"}` | Audited manual grant or deduction |
 | `POST bonus {"user","action":"redeem","micropoints","upload_credit_bytes","reason"}` | Convert points into upload credit |
 | `GET bonus-policy` | Show accrual/redemption policy |
@@ -353,8 +350,7 @@ so one repeating evidence record cannot grow without bound.
 
 Held credits are listed with `GET held-credits` and restored with
 `POST held-credits/restore {"id","reason"}`.
-Restoration creates an audited accounting adjustment rather than mutating
-history.
+Restoring one creates an audited adjustment.
 
 ## 19. Reachability
 
@@ -375,12 +371,7 @@ Administrative properties:
 Reachability cannot prove NAT/firewall intent and should not be used as a sole
 automatic ban signal.
 
-## 20. Removed: dynamic settings
-
-The free-form `settings` records of earlier versions had no effect and are gone.
-Rows in an existing database are ignored.
-
-## 21. Audit
+## 20. Audit
 
 `GET audit` returns events newest first.
 
@@ -397,7 +388,7 @@ The bounded newest-first response includes:
 Raw administrator tokens, tracker passkeys, peer IDs, source addresses, and
 private keys are not included.
 
-## 22. Idempotency and transactions
+## 21. Idempotency and transactions
 
 Every management mutation requires an `Idempotency-Key` header (428 when
 missing). The WebUI generates a random key per confirmed change and keeps it
@@ -424,7 +415,7 @@ Control mutations:
 If publication fails after commit, readiness is cleared rather than serving
 known-stale private policy.
 
-## 23. Management API behavior
+## 22. Management API behavior
 
 The WebUI and automation use the versioned `/admin/v1/*` HTTP/JSON API.
 
@@ -444,7 +435,7 @@ The WebUI is the supported interactive operator interface. Automation
 clients must handle authentication, TLS verification, idempotency, and
 bounded response parsing themselves.
 
-## 24. Metrics and observability
+## 23. Metrics and observability
 
 ZOpenTracker exposes authenticated aggregate metrics for:
 
@@ -471,7 +462,7 @@ including a formatted uptime alongside `zopentracker_uptime_seconds`.
 Cardinality is intentionally bounded: no per-user, per-IP, per-peer,
 per-passkey, or per-torrent labels.
 
-## 25. Storage and durability
+## 24. Storage and durability
 
 libmdbx store capabilities (see [Storage](storage.md)):
 
@@ -483,13 +474,13 @@ libmdbx store capabilities (see [Storage](storage.md)):
 - bounded accounting batches;
 - online, compacted backup creation and verification;
 - durable control, accounting, audit, enforcement, and idempotency state;
-- crash-safe observation identifiers and reduction;
+- numbered accounting batches, so none is applied twice;
 - no storage access from tracker announce workers.
 
 Live swarms, sessions, and endpoints are intentionally not persisted. Clients
 repopulate them through normal announce after restart.
 
-## 26. Networking and scalability
+## 25. Networking and scalability
 
 Administrator-controlled performance features:
 
@@ -510,7 +501,7 @@ Administrator-controlled performance features:
 ZOpenTracker is a high-performance single-node tracker. It has no built-in
 cluster replication, consensus, or shared swarm-state protocol.
 
-## 27. Security boundaries
+## 26. Security boundaries
 
 Implemented:
 
