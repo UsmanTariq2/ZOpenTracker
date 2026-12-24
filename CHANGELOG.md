@@ -160,6 +160,9 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 - Clients that are turned away because memory has run out are now logged, at most
   once in ten seconds with their number. Before, most of them were only counted,
   and some had a line each.
+- With OpenSSL, a shortage of memory could stop the tracker, or leave it refusing
+  every HTTPS client until it was restarted. It now serves them again as soon as
+  there is memory.
 - A seeding policy with an extreme `deadline_seconds` or `completion_grace_seconds`
   stopped the accounting of everyone who completed the torrent, and a ratio policy with
   an extreme `restriction_seconds` stopped the ratio rules for all users. Both are now at
