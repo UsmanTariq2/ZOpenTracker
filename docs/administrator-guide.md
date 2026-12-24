@@ -842,7 +842,8 @@ runuser -u zopentracker -- zopentracker check && systemctl restart zopentracker
 ```
 
 An expired certificate counts as a problem, one that expires soon is only a
-warning. Whether the ports are free is not checked. The messages go to standard
+warning. A file that the tracker could not write to, or one that is in the way of the
+[conversion](#upgrade), is a problem too. Whether the ports are free is not checked. The messages go to standard
 error.
 
 ### Upgrade

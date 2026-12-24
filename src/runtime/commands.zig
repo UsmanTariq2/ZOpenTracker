@@ -10,6 +10,7 @@ const Store = zt.control_store.ControlStore;
 const mdbx = zt.control_store.mdbx;
 const partitions = zt.control_store.partitions;
 const database_split = @import("database_split.zig");
+const run_lock = @import("run_lock.zig");
 
 pub const Command = union(enum) {
     serve,
@@ -115,23 +116,26 @@ pub fn check(io: std.Io, arena: std.mem.Allocator, path: []const u8, argv: []con
 }
 
 fn checkDatabase(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) bool {
-    openAndCheck(io, arena, site, now) catch |err| {
+    const count = openAndCheck(io, arena, site, now) catch |err| {
         const path = site.shown(site.config.data.database_file);
-        if (err == error.SchemaUpgradeRequired) return checkUpgrade(io, site.database, path);
+        if (err == error.SchemaUpgradeRequired) return checkUpgrade(io, site.database, path) and canRename(io, site);
         if (err == error.DatabaseNotFound and zt.control_store.split.isWaiting(io, std.heap.smp_allocator, site.database)) {
             log.warn("A split of the database {s} was interrupted. The next start completes it.", .{path});
-            return true;
+            return canRename(io, site);
         }
         if (err != error.Explained) site.explain(io, err);
         return false;
     };
-    return true;
+    return canWrite(io, arena, site, count) catch outOfMemory();
 }
 
 /// Whether the next start can convert the database of an older version.
 fn checkUpgrade(io: std.Io, database: []const u8, path: []const u8) bool {
     const space = zt.control_store.upgrade.requirement(io, std.heap.smp_allocator, database) catch |err| {
-        explainDatabase(path, err);
+        switch (err) {
+            error.UpgradeKeptFileExists, error.UpgradeFileInTheWay => @import("database_upgrade.zig").explain(path, err),
+            else => explainDatabase(path, err),
+        }
         return false;
     } orelse return true;
     log.warn("The database {s} is from an older version. The next start converts it and keeps the old file.", .{path});
@@ -142,7 +146,47 @@ fn checkUpgrade(io: std.Io, database: []const u8, path: []const u8) bool {
     return false;
 }
 
-fn openAndCheck(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) !void {
+/// The tracker writes to all files of the database, and to a lock file for each.
+/// Opening a file for writing changes nothing. False if it reported a problem.
+fn canWrite(io: std.Io, arena: std.mem.Allocator, site: Site, count: usize) !bool {
+    const names = try zt.control_store.upgrade.Names.with(io, arena, site.database, "", "") orelse return true;
+    const shown = site.shown(site.config.data.database_file);
+    for (0..count + 1) |index| {
+        const part = if (index == 0) "" else try arena.dupe(u8, &partitions.suffix(@intCast(index - 1)));
+        for ([_][]const u8{ "", "-lck", run_lock.suffix }) |end| {
+            if (index != 0 and is(end, run_lock.suffix)) continue;
+            const path = try std.mem.concat(arena, u8, &.{ names.database, part, end });
+            if (std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write, .follow_symlinks = end.len == 0 })) |file| {
+                file.close(io);
+            } else |err| if (err == error.FileNotFound) {
+                if (!canRename(io, site)) return false;
+            } else {
+                log.err("The tracker must write to {s}{s}{s}, but cannot: {s}.", .{ shown, part, end, switch (err) {
+                    error.AccessDenied, error.PermissionDenied => "permission denied. Give the file to the user that runs the tracker, with the right to write",
+                    error.SymLinkLoop => "it is a link, which the tracker does not follow. Find out who made it, then delete the link",
+                    else => reasonFor(err),
+                } });
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Whether files can be created and renamed in the folder of the database.
+fn canRename(io: std.Io, site: Site) bool {
+    // Windows does not say so without a try.
+    if (builtin.os.tag == .windows) return true;
+    const folder = std.fs.path.dirname(site.database) orelse ".";
+    std.Io.Dir.cwd().access(io, folder, .{ .write = true, .execute = true }) catch |err| {
+        log.err("The tracker must create files in the folder {s}, but cannot: {s}.", .{ std.fs.path.dirname(site.shown(site.config.data.database_file)) orelse ".", reasonFor(err) });
+        return false;
+    };
+    return true;
+}
+
+/// The number of files beside the main one.
+fn openAndCheck(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) !usize {
     var store = try Store.open(std.heap.smp_allocator, site.database, true);
     defer store.close();
     try store.integrityCheck(arena);
@@ -165,6 +209,7 @@ fn openAndCheck(io: std.Io, arena: std.mem.Allocator, site: Site, now: i64) !voi
     var service: zt.management_service.Service = .{ .io = io, .allocator = arena, .store = &store, .partitions = &set };
     if (try service.adminAccessEnds(now)) |end| if (end == 0)
         log.warn("No administrator has a valid token, so nobody can manage this tracker. Stop it and run: zopentracker reset-admin NAME", .{});
+    return set.files.len;
 }
 
 fn checkCertificate(io: std.Io, arena: std.mem.Allocator, site: Site, label: []const u8, tls: zt.config.Tls, now: i64) bool {
@@ -204,7 +249,14 @@ fn checkSecrets(io: std.Io, arena: std.mem.Allocator, site: Site) bool {
         if (zt.accounting_history_key.load(io, arena, config.accounting.history_key_file)) |_| {
             log.field("Accounting key", "good", .{});
         } else |err| switch (err) {
-            error.FileNotFound => log.warn("The accounting key {s} is missing. Put it back from your backup if there is one; otherwise the next start creates a new key.", .{path}),
+            error.FileNotFound => {
+                log.warn("The accounting key {s} is missing. Put it back from your backup if there is one; otherwise the next start creates a new key.", .{path});
+                const folder = std.fs.path.dirname(config.accounting.history_key_file) orelse ".";
+                if (builtin.os.tag != .windows) std.Io.Dir.cwd().access(io, folder, .{ .write = true, .execute = true }) catch |failure| if (failure != error.FileNotFound) {
+                    log.err("The tracker cannot create {s}: {s}.", .{ path, reasonFor(failure) });
+                    good = false;
+                };
+            },
             error.InvalidHistoryKey, error.StreamTooLong => {
                 log.err("The accounting key {s} is damaged: it must have exactly 16 bytes. Put it back from your backup.", .{path});
                 good = false;
@@ -434,7 +486,7 @@ fn explainDatabase(path: []const u8, err: anyerror) void {
 
 /// The first start could not create `tracker-data`.
 pub fn explainFirstStart(io: std.Io, arena: std.mem.Allocator, err: anyerror) void {
-    const folder = @import("run_lock.zig").folderOf(io, arena, "tracker-data");
+    const folder = run_lock.folderOf(io, arena, "tracker-data");
     switch (err) {
         error.InvalidDataDirectory => log.err("tracker-data must be a directory, but something else has that name in {s}. Rename or move it.", .{folder}),
         error.FirstStartUnfinished => log.err("{s} already has a folder {s}. Either another first start is at work, or one was interrupted. If no tracker is starting, delete that folder and start again.", .{ folder, zt.bootstrap.staging }),

@@ -165,6 +165,15 @@ test "commands: a database of 0.3.2 is converted at the start, and is still ther
     const refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
     try t.check(refused.waitFor(20_000) != null, "the tracker started", .{});
     try t.expectContains(refused.log(), "that file exists already. It is never replaced");
+    // `check` knows, and leaves everything as it is.
+    try expect(try command(h, &.{"check"}), 1, &.{ "that file exists already", "Problems were found" });
+    try h.copyFile(kept, h.path("old.db"));
+    try h.deleteFile(kept);
+    _ = try h.bootstrap(h.path("other"), "admin");
+    try h.copyFile(h.path("other/zopentracker.db"), h.path(Site.database ++ ".upgrade"));
+    try expect(try command(h, &.{"check"}), 1, &.{ "another database has it", "Problems were found" });
+    try t.check(std.mem.eql(u8, old, try h.readFile(h.path(Site.database))) and h.exists(h.path(Site.database ++ ".upgrade")), "check changed files", .{});
+    try h.copyFile(h.path("old.db"), kept);
     try t.check(std.mem.eql(u8, old, try h.readFile(kept)) and std.mem.eql(u8, old, try h.readFile(h.path(Site.database))), "a file was changed", .{});
 }
 
@@ -758,6 +767,7 @@ test "commands: a tracker in another PID namespace counts as running" {
     const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
     try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 1, &.{ "The tracker is running", "Nothing was changed" });
     _ = try site.api.get("health");
+    try refuseStart(h, h.root, &.{"A tracker is already running in the folder"});
     running.forceKill();
 }
 
@@ -903,4 +913,26 @@ test "commands: a start without its folder or settings names them" {
     try std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o500), .{});
     defer std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o700), .{}) catch {};
     try refuseStart(h, locked, &.{ "Cannot create the folder tracker-data in", locked, "permission denied" });
+}
+
+test "commands: check finds files that the tracker cannot write to" {
+    const h = try Harness.create("read-only");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    if (is_windows or (t.is_linux and std.os.linux.geteuid() == 0)) return error.SkipZigTest;
+    const site = try Site.init(h);
+    try site.stop(try site.start());
+    const cwd = std.Io.Dir.cwd();
+    const database = h.path(Site.database);
+    try cwd.setFilePermissions(h.io, database, .fromMode(0o400), .{});
+    try expect(try command(h, &.{"check"}), 1, &.{ "must write to tracker-data/zopentracker.db, but cannot", "Problems were found" });
+    try refuseStart(h, h.root, &.{"zopentracker.db: permission denied"});
+    try cwd.setFilePermissions(h.io, database, .fromMode(0o600), .{});
+    // The lock files are there, so the folder matters only without them.
+    const folder = h.path("tracker-data");
+    try h.deleteFile(h.fmt("{s}.running-lck", .{database}));
+    try cwd.setFilePermissions(h.io, folder, .fromMode(0o500), .{});
+    defer cwd.setFilePermissions(h.io, folder, .fromMode(0o700), .{}) catch {};
+    try expect(try command(h, &.{"check"}), 1, &.{"must create files in the folder tracker-data"});
+    try refuseStart(h, h.root, &.{"permission denied"});
 }

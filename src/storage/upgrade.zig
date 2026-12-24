@@ -164,11 +164,17 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, path: []const u8, listener:
 }
 
 /// The space that converting `path` needs. Null if it needs no conversion.
+/// Fails like `run` if a file is in the way.
 pub fn requirement(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !?Space {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const names = try Names.init(io, arena.allocator(), path) orelse return null;
     if (try peekFormat(allocator, names.database) != 1) return null;
+    if (exists(io, names.kept)) return error.UpgradeKeptFileExists;
+    // A start that is converting it right now has it open.
+    if (exists(io, names.new)) if (inspect(allocator, names.new, mark_key)) |mark| {
+        if (mark == .foreign) return error.UpgradeFileInTheWay;
+    } else |_| {};
     // Beside a running tracker, too.
     var store = try Store.openAnyFormat(allocator, names.database);
     defer store.close();

@@ -63,7 +63,7 @@ fn finished(_: ?*anyopaque, end: upgrade.Finish) void {
         log.warn("The old database had {d} damaged records, such as sessions or completions. They could not be read and are missing in the new one.", .{end.left_out});
 }
 
-fn explain(path: []const u8, err: anyerror) void {
+pub fn explain(path: []const u8, err: anyerror) void {
     switch (err) {
         error.NoSpaceForUpgrade => {
             const space = upgrade.last_space;
