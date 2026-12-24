@@ -17,8 +17,10 @@ comptime {
         @compileError("refresh Mbed TLS and its pinned TF-PSA-Crypto 1.3.0 sources together");
 }
 
-/// What `zot_tls_handshake` returns if memory ran out.
+/// Failures that are not the client's: memory ran out, or something else went
+/// wrong inside the library.
 pub const zot_tls_no_memory: c_int = c.PSA_ERROR_INSUFFICIENT_MEMORY;
+pub const zot_tls_internal: c_int = c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
 
 pub const ZOT_TLS_MIN_1_2: c_int = 12;
 pub const ZOT_TLS_MIN_1_3: c_int = 13;

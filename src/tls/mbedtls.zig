@@ -41,6 +41,8 @@ pub const Error = error{
     SessionFailed,
     HandshakeFailed,
     OutOfMemory,
+    /// Something went wrong inside the library, and not because of the client.
+    LibraryFailed,
     ReadFailed,
     WriteFailed,
     /// Repeat the call when the connection can be read, or written.
@@ -192,8 +194,7 @@ pub const Session = struct {
         error_buffer: *[error_buffer_length]u8,
     ) Error!void {
         const result = c.zot_tls_handshake(self.handle, error_buffer, error_buffer.len);
-        if (result == c.zot_tls_no_memory) return error.OutOfMemory;
-        try checkWants(result);
+        try check(result);
         if (result != 0) return error.HandshakeFailed;
     }
 
@@ -209,7 +210,7 @@ pub const Session = struct {
             error_buffer,
             error_buffer.len,
         );
-        try checkWants(amount);
+        try check(amount);
         if (amount < 0) return error.ReadFailed;
         return @intCast(amount);
     }
@@ -228,12 +229,14 @@ pub const Session = struct {
             error_buffer,
             error_buffer.len,
         );
-        try checkWants(amount);
+        try check(amount);
         if (amount <= 0) return error.WriteFailed;
         return @intCast(amount);
     }
 
-    fn checkWants(result: isize) Error!void {
+    fn check(result: isize) Error!void {
+        if (result == c.zot_tls_no_memory) return error.OutOfMemory;
+        if (result == c.zot_tls_internal) return error.LibraryFailed;
         if (result == c.ZOT_TLS_WANT_READ) return error.WantRead;
         if (result == c.ZOT_TLS_WANT_WRITE) return error.WantWrite;
     }

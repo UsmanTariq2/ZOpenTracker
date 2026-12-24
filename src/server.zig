@@ -829,7 +829,7 @@ pub const Server = struct {
         } else if (handshake) _ = self.metrics.management_tls_handshake_failures.fetchAdd(1, .monotonic);
         switch (err) {
             // The client did nothing wrong then.
-            error.OutOfMemory, error.SystemResources, error.SessionFailed => return connection.owner.turnedAway(err, connection.tlsError()),
+            error.OutOfMemory, error.SystemResources, error.SessionFailed, error.LibraryFailed => return connection.owner.turnedAway(err, connection.tlsError()),
             else => {},
         }
         log.debug("{s} ended: {s} {s}", .{
