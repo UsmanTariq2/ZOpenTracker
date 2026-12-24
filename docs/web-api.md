@@ -9,9 +9,8 @@ issues one. Remote operators use the same path on the
 separate TLS management listener when enabled. Use a trusted certificate and
 the hostname covered by that certificate. Never put a token in a URL.
 
-The original design excluded a web application. The new console serves operators
-through the existing management listeners, with no web routes on the public
-BitTorrent listener. The only unauthenticated pages are the static shell at
+The console is served by the management listeners. The public BitTorrent listener has
+no web routes. The only unauthenticated pages are the static shell at
 `/admin` and `/admin/`, its stylesheet at `/admin/app.css` and its script at
 `/admin/app.js`. These assets carry no server data. The API authenticates
 every request independently. The console uses same-origin fetches and keeps
@@ -55,7 +54,7 @@ with a Node runtime that can execute TypeScript directly. Playwright Core
 uses that executable and receives a temporary token through standard input.
 
 ```sh
-ZOT_BROWSER=/opt/brave.com/brave-origin/brave zig build webui-e2e
+ZOT_BROWSER=/path/to/chromium zig build webui-e2e
 ```
 
 The headless browser checks sign-in, every navigation link, confirmed user
@@ -193,24 +192,23 @@ operation set. For authorization failures expect HTTP 401 and
 
 The standalone service owns the listeners and credentials. A
 [core-only embedding](embedding.md) owns its own state and has no management
-listener, database or automatic connection to this dashboard. A host that
-wants the standalone service's administrative semantics can call the
-authenticated HTTP API of a running service. Its peer state is separate
-from any in-process tracker instances.
+listener, database or connection to this dashboard. A host that embeds the
+[full service](embedding.md#embedded-profile-full-service-with-in-process-management)
+sends the same requests with a function call instead of a socket.
 
 | Responsibility | Implementation | Invariant |
 | --- | --- | --- |
-| Connections and assets | [Server](../src/server.zig), `adminTask`, `remoteManagementHandshakeTask`, `remoteManagementWorkerTask`, `handleManagement` | Loopback and remote TLS use the same dispatcher. Only the fixed static GET paths bypass bearer authentication. |
+| Connections and assets | [Server](../src/server.zig), `connectionTask` and `handleManagement` | Loopback and remote TLS share workers of their own and the same dispatcher. Only the fixed static GET paths bypass bearer authentication. |
 | Framing and parsing | [Protocol](../src/management/protocol.zig), `requiredLength` and `parse` | Bound input before JSON decoding. Borrowed request slices live only while the request buffer remains valid. |
-| Route and page validation | [Paging](../src/management/page.zig), `Resource.fromPath` and `Page.parse` | Only declared list resources accept cursor arguments. No arbitrary client-supplied SQL identifiers or sort expressions. |
-| Identity and queries | [Service](../src/management/service.zig), `authenticate` and `listPage` | Authenticate before dispatch. Bind query parameters, redact secrets and finish each bounded response before releasing the service gate. |
+| Route and page validation | [Paging](../src/management/page.zig), `Resource.fromPath` and `Page.parse` | Only declared list resources accept cursor arguments. The client cannot choose a sort order or a filter. |
+| Identity and queries | [Service](../src/management/service.zig), `authenticate` and `listPage` | Authenticate before dispatch. Redact secrets and finish each bounded response before releasing the service gate. |
 | Mutations | [Server handlers](../src/server.zig) and [service transactions](../src/management/service.zig) | Check the body, idempotency key and authenticated principal. Persist the change, audit record and sanitized replay result together for transactional management writes. |
 | Runtime policy | [Control cache](../src/control/cache.zig), `Snapshot.build`, and `Server.publishControlState` | Publish a complete generation to the tracker. On publication failure mark the control plane unready and block private disclosure until recovery. |
 | Client presentation | [Browser](../webui/main.tsx) and [test client](../tests/integration/harness.zig) | Keep credentials out of request paths. Do not let response rendering decide authorization or commit state. |
 
-The service mutex serializes control database work. Additional network workers
-can make concurrent progress on handshakes and sockets, while SQL and snapshot
-construction still contend for that mutex. Keep a single list query bounded.
+The service mutex serializes work on the control database. Workers go on with
+handshakes and sockets meanwhile, but reads, changes and snapshots wait for that
+mutex. Keep a single list query bounded.
 A page uses a key range and a one-row lookahead. The response writer reserves
 4 KiB before beginning another row, which accommodates the longest escaped
 reasons. When adding wider rows, test worst-case encoded size
