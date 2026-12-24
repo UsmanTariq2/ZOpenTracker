@@ -6,7 +6,7 @@ safety checks.
 
 - **Host:** AMD Ryzen 7 9700X (8 cores, 16 threads), 30 GiB RAM, Fedora 45,
   Linux 7.3.10, Zig 0.17.1. A desktop session and other programs were running, with a
-  load of 4 to 6 during the UDP runs.
+  load average of 4 before the UDP runs.
 - **Network:** loopback in a network namespace of its own, rate limits off.
 - **Clients:** 8 `zopentracker-loadgen` processes on CPUs 8–15, which are the second
   threads of the cores the tracker used.
@@ -23,10 +23,10 @@ addresses, 2,048 swarms.
 | 1 | 804,000 | 751,000 – 807,000 | 931 ns |
 | 2 | 1,201,000 | 1,163,000 – 1,249,000 | 1,250 ns |
 | 4 | 1,998,000 | 1,979,000 – 2,003,000 | 1,475 ns |
-| 8 | 2,092,000 | 2,076,000 – 2,131,000 | 2,837 ns |
+| 8 | 2,092,000 | 2,076,000 – 2,131,000 | 2,825 ns |
 
-The CPU time is that of the median run or of a run next to it. The clients asked for
-no peers, so each reply carries the swarm counts only. With 8 workers, clients and
+The CPU time is that of the median run. The clients asked for no peers, so each reply
+carries the swarm counts only. With 8 workers, clients and
 tracker share all cores, so the clients limit that row.
 
 ## Memory
@@ -39,7 +39,7 @@ workers, 6 seconds after its start.
 | Build | Idle | With 1 million peers | Per peer, whole process | Per peer, without the idle process |
 | --- | ---: | ---: | ---: | ---: |
 | `linux-musl-standard` (static, Mbed TLS) | 19 MB | 368 MB | 362 bytes | 343 bytes |
-| `x86_64-linux-gnu`, Mbed TLS | 22 MB | 370 MB | 365 bytes | 344 bytes |
+| `x86_64-linux-gnu`, Mbed TLS | 22 MB | 370 MB | 365 bytes | 343 bytes |
 | Native Linux build with OpenSSL 4 and HTTP/3 | 27 MB | 376 MB | 370 bytes | 343 bytes |
 | `zig build release-fast`, for comparison | – | 355 MB | 349 bytes | 323 bytes |
 
