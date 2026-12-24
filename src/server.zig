@@ -496,6 +496,7 @@ pub const Server = struct {
         try self.reachability_tasks.await(self.io);
         try self.connection_tasks.await(self.io);
         try self.full_scrape_tasks.await(self.io);
+        for ([_]*ConnectionGroup{ &tracker_group, &management_group }) |group| for (group.listeners) |*item| item.reportRest();
         if (self.accounting) |pipeline| {
             pipeline.requestStopWithin(stop_times.forSaving(std.Io.Clock.awake.now(self.io).toMilliseconds() - stopped_at));
             try self.accounting_tasks.await(self.io);

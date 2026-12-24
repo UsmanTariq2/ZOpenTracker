@@ -678,6 +678,12 @@ fn recoverFromShortage() !void {
         try t.check(t.startsWith(answer, "HTTP/1.1 404"), "not served: {s}", .{answer});
     }
     try t.apiShutdown(m.api(), p, 14_000);
+    // The last ones are reported at the stop.
+    var logged: usize = 0;
+    var lines = std.mem.splitSequence(u8, p.log(), "Clients turned away since the last report: ");
+    _ = lines.first();
+    while (lines.next()) |line| logged += try std.fmt.parseInt(usize, line[0..std.mem.findNone(u8, line, "0123456789").?], 10);
+    try t.check(logged >= refused, "{d} clients were refused, but only {d} logged", .{ refused, logged });
 }
 
 /// Limits what `writableMemory` counts. A limit on addresses would not do: libc
