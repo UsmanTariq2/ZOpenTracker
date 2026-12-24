@@ -4181,8 +4181,8 @@ pub const Server = struct {
                 "428 Precondition Required",
                 "idempotency_key_required",
             );
-        const nothing = try self.parseBody(struct {}, stream, request.body) orelse return;
-        nothing.deinit();
+        if (!std.mem.eql(u8, std.mem.trim(u8, request.body, " \t\r\n"), "{}"))
+            return self.refuseBody(stream, request.body, &.{}, error.UnknownField, request.body.len);
         const action: management_service.ServiceAction =
             if (std.mem.eql(
                 u8,
@@ -5350,8 +5350,8 @@ pub const Server = struct {
                 "428 Precondition Required",
                 "idempotency_key_required",
             );
-        const nothing = try self.parseBody(struct {}, stream, request.body) orelse return;
-        nothing.deinit();
+        if (!std.mem.eql(u8, std.mem.trim(u8, request.body, " \t\r\n"), "{}"))
+            return self.refuseBody(stream, request.body, &.{}, error.UnknownField, request.body.len);
         var request_digest: [32]u8 = undefined;
         var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
         request_hasher.update("POST\x00");
@@ -5627,16 +5627,18 @@ pub const Server = struct {
             .ignore_unknown_fields = false,
             .duplicate_field_behavior = .@"error",
         }) catch |err| {
-            const problem = management_protocol.bodyProblem(self.allocator, body, comptime management_protocol.requiredFields(Body), err, scanner.cursor);
-            const field = problem.field orelse {
-                try self.sendManagementError(stream, "400 Bad Request", problem.code);
-                return null;
-            };
-            var buffer: [256]u8 = undefined;
-            const text = try std.fmt.bufPrint(&buffer, "{{\"ok\":false,\"error\":{{\"code\":\"{s}\",\"field\":\"{s}\"}}}}", .{ problem.code, field });
-            try self.sendHttp(stream, "400 Bad Request", "application/json", text);
+            try self.refuseBody(stream, body, comptime management_protocol.requiredFields(Body), err, scanner.cursor);
             return null;
         };
+    }
+
+    // Not a part of the function above, which exists once for each body.
+    noinline fn refuseBody(self: *Server, stream: *transport.Stream, body: []const u8, required: []const []const u8, err: anyerror, offset: usize) !void {
+        const problem = management_protocol.bodyProblem(self.allocator, body, required, err, offset);
+        const field = problem.field orelse return self.sendManagementError(stream, "400 Bad Request", problem.code);
+        var buffer: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{{\"ok\":false,\"error\":{{\"code\":\"{s}\",\"field\":\"{s}\"}}}}", .{ problem.code, field });
+        try self.sendHttp(stream, "400 Bad Request", "application/json", text);
     }
 
     fn publishControlState(self: *Server) !void {
