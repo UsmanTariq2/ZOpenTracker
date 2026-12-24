@@ -138,7 +138,7 @@ Every connection is an open file. At start, ZOpenTracker raises its own limit as
 far as the system allows. If that is not enough for `max_connections`, it says
 so in the log and accepts fewer. The systemd unit in `deploy/` sets
 `LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus what it has sent
-of its request, up to 16 KB. TLS adds 30 to 40 KB, or up to 60 KB during the
+of its request, up to 16 KB. TLS adds 30 to 50 KB, or up to 90 KB during the
 handshake. The system needs memory of its own for each connection.
 
 On Linux, the number of waiting connections has no effect on speed. Windows and
