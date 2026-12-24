@@ -119,10 +119,7 @@ source addresses and any private identity checks. This module can be linked
 without libc, libmdbx or mbedTLS. The full `zopentracker` module exports the
 same API under `embedded`. Import one of these two modules in a program.
 
-The original design used “embedded” for its (then SQLite) storage. This API adds an
-in-process data plane while retaining the original separation between
-network parsing, sharded peer state and durable policy. The standalone
-server owns the management UI, TLS, SQL accounting, enforcement, audit,
+The standalone server owns the management UI, TLS, accounting, enforcement, audit,
 reachability and service lifecycle. An embedded instance has independent,
 volatile state. It never connects to a running server or its database.
 
