@@ -10,6 +10,8 @@
  * The Zig Windows GNU toolchain supplies the Winpthreads implementation. */
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_PTHREAD
+/* Lets the standalone program use its own allocator here as well. */
+#define MBEDTLS_PLATFORM_MEMORY
 
 #undef PSA_WANT_ALG_CBC_NO_PADDING
 #undef PSA_WANT_ALG_CBC_PKCS7

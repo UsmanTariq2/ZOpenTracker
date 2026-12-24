@@ -47,6 +47,8 @@ const ssl_options: u64 = (1 << 14) | // SSL_OP_NO_TICKET
 /// `ZOT_TLS_WANT_READ` when they would block, whichever of the two they are.
 pub const ZOT_TLS_WANT_READ = -2;
 pub const ZOT_TLS_WANT_WRITE = -3;
+/// What `zot_tls_handshake` returns if memory ran out.
+pub const zot_tls_no_memory = -4;
 
 pub const zot_tls_recv_fn = ?*const fn (?*anyopaque, [*c]u8, usize) callconv(.c) isize;
 pub const zot_tls_send_fn = ?*const fn (?*anyopaque, [*c]const u8, usize) callconv(.c) isize;
@@ -80,6 +82,12 @@ fn setOpenSslError(buffer: [*c]u8, length: usize, fallback: []const u8) void {
         if (code == 0) setMessage(buffer, length, fallback) else c.ERR_error_string_n(code, buffer, length);
     }
     c.ERR_clear_error();
+}
+
+/// The first error is the cause; those after it only pass it on.
+fn outOfMemory() bool {
+    const reason = c.ERR_reason_error_string(c.ERR_peek_error()) orelse return false;
+    return std.mem.eql(u8, std.mem.span(reason), "malloc failure");
 }
 
 // ------------------------------------------------------------ shared policy
@@ -292,8 +300,9 @@ pub fn zot_tls_handshake(session: ?*zot_tls_session, error_buffer: [*c]u8, error
     c.ERR_clear_error();
     if (c.SSL_accept(value.ssl) != 1) {
         if (wants(value)) |want| return want;
+        const no_memory = outOfMemory();
         setOpenSslError(error_buffer, error_buffer_length, "TLS handshake failed");
-        return -1;
+        return if (no_memory) zot_tls_no_memory else -1;
     }
     setMessage(error_buffer, error_buffer_length, "");
     return 0;

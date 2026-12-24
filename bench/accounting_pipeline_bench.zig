@@ -7,7 +7,8 @@
 //! interval. `--merging` waits the usual five seconds instead, in which the same
 //! sessions announce many times. That shows the cost of the code, not the speed
 //! of a real tracker. `--rate N` sends N announces a second and commits every five
-//! seconds, as a tracker does.
+//! seconds, as a tracker does. `--split` does the same on a split site, where a
+//! batch stays smaller than the sessions of the smallest file.
 const std = @import("std");
 const zt = @import("zopentracker");
 
@@ -35,62 +36,42 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(lock_path);
     defer cleanup(init.io, database_path, lock_path);
 
-    var initialized = try zt.control_store.ControlStore.initialize(
-        allocator,
-        database_path,
-        1,
-    );
-    initialized.close();
+    {
+        var initialized = try zt.control_store.ControlStore.initialize(
+            allocator,
+            database_path,
+            1,
+        );
+        defer initialized.close();
+        try addSite(&initialized, options);
+    }
+    if (options.split) try zt.control_store.split.run(init.io, allocator, database_path, .{});
 
     const limit = (zt.accounting_pipeline.Options{}).pending_limit;
+    const separate = !options.merging and options.rate == 0;
+    const pairs = if (separate) try countPairs(allocator, options) else limit;
+    // A batch exceeds the limit by what one round takes, which is much for a
+    // small file.
+    const round = if (separate and options.split) std.math.clamp(pairs / 4, 1, 4096) else 4096;
     var pipeline = try zt.accounting_pipeline.Pipeline.init(
         init.io,
         allocator,
         database_path,
         .{
             .queue_capacity = 16_384,
-            .maximum_batch = 4096,
+            .maximum_batch = round,
             .commit_interval_milliseconds = 5000,
-            .pending_limit = if (options.merging or options.rate != 0) limit else @min(limit, try countPairs(allocator, options)),
+            .pending_limit = if (separate and options.split)
+                // Each file has a 32nd of the limit.
+                @min(limit, (pairs - round) * 32)
+            else
+                @min(limit, pairs),
             .database_busy_timeout_milliseconds = 100,
             .wal_checkpoint_bytes = 16 * 1024 * 1024,
             .wal_checkpoint_interval_seconds = 60,
         },
     );
     defer pipeline.deinit();
-    {
-        const model = zt.control_store.model;
-        var tx = try pipeline.store.write();
-        defer tx.deinit();
-        for (1..options.users + 1) |id| {
-            var name: [32]u8 = undefined;
-            _ = try model.createUser(&tx, .{
-                .id = @intCast(id),
-                .name = try std.fmt.bufPrint(&name, "benchmark-{d}", .{id}),
-                .created_at = 1,
-            });
-        }
-        for (1..options.torrents + 1) |id| {
-            var info_hash: [20]u8 = @splat(0);
-            std.mem.writeInt(u64, info_hash[0..8], std.hash.int(@as(u64, id)), .big);
-            _ = try model.Torrents.insert(&tx, .{
-                .id = @intCast(id),
-                .info_hash = info_hash,
-                .size_bytes = 1,
-                .access = .private,
-                .created_at = 1,
-                .updated_at = 1,
-            });
-        }
-        if (options.bonus) {
-            var bonus = (try model.BonusPolicies.get(&tx, .{@as(i64, 1)})).?;
-            bonus.enabled = true;
-            bonus.micropoints_per_seed_hour = 1000;
-            try model.BonusPolicies.update(&tx, bonus);
-        }
-        try tx.commit();
-    }
-
     var tasks: std.Io.Group = .init;
     try tasks.concurrent(init.io, zt.accounting_pipeline.Pipeline.run, .{
         &pipeline,
@@ -137,13 +118,13 @@ pub fn main(init: std.process.Init) !void {
         init.io,
         database_path,
         .{},
-    )).size;
+    )).size + try pipeline.partitions.size();
     const admission_elapsed = admitted - started;
     const durable_elapsed = durable - started;
 
     std.debug.print(
         \\ZOpenTracker durable accounting pipeline benchmark
-        \\workload: {s}{s}, {d} observations, {d} sessions, {d} users, {d} torrents
+        \\workload: {s}{s}{s}, {d} observations, {d} sessions, {d} users, {d} torrents
         \\admission: {d:.0} observation/s, {d:.1} ns/observation
         \\durable: {d:.0} observation/s, {d:.1} ns/observation
         \\commits: {d} batches, {d:.1} observations/batch
@@ -158,6 +139,7 @@ pub fn main(init: std.process.Init) !void {
     , .{
         if (options.rate != 0) "private tracker, steady" else if (options.merging) "private tracker, announces of a session share writes" else "private tracker, nothing merges",
         if (options.bonus) " with bonus" else "",
+        if (options.split) ", split site" else "",
         options.operations,
         options.sessions,
         options.users,
@@ -182,6 +164,39 @@ pub fn main(init: std.process.Init) !void {
         database_bytes / 1_000_000,
         settler.intervals,
     });
+}
+
+fn addSite(store: *zt.control_store.Store, options: Options) !void {
+    const model = zt.control_store.model;
+    var tx = try store.write();
+    defer tx.deinit();
+    for (1..options.users + 1) |id| {
+        var name: [32]u8 = undefined;
+        _ = try model.createUser(&tx, .{
+            .id = @intCast(id),
+            .name = try std.fmt.bufPrint(&name, "benchmark-{d}", .{id}),
+            .created_at = 1,
+        });
+    }
+    for (1..options.torrents + 1) |id| {
+        var info_hash: [20]u8 = @splat(0);
+        std.mem.writeInt(u64, info_hash[0..8], std.hash.int(@as(u64, id)), .big);
+        _ = try model.Torrents.insert(&tx, .{
+            .id = @intCast(id),
+            .info_hash = info_hash,
+            .size_bytes = 1,
+            .access = .private,
+            .created_at = 1,
+            .updated_at = 1,
+        });
+    }
+    if (options.bonus) {
+        var bonus = (try model.BonusPolicies.get(&tx, .{@as(i64, 1)})).?;
+        bonus.enabled = true;
+        bonus.micropoints_per_seed_hour = 1000;
+        try model.BonusPolicies.update(&tx, bonus);
+    }
+    try tx.commit();
 }
 
 /// The announces a private tracker settles bonus points for, in the time of the
@@ -224,15 +239,21 @@ const Settler = struct {
     }
 };
 
-/// How many different users and torrents one round has.
+/// How many different users and torrents one round has, on a split site in the
+/// file with the fewest.
 fn countPairs(allocator: std.mem.Allocator, options: Options) !usize {
     var pairs: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
     defer pairs.deinit(allocator);
+    var files: [zt.control_store.partitions.count]usize = @splat(0);
     for (0..options.sessions) |index| {
         const item = makeObservation(@splat(0), index, options, 0);
-        try pairs.put(allocator, .{ item.principal_id, item.torrent_id }, {});
+        const entry = try pairs.getOrPut(allocator, .{ item.principal_id, item.torrent_id });
+        if (!entry.found_existing) files[zt.control_store.partitions.numberOf(@intCast(item.principal_id))] += 1;
     }
-    return pairs.count();
+    if (!options.split) return pairs.count();
+    const fewest = std.mem.min(usize, &files);
+    // Too few to keep the announces of a session apart.
+    return if (fewest < 2) error.InvalidArguments else fewest;
 }
 
 /// Zero where the system does not tell.
@@ -262,6 +283,7 @@ const Options = struct {
     /// Turns a bonus policy on and settles the points as well.
     bonus: bool = false,
     merging: bool = false,
+    split: bool = false,
     /// Announces per second. Zero is as fast as possible.
     rate: usize = 0,
 };
@@ -272,6 +294,10 @@ fn parseOptions(args: []const []const u8) !Options {
     next: while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--merging")) {
             result.merging = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[index], "--split")) {
+            result.split = true;
             continue;
         }
         if (std.mem.eql(u8, args[index], "--bonus")) {
@@ -300,7 +326,9 @@ fn parseOptions(args: []const []const u8) !Options {
         result.sessions == 0 or result.sessions > 2_000_000 or
         result.users == 0 or result.users > result.sessions or
         result.torrents == 0 or result.torrents > 1_000_000 or
-        result.seeder_percent > 100)
+        result.seeder_percent > 100 or
+        // The settling here knows one file only.
+        (result.split and result.bonus))
         return error.InvalidArguments;
     return result;
 }
@@ -383,6 +411,14 @@ fn cleanup(
     const cwd = std.Io.Dir.cwd();
     cwd.deleteFile(io, lock_path) catch {};
     cwd.deleteFile(io, database_path) catch {};
+    var buffer: [256]u8 = undefined;
+    for (0..zt.control_store.partitions.count) |number| for ([_][]const u8{ "", "-lck" }) |more| {
+        const suffix = zt.control_store.partitions.suffix(@intCast(number));
+        const file = std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{ database_path, &suffix, more }) catch continue;
+        cwd.deleteFile(io, file) catch {};
+    };
+    const kept = std.fmt.bufPrint(&buffer, "{s}{s}", .{ database_path, zt.control_store.split.kept_suffix }) catch return;
+    cwd.deleteFile(io, kept) catch {};
 }
 
 fn rate(operations: usize, elapsed_nanoseconds: i96) f64 {

@@ -21,6 +21,7 @@ const tls = @import("../tls/mbedtls.zig");
 const certificates = @import("certificates.zig");
 const poller = @import("poller.zig");
 const Poller = poller.Poller;
+const log = @import("../logging.zig");
 
 /// The network a connection counts against: an IPv4 /24 or an IPv6 /48. A /48
 /// can hold many customers of one provider, so it only decides who has to
@@ -172,7 +173,34 @@ pub const Options = struct {
 pub const Counters = struct {
     open: std.atomic.Value(usize) = .init(0),
     handshakes: std.atomic.Value(usize) = .init(0),
+    turned_away: TurnedAway = .{},
 };
+
+/// Limits the log to one line in a while about clients that are turned away.
+const TurnedAway = struct {
+    const interval_milliseconds = 10_000;
+
+    count: std.atomic.Value(u64) = .init(0),
+    /// When the next line may be written.
+    next: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
+
+    /// How many clients to report now, with this one. Null for no line.
+    fn note(self: *TurnedAway, now: i64) ?u64 {
+        _ = self.count.fetchAdd(1, .monotonic);
+        const next = self.next.load(.monotonic);
+        if (now < next or self.next.cmpxchgStrong(next, now + interval_milliseconds, .monotonic, .monotonic) != null) return null;
+        return self.count.swap(0, .monotonic);
+    }
+};
+
+test "clients turned away are reported once in ten seconds with their number" {
+    var turned_away: TurnedAway = .{};
+    try std.testing.expectEqual(1, turned_away.note(100_000));
+    for (0..5) |_| try std.testing.expectEqual(null, turned_away.note(109_999));
+    try std.testing.expectEqual(6, turned_away.note(110_000));
+    try std.testing.expectEqual(null, turned_away.note(111_000));
+    try std.testing.expectEqual(2, turned_away.note(500_000));
+}
 
 pub const Listener = struct {
     const max_slots = 16384;
@@ -280,7 +308,10 @@ pub const Listener = struct {
     /// Takes the connection in, if necessary in place of another. Null when
     /// there is no room; the caller closes the stream.
     pub fn enter(self: *Listener, stream: listener.TcpStream, network: u64) ?*Connection {
-        const connection = self.allocator.create(Connection) catch return null;
+        const connection = self.allocator.create(Connection) catch |err| {
+            self.turnedAway(err, "");
+            return null;
+        };
         const secure = self.options.certificate != null;
         connection.* = .{
             .watch = .{ .kind = .connection, .socket = stream.raw() },
@@ -309,6 +340,23 @@ pub const Listener = struct {
         self.deadlines.getPtr(connection.listed).append(&connection.by_deadline);
         _ = self.counters.open.fetchAdd(1, .monotonic);
         return connection;
+    }
+
+    /// Reports a client that was not served for lack of memory. There can be
+    /// thousands a second.
+    pub fn turnedAway(self: *Listener, err: anyerror, detail: []const u8) void {
+        const count = self.counters.turned_away.note(self.now()) orelse return;
+        log.err("Connections to {s} could not be served ({s}{s}{s}). Clients turned away since the last report: {d}.", .{
+            switch (self.kind) {
+                .tracker => "the tracker",
+                .local => "local management",
+                .remote => "remote management",
+            },
+            @errorName(err),
+            if (detail.len == 0) "" else ": ",
+            detail,
+            count,
+        });
     }
 
     /// Makes one waiting connection leave, to get its file back.

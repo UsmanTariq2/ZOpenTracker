@@ -68,6 +68,7 @@ fn command(init: std.process.Init, parsed: zt.commands.Parsed, args: []const [:0
             .check => return @intFromBool(!zt.commands.check(init.io, arena, path, args)),
             .backup => |output| return @intFromBool(!zt.commands.backup(init.io, arena, path, output, args)),
             .reset_admin => |name| return @intFromBool(!zt.commands.resetAdmin(init.io, arena, path, name, args)),
+            .database_split => return @intFromBool(!zt.commands.splitDatabase(init.io, arena, path, args)),
             .help => zt.commands.help,
             .version => "zopentracker " ++ zt.version.string ++ "\n",
         },
@@ -77,6 +78,7 @@ fn command(init: std.process.Init, parsed: zt.commands.Parsed, args: []const [:0
 }
 
 fn run(init: std.process.Init) !void {
+    try zt.tls.useOwnMemory();
     const lan = if (init.environ_map.get("ZOPENTRACKER_SETUP")) |setup| blk: {
         if (!std.mem.eql(u8, setup, "lan")) return error.UnknownSetup;
         break :blk true;

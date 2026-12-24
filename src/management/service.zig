@@ -8,6 +8,7 @@ const accounting_arithmetic = @import("../accounting/arithmetic.zig");
 const accounting_bonus = @import("../accounting/bonus.zig");
 const model = control_store.model;
 const Tx = control_store.Tx;
+const Readers = control_store.partitions.Readers;
 
 const paging = @import("page.zig");
 
@@ -267,10 +268,49 @@ const StoredHeuristicResponse = struct {
     expires_at: ?i64,
 };
 
+/// A change to the records of one user and to the main file.
+///
+/// On a split site those are two files. The one of the user is committed first,
+/// with the request in it. If the tracker stops before the main file follows,
+/// the same request finds what it did, changes nothing twice and only completes
+/// the rest.
+const Change = struct {
+    main: *Tx,
+    separate: ?Tx = null,
+    admin_id: i64,
+    request_id: []const u8,
+    digest: [32]u8,
+    now: i64,
+    /// An earlier attempt has changed the records already.
+    done: ?Done = null,
+
+    /// What the answer needs to know about it.
+    const Done = struct { id: i64 = 0, value: i64 = 0 };
+
+    fn deinit(self: *Change) void {
+        if (self.separate) |*tx| tx.deinit();
+    }
+
+    fn records(self: *Change) *Tx {
+        return if (self.separate) |*tx| tx else self.main;
+    }
+
+    /// The last thing before the commit of the main file.
+    fn commitRecords(self: *Change, done: Done) !void {
+        const tx = if (self.separate) |*own| own else return;
+        if (self.done != null) return;
+        const text = try std.json.Stringify.valueAlloc(tx.allocator(), done, .{});
+        try recordIdempotency(tx, self.admin_id, self.request_id, self.digest, 200, text, self.now);
+        try tx.commit();
+    }
+};
+
 pub const Service = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     store: *control_store.ControlStore,
+    /// The files with the records of the users, on a split site.
+    partitions: ?*control_store.partitions.Set = null,
     /// Protects the evaluator scan cursors below and nothing else. Reads use
     /// one MVCC read transaction and mutations are serialised by libmdbx's
     /// writer slot, so neither takes it: a request must never queue behind a
@@ -278,6 +318,9 @@ pub const Service = struct {
     gate: std.Io.Mutex = .init,
     ratio_scan_cursor: i64 = 0,
     obligation_scan_cursor: ObligationCursor = .{},
+    /// The file that each of these goes on with.
+    obligation_scan_file: usize = 0,
+    bonus_scan_file: usize = 0,
     /// Longest wait of a management mutation for the writer slot before it
     /// fails with error.DatabaseBusy (HTTP 503).
     write_timeout_milliseconds: u32 = 1000,
@@ -286,6 +329,42 @@ pub const Service = struct {
 
     fn beginWrite(self: *Service) !Tx {
         return self.store.writeWithin(self.io, self.write_timeout_milliseconds);
+    }
+
+    fn readers(self: *Service, main: *Tx) Readers {
+        return .{ .set = self.partitions, .main = main };
+    }
+
+    /// The files that have records of users: the only one, or all but the main
+    /// one.
+    fn recordStores(self: *Service) []control_store.Store {
+        if (self.partitions) |set| if (set.files.len != 0) return set.files;
+        return self.store[0..1];
+    }
+
+    /// Starts to change the records of `user_id` for a request of an
+    /// administrator, inside the write transaction `main`.
+    fn beginChange(
+        self: *Service,
+        main: *Tx,
+        user_id: i64,
+        admin_id: i64,
+        request_id: []const u8,
+        request_digest: [32]u8,
+        now: i64,
+    ) !Change {
+        var change: Change = .{ .main = main, .admin_id = admin_id, .request_id = request_id, .digest = request_digest, .now = now };
+        const stores = self.recordStores();
+        if (stores.len == 1) return change;
+        change.separate = try stores[control_store.partitions.numberOf(user_id)].writeWithin(self.io, self.write_timeout_milliseconds);
+        errdefer change.deinit();
+        const own = &change.separate.?;
+        if (try model.Idempotency.get(own, .{ admin_id, request_id })) |row| if (row.expires_at > now) {
+            if (!std.crypto.timing_safe.eql([32]u8, row.request_digest, request_digest)) return error.IdempotencyConflict;
+            change.done = std.json.parseFromSliceLeaky(Change.Done, own.allocator(), row.response_json, .{}) catch
+                return error.InvalidIdempotencyRecord;
+        };
+        return change;
     }
 
     fn beginBackgroundWrite(self: *Service) !Tx {
@@ -1242,8 +1321,11 @@ pub const Service = struct {
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, identifier);
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
-        const totals = try model.userTotals(&tx, user);
-        const active_sessions = try countActiveSessions(&tx, user_id);
+        var files = self.readers(&tx);
+        defer files.deinit();
+        const records = try files.of(user_id);
+        const totals = try model.userTotals(records, user);
+        const active_sessions = try countActiveSessions(records, user_id);
         var writer = std.Io.Writer.fixed(output);
         try writer.print(
             "{{\"ok\":true,\"user\":{{\"id\":{d},\"name\":{f}," ++
@@ -1301,39 +1383,44 @@ pub const Service = struct {
         else
             null;
 
-        // Every change below belongs to one write transaction: a deduction
-        // that would make an aggregate negative fails its CHECK and rolls
-        // the immutable adjustment record back as well.
+        // Every change to the user's records belongs to one write transaction: a
+        // deduction that would make an aggregate negative fails its CHECK and
+        // rolls the immutable adjustment record back as well.
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
-        var global = try model.userTotals(&tx, user);
-        global.credited_uploaded = std.math.add(i64, global.credited_uploaded, upload_credit_delta) catch
-            return error.DatabaseConstraintOrWriteFailed;
-        global.charged_downloaded = std.math.add(i64, global.charged_downloaded, download_charge_delta) catch
-            return error.DatabaseConstraintOrWriteFailed;
-        global.updated_at = now;
-        upsert(model.UserTotalsTable, &tx, global) catch |err| return mapConstraint(err);
-
-        if (torrent_id) |id| {
-            var per_torrent = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, id }) orelse
-                model.UserTorrentTotals{ .user_id = user_id, .torrent_id = id, .last_activity_at = now };
-            per_torrent.credited_uploaded = std.math.add(i64, per_torrent.credited_uploaded, upload_credit_delta) catch
+        var change = try self.beginChange(&tx, user_id, principal.admin_id, request_id, request_digest, now);
+        defer change.deinit();
+        const records = change.records();
+        const adjustment_id = if (change.done) |done| done.id else adjusted: {
+            var global = try model.userTotals(records, user);
+            global.credited_uploaded = std.math.add(i64, global.credited_uploaded, upload_credit_delta) catch
                 return error.DatabaseConstraintOrWriteFailed;
-            per_torrent.charged_downloaded = std.math.add(i64, per_torrent.charged_downloaded, download_charge_delta) catch
+            global.charged_downloaded = std.math.add(i64, global.charged_downloaded, download_charge_delta) catch
                 return error.DatabaseConstraintOrWriteFailed;
-            per_torrent.last_activity_at = @max(per_torrent.last_activity_at, now);
-            upsert(model.UserTorrentTotalsTable, &tx, per_torrent) catch |err| return mapConstraint(err);
-        }
+            global.updated_at = now;
+            upsert(model.UserTotalsTable, records, global) catch |err| return mapConstraint(err);
 
-        const adjustment = try insertRow(model.ManualAdjustments, &tx, .{
-            .user_id = user_id,
-            .torrent_id = torrent_id,
-            .upload_credit_delta = upload_credit_delta,
-            .download_charge_delta = download_charge_delta,
-            .admin_id = principal.admin_id,
-            .reason = reason,
-            .created_at = now,
-        });
-        const adjustment_id = adjustment.id;
+            if (torrent_id) |id| {
+                var per_torrent = try model.UserTorrentTotalsTable.get(records, .{ user_id, id }) orelse
+                    model.UserTorrentTotals{ .user_id = user_id, .torrent_id = id, .last_activity_at = now };
+                per_torrent.credited_uploaded = std.math.add(i64, per_torrent.credited_uploaded, upload_credit_delta) catch
+                    return error.DatabaseConstraintOrWriteFailed;
+                per_torrent.charged_downloaded = std.math.add(i64, per_torrent.charged_downloaded, download_charge_delta) catch
+                    return error.DatabaseConstraintOrWriteFailed;
+                per_torrent.last_activity_at = @max(per_torrent.last_activity_at, now);
+                upsert(model.UserTorrentTotalsTable, records, per_torrent) catch |err| return mapConstraint(err);
+            }
+
+            const adjustment = try insertRow(model.ManualAdjustments, records, .{
+                .user_id = user_id,
+                .torrent_id = torrent_id,
+                .upload_credit_delta = upload_credit_delta,
+                .download_charge_delta = download_charge_delta,
+                .admin_id = principal.admin_id,
+                .reason = reason,
+                .created_at = now,
+            });
+            break :adjusted adjustment.id;
+        };
 
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(&tx, principal, request_id, "accounting.adjust", "manual_adjustment", adjustment_id, now);
@@ -1354,6 +1441,7 @@ pub const Service = struct {
         const final_response = try response_writer.toOwnedSlice();
         errdefer allocatorFreeAndWipe(self.allocator, final_response);
         try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, final_response, now);
+        try change.commitRecords(.{ .id = adjustment_id });
         try tx.commit();
         return .{
             .allocator = self.allocator,
@@ -1669,7 +1757,9 @@ pub const Service = struct {
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
-        var it = try model.HeldCredits.scanFrom(&tx, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        var files = self.readers(&tx);
+        defer files.deinit();
+        var it: control_store.partitions.Newest(model.HeldCredits, null) = try .init(&files, PageRows.descendingStart(page));
         defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"held_credits\":[");
@@ -1759,12 +1849,15 @@ pub const Service = struct {
         defer tx.deinit();
         const user_id = try resolveUserIdentifier(&tx, user_identifier);
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
-        const totals = try model.userTotals(&tx, user);
+        var files = self.readers(&tx);
+        defer files.deinit();
+        const records = try files.of(user_id);
+        const totals = try model.userTotals(records, user);
         var earned: i64 = 0;
         var adjusted: i64 = 0;
         var spent: i64 = 0;
         var upload_credit: i64 = 0;
-        var it = try model.BonusLedger.scanIndex(&tx, 1, .{user_id}, .{});
+        var it = try model.BonusLedger.scanIndex(records, 1, .{user_id}, .{});
         defer it.deinit();
         while (try it.next()) |entry| {
             if (std.mem.eql(u8, entry.kind, "accrual")) {
@@ -2007,33 +2100,38 @@ pub const Service = struct {
             return replay;
         const user_id = try resolveUserIdentifier(&tx, user_identifier);
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
-        var totals = try model.userTotals(&tx, user);
-        const next_bonus = std.math.add(
-            i64,
-            totals.bonus_micropoints,
-            micropoints_delta,
-        ) catch return error.BonusBalanceOverflow;
-        const next_upload = std.math.add(
-            i64,
-            totals.credited_uploaded,
-            upload_credit_delta,
-        ) catch return error.AccountingOverflow;
-        if (next_bonus < 0) return error.InsufficientBonusBalance;
-        if (next_upload < 0) return error.AccountingOverflow;
-        totals.bonus_micropoints = next_bonus;
-        totals.credited_uploaded = next_upload;
-        totals.updated_at = now;
-        upsert(model.UserTotalsTable, &tx, totals) catch |err| return mapConstraint(err);
-        const ledger = try insertRow(model.BonusLedger, &tx, .{
-            .user_id = user_id,
-            .occurred_at = now,
-            .kind = kind,
-            .micropoints_delta = micropoints_delta,
-            .upload_credit_delta = upload_credit_delta,
-            .admin_id = principal.admin_id,
-            .reason = reason,
-        });
-        const ledger_id = ledger.id;
+        var change = try self.beginChange(&tx, user_id, principal.admin_id, request_id, request_digest, now);
+        defer change.deinit();
+        const records = change.records();
+        const ledger_id, const next_bonus = if (change.done) |done| .{ done.id, done.value } else changed: {
+            var totals = try model.userTotals(records, user);
+            const balance = std.math.add(
+                i64,
+                totals.bonus_micropoints,
+                micropoints_delta,
+            ) catch return error.BonusBalanceOverflow;
+            const next_upload = std.math.add(
+                i64,
+                totals.credited_uploaded,
+                upload_credit_delta,
+            ) catch return error.AccountingOverflow;
+            if (balance < 0) return error.InsufficientBonusBalance;
+            if (next_upload < 0) return error.AccountingOverflow;
+            totals.bonus_micropoints = balance;
+            totals.credited_uploaded = next_upload;
+            totals.updated_at = now;
+            upsert(model.UserTotalsTable, records, totals) catch |err| return mapConstraint(err);
+            const ledger = try insertRow(model.BonusLedger, records, .{
+                .user_id = user_id,
+                .occurred_at = now,
+                .kind = kind,
+                .micropoints_delta = micropoints_delta,
+                .upload_credit_delta = upload_credit_delta,
+                .admin_id = principal.admin_id,
+                .reason = reason,
+            });
+            break :changed .{ ledger.id, balance };
+        };
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
             &tx,
@@ -2066,6 +2164,7 @@ pub const Service = struct {
         );
         errdefer allocatorFreeAndWipe(self.allocator, response_json);
         try recordIdempotency(&tx, principal.admin_id, request_id, request_digest, 200, response_json, now);
+        try change.commitRecords(.{ .id = ledger_id, .value = next_bonus });
         try tx.commit();
         return .{
             .allocator = self.allocator,
@@ -2383,44 +2482,58 @@ pub const Service = struct {
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
-        var held = try model.HeldCredits.get(&tx, .{held_credit_id}) orelse
+        const owner = owner: {
+            var files = self.readers(&tx);
+            defer files.deinit();
+            for (0..files.files()) |number| {
+                if (try model.HeldCredits.get(try files.at(number), .{held_credit_id})) |found| break :owner found.user_id;
+            }
             return error.HeldCreditNotFound;
-        if (held.state != .held) return error.HeldCreditAlreadyDecided;
-        const user_id = held.user_id;
-        const torrent_id = held.torrent_id;
-        const amount = held.amount;
-        if (user_id <= 0 or amount <= 0)
-            return error.InvalidHeldCreditRecord;
-
-        var global = try model.UserTotalsTable.get(&tx, .{user_id}) orelse
-            return error.InvalidHeldCreditRecord;
-        global.credited_uploaded = std.math.add(i64, global.credited_uploaded, amount) catch
-            return error.DatabaseConstraintOrWriteFailed;
-        global.updated_at = now;
-        try updateRow(model.UserTotalsTable, &tx, global);
-        if (torrent_id) |id| {
-            var torrent = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, id }) orelse
+        };
+        var change = try self.beginChange(&tx, owner, principal.admin_id, request_id, request_digest, now);
+        defer change.deinit();
+        const records = change.records();
+        const adjustment_id, const restored = if (change.done) |done| .{ done.id, done.value } else restored: {
+            var held = try model.HeldCredits.get(records, .{held_credit_id}) orelse
+                return error.HeldCreditNotFound;
+            if (held.state != .held) return error.HeldCreditAlreadyDecided;
+            const user_id = held.user_id;
+            const torrent_id = held.torrent_id;
+            const amount = held.amount;
+            if (user_id <= 0 or amount <= 0)
                 return error.InvalidHeldCreditRecord;
-            torrent.credited_uploaded = std.math.add(i64, torrent.credited_uploaded, amount) catch
+
+            var global = try model.UserTotalsTable.get(records, .{user_id}) orelse
+                return error.InvalidHeldCreditRecord;
+            global.credited_uploaded = std.math.add(i64, global.credited_uploaded, amount) catch
                 return error.DatabaseConstraintOrWriteFailed;
-            torrent.last_activity_at = @max(torrent.last_activity_at, now);
-            try updateRow(model.UserTorrentTotalsTable, &tx, torrent);
-        }
-        const adjustment = try insertRow(model.ManualAdjustments, &tx, .{
-            .user_id = user_id,
-            .torrent_id = torrent_id,
-            .upload_credit_delta = amount,
-            .download_charge_delta = 0,
-            .admin_id = principal.admin_id,
-            .reason = reason,
-            .created_at = now,
-        });
-        held.state = .restored;
-        held.restored_at = now;
-        held.restored_by = principal.admin_id;
-        held.restoration_adjustment_id = adjustment.id;
-        held.reason = reason;
-        try updateRow(model.HeldCredits, &tx, held);
+            global.updated_at = now;
+            try updateRow(model.UserTotalsTable, records, global);
+            if (torrent_id) |id| {
+                var torrent = try model.UserTorrentTotalsTable.get(records, .{ user_id, id }) orelse
+                    return error.InvalidHeldCreditRecord;
+                torrent.credited_uploaded = std.math.add(i64, torrent.credited_uploaded, amount) catch
+                    return error.DatabaseConstraintOrWriteFailed;
+                torrent.last_activity_at = @max(torrent.last_activity_at, now);
+                try updateRow(model.UserTorrentTotalsTable, records, torrent);
+            }
+            const adjustment = try insertRow(model.ManualAdjustments, records, .{
+                .user_id = user_id,
+                .torrent_id = torrent_id,
+                .upload_credit_delta = amount,
+                .download_charge_delta = 0,
+                .admin_id = principal.admin_id,
+                .reason = reason,
+                .created_at = now,
+            });
+            held.state = .restored;
+            held.restored_at = now;
+            held.restored_by = principal.admin_id;
+            held.restoration_adjustment_id = adjustment.id;
+            held.reason = reason;
+            try updateRow(model.HeldCredits, records, held);
+            break :restored .{ adjustment.id, amount };
+        };
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAuditWithReason(&tx, principal, request_id, "held-credit.restore", "held_credit", held_credit_id, reason, now);
         const response_json = try std.fmt.allocPrint(
@@ -2428,9 +2541,9 @@ pub const Service = struct {
             "{{\"ok\":true,\"generation\":{d},\"held_credit\":{{" ++
                 "\"id\":{d},\"state\":\"restored\",\"amount\":{d}," ++
                 "\"adjustment_id\":{d}}}}}",
-            .{ generation, held_credit_id, amount, adjustment.id },
+            .{ generation, held_credit_id, restored, adjustment_id },
         );
-        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
+        return finishChange(self, &change, .{ .id = adjustment_id, .value = restored }, principal, request_id, request_digest, 200, response_json, now);
     }
 
     pub fn evaluateHeuristicResponses(
@@ -2715,7 +2828,9 @@ pub const Service = struct {
         {
             var tx = try self.store.read();
             defer tx.deinit();
-            scan = try collectRatioCandidates(&tx, self.ratio_scan_cursor, maximum_users, now, &candidates);
+            var files = self.readers(&tx);
+            defer files.deinit();
+            scan = try collectRatioCandidates(&tx, &files, self.ratio_scan_cursor, maximum_users, now, &candidates);
             transitions = countRatioTransitions(candidates[0..scan.count]);
         }
         var generation: ?u64 = null;
@@ -2724,7 +2839,9 @@ pub const Service = struct {
             // applied are exactly those of the committed snapshot.
             var tx = try self.beginBackgroundWrite();
             defer tx.deinit();
-            scan = try collectRatioCandidates(&tx, self.ratio_scan_cursor, maximum_users, now, &candidates);
+            var files = self.readers(&tx);
+            defer files.deinit();
+            scan = try collectRatioCandidates(&tx, &files, self.ratio_scan_cursor, maximum_users, now, &candidates);
             transitions = countRatioTransitions(candidates[0..scan.count]);
             if (transitions != 0) {
                 generation = try bumpSystemGeneration(&tx, now);
@@ -2790,18 +2907,42 @@ pub const Service = struct {
             return error.InvalidObligationEvaluation;
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
+        const stores = self.recordStores();
+        var result: ObligationEvaluation = .{ .examined = 0, .transitions = 0 };
+        for (0..stores.len) |_| {
+            // A file that is busy or damaged does not hold up the others.
+            errdefer if (stores.len > 1) {
+                self.obligation_scan_cursor = .{};
+                self.obligation_scan_file = (self.obligation_scan_file + 1) % stores.len;
+            };
+            try self.evaluateObligationsIn(&stores[self.obligation_scan_file], maximum_snatches - result.examined, now, &result);
+            // The place where it goes on is the beginning again after the end.
+            if (!std.meta.eql(self.obligation_scan_cursor, ObligationCursor{})) break;
+            self.obligation_scan_file = (self.obligation_scan_file + 1) % stores.len;
+            if (result.examined == maximum_snatches) break;
+        }
+        return result;
+    }
+
+    fn evaluateObligationsIn(
+        self: *Service,
+        store: *control_store.Store,
+        maximum: usize,
+        now: i64,
+        result: *ObligationEvaluation,
+    ) !void {
         var candidates: [256]ObligationCandidate = undefined;
         var scan: ObligationScan = undefined;
         {
-            var tx = try self.store.read();
+            var tx = try store.read();
             defer tx.deinit();
-            scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum_snatches, now, &candidates);
+            scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum, now, &candidates);
         }
-        var transitions: usize = 0;
         if (scan.planned != 0) {
-            var tx = try self.beginBackgroundWrite();
+            var tx = try store.writeWithin(self.io, self.background_write_timeout_milliseconds);
             defer tx.deinit();
-            scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum_snatches, now, &candidates);
+            scan = try collectObligations(&tx, self.obligation_scan_cursor, maximum, now, &candidates);
+            var transitions: usize = 0;
             for (candidates[0..scan.count]) |candidate| {
                 const next = candidate.next orelse continue;
                 if (next == candidate.snatch.obligation_state) continue;
@@ -2811,12 +2952,10 @@ pub const Service = struct {
                 transitions += 1;
             }
             try tx.commit();
+            result.transitions += transitions;
         }
         self.obligation_scan_cursor = scan.next;
-        return .{
-            .examined = scan.count,
-            .transitions = transitions,
-        };
+        result.examined += scan.count;
     }
 
     /// Settles the bonus of seeding intervals that are complete, up to about
@@ -2829,17 +2968,41 @@ pub const Service = struct {
     ) !accounting_bonus.Settlement {
         if (maximum_intervals == 0 or now < 0 or horizon.longest_interval < 0)
             return error.InvalidBonusEvaluation;
-        {
-            var tx = try self.store.read();
-            defer tx.deinit();
-            if (!try accounting_bonus.due(&tx, horizon)) return .{};
+        const stores = self.recordStores();
+        var result: accounting_bonus.Settlement = .{};
+        for (0..stores.len) |_| {
+            const store = &stores[self.bonus_scan_file];
+            // A file that is busy or damaged does not hold up the others.
+            errdefer self.bonus_scan_file = (self.bonus_scan_file + 1) % stores.len;
+            const due = due: {
+                var tx = try store.read();
+                defer tx.deinit();
+                break :due try accounting_bonus.due(&tx, horizon);
+            };
+            if (due) {
+                var tx = try store.writeWithin(self.io, self.background_write_timeout_milliseconds);
+                defer tx.deinit();
+                const bonus_policy = policy: {
+                    var separate: ?Tx = if (stores.len > 1) try self.store.read() else null;
+                    defer if (separate) |*main| main.deinit();
+                    break :policy try model.BonusPolicies.get(if (separate) |*main| main else &tx, .{@as(i64, 1)});
+                } orelse return error.BonusPolicyMissing;
+                const part = try accounting_bonus.settle(store, &tx, bonus_policy, horizon, maximum_intervals - result.intervals, now);
+                try tx.commit();
+                result.intervals += part.intervals;
+                result.awarded_micropoints +|= part.awarded_micropoints;
+                result.automatic_redemptions += part.automatic_redemptions;
+                result.damaged += part.damaged;
+                result.more = part.more;
+                // This file is not finished.
+                if (part.more) break;
+            }
+            self.bonus_scan_file = (self.bonus_scan_file + 1) % stores.len;
+            if (result.intervals >= maximum_intervals) {
+                result.more = stores.len > 1;
+                break;
+            }
         }
-        var tx = try self.beginBackgroundWrite();
-        defer tx.deinit();
-        const bonus_policy = try model.BonusPolicies.get(&tx, .{@as(i64, 1)}) orelse
-            return error.BonusPolicyMissing;
-        const result = try accounting_bonus.settle(self.store, &tx, bonus_policy, horizon, maximum_intervals, now);
-        try tx.commit();
         return result;
     }
 
@@ -2854,8 +3017,13 @@ pub const Service = struct {
         const torrent = try model.Torrents.get(&tx, .{torrent_id}) orelse return error.NamedObjectNotFound;
         var sums: model.UserTorrentTotals = .{ .user_id = 0, .torrent_id = torrent_id, .last_activity_at = 0 };
         var users: i64 = 0;
-        {
-            var it = try model.UserTorrentTotalsTable.scanIndex(&tx, 0, .{torrent_id}, .{});
+        var active_sessions: i64 = 0;
+        var files = self.readers(&tx);
+        defer files.deinit();
+        for (0..files.files()) |number| {
+            const records = try files.at(number);
+            active_sessions += try countActiveTorrentSessions(records, torrent_id, null);
+            var it = try model.UserTorrentTotalsTable.scanIndex(records, 0, .{torrent_id}, .{});
             defer it.deinit();
             while (try it.next()) |row| {
                 sums.raw_uploaded +|= row.raw_uploaded;
@@ -2890,7 +3058,7 @@ pub const Service = struct {
                 sums.seed_seconds,
                 sums.snatches,
                 users,
-                try countActiveTorrentSessions(&tx, torrent_id, null),
+                active_sessions,
             },
         );
         try writeRatio(&writer, sums.credited_uploaded, sums.charged_downloaded);
@@ -2910,7 +3078,10 @@ pub const Service = struct {
         const torrent_id = try resolveTorrentIdentifier(&tx, torrent_identifier);
         const user = try model.Users.get(&tx, .{user_id}) orelse return error.NamedObjectNotFound;
         const torrent = try model.Torrents.get(&tx, .{torrent_id}) orelse return error.NamedObjectNotFound;
-        const stored = try model.UserTorrentTotalsTable.get(&tx, .{ user_id, torrent_id });
+        var files = self.readers(&tx);
+        defer files.deinit();
+        const records = try files.of(user_id);
+        const stored = try model.UserTorrentTotalsTable.get(records, .{ user_id, torrent_id });
         const totals: model.UserTorrentTotals = stored orelse
             .{ .user_id = user_id, .torrent_id = torrent_id, .last_activity_at = 0 };
         var writer = std.Io.Writer.fixed(output);
@@ -2937,7 +3108,7 @@ pub const Service = struct {
         try writeOptionalInt(&writer, if (stored) |value| value.last_activity_at else null);
         try writer.print(
             ",\"active_sessions\":{d},",
-            .{try countActiveTorrentSessions(&tx, torrent_id, user_id)},
+            .{try countActiveTorrentSessions(records, torrent_id, user_id)},
         );
         try writeRatio(&writer, totals.credited_uploaded, totals.charged_downloaded);
         try writer.writeAll("}}");
@@ -2955,7 +3126,9 @@ pub const Service = struct {
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
-        var it = try model.Clients.scanIndexFrom(&tx, 0, .{}, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        var files = self.readers(&tx);
+        defer files.deinit();
+        var it: control_store.partitions.Newest(model.Clients, 0) = try .init(&files, PageRows.descendingStart(page));
         defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"sessions\":[");
@@ -3013,7 +3186,9 @@ pub const Service = struct {
         var tx = try self.store.read();
         defer tx.deinit();
         var rows = PageRows.init(page);
-        var it = try model.Snatches.scanIndexFrom(&tx, 0, .{}, .{PageRows.descendingStart(page)}, .{ .reverse = true });
+        var files = self.readers(&tx);
+        defer files.deinit();
+        var it: control_store.partitions.Newest(model.Snatches, 0) = try .init(&files, PageRows.descendingStart(page));
         defer it.deinit();
         var writer = std.Io.Writer.fixed(output);
         try writer.writeAll("{\"ok\":true,\"snatches\":[");
@@ -3077,38 +3252,51 @@ pub const Service = struct {
         defer tx.deinit();
         if (try replayOrNull(self, &tx, principal.admin_id, request_id, request_digest, now)) |replay|
             return replay;
-        var snatch = try model.Snatches.getUnique(&tx, 0, .{snatch_id}) orelse return error.ObligationNotFound;
-        const completed_at = snatch.completed_at;
-        if (snatch.required_seed_seconds < 0 or snatch.required_ratio_bp < 0 or completed_at < 0)
-            return error.InvalidObligationRecord;
-        switch (action) {
-            .waive => {
-                if (snatch.obligation_state != .open and snatch.obligation_state != .missed)
-                    return error.InvalidObligationTransition;
-                snatch.obligation_state = .waived;
-            },
-            .reset => {
-                if (snatch.required_seed_seconds == 0 and snatch.required_ratio_bp == 0)
-                    return error.InvalidObligation;
-                if (snatch.obligation_state == .open)
-                    return error.InvalidObligationTransition;
-                if (snatch.obligation_state != .satisfied and snatch.obligation_state != .missed and
-                    snatch.obligation_state != .waived)
-                    return error.InvalidObligationTransition;
-                const grace_duration = if (snatch.grace_until) |value|
-                    @max(value - completed_at, 0)
-                else
-                    0;
-                const deadline_duration = if (snatch.deadline_at) |value|
-                    @max(value - completed_at, grace_duration)
-                else
-                    grace_duration;
-                snatch.grace_until = now +| grace_duration;
-                snatch.deadline_at = now +| deadline_duration;
-                snatch.obligation_state = .open;
-            },
+        const owner = owner: {
+            var files = self.readers(&tx);
+            defer files.deinit();
+            for (0..files.files()) |number| {
+                if (try model.Snatches.getUnique(try files.at(number), 0, .{snatch_id})) |found| break :owner found.user_id;
+            }
+            return error.ObligationNotFound;
+        };
+        var change = try self.beginChange(&tx, owner, principal.admin_id, request_id, request_digest, now);
+        defer change.deinit();
+        const records = change.records();
+        if (change.done == null) {
+            var snatch = try model.Snatches.getUnique(records, 0, .{snatch_id}) orelse return error.ObligationNotFound;
+            const completed_at = snatch.completed_at;
+            if (snatch.required_seed_seconds < 0 or snatch.required_ratio_bp < 0 or completed_at < 0)
+                return error.InvalidObligationRecord;
+            switch (action) {
+                .waive => {
+                    if (snatch.obligation_state != .open and snatch.obligation_state != .missed)
+                        return error.InvalidObligationTransition;
+                    snatch.obligation_state = .waived;
+                },
+                .reset => {
+                    if (snatch.required_seed_seconds == 0 and snatch.required_ratio_bp == 0)
+                        return error.InvalidObligation;
+                    if (snatch.obligation_state == .open)
+                        return error.InvalidObligationTransition;
+                    if (snatch.obligation_state != .satisfied and snatch.obligation_state != .missed and
+                        snatch.obligation_state != .waived)
+                        return error.InvalidObligationTransition;
+                    const grace_duration = if (snatch.grace_until) |value|
+                        @max(value - completed_at, 0)
+                    else
+                        0;
+                    const deadline_duration = if (snatch.deadline_at) |value|
+                        @max(value - completed_at, grace_duration)
+                    else
+                        grace_duration;
+                    snatch.grace_until = now +| grace_duration;
+                    snatch.deadline_at = now +| deadline_duration;
+                    snatch.obligation_state = .open;
+                },
+            }
+            try updateRow(model.Snatches, records, snatch);
         }
-        try updateRow(model.Snatches, &tx, snatch);
         const generation = try bumpGeneration(&tx, principal.admin_id, now);
         try appendAudit(
             &tx,
@@ -3132,7 +3320,7 @@ pub const Service = struct {
                 if (action == .waive) "waived" else "open",
             },
         );
-        return finishResponse(self, &tx, principal, request_id, request_digest, 200, response_json, now);
+        return finishChange(self, &change, .{}, principal, request_id, request_digest, 200, response_json, now);
     }
 
     /// Works on a snapshot, so announces go on meanwhile. `pending` are those
@@ -3144,7 +3332,13 @@ pub const Service = struct {
     ) ![]const u8 {
         var tx = try self.store.read();
         defer tx.deinit();
-        const report = try reconcile(&tx);
+        var files = self.readers(&tx);
+        defer files.deinit();
+        var report: Reconciliation = .{};
+        for (0..files.files()) |number| try reconcile(try files.at(number), &report);
+        if (try model.Incidents.get(&tx, .{model.IncidentKind.stopped_cleanup_unpersisted})) |incident| {
+            if (incident.state == .open) report.stopped_cleanup_losses = incident.count;
+        }
         const consistent = report.user_mismatches == 0 and
             report.user_torrent_mismatches == 0 and
             report.bonus_mismatches == 0 and
@@ -4964,6 +5158,25 @@ fn finishResponse(
     };
 }
 
+/// `finishResponse` for a change that may be in two files.
+fn finishChange(
+    self: *Service,
+    change: *Change,
+    done: Change.Done,
+    principal: AdminPrincipal,
+    request_id: []const u8,
+    request_digest: [32]u8,
+    status: u16,
+    response_json: []u8,
+    now: i64,
+) !MutationResponse {
+    change.commitRecords(done) catch |err| {
+        allocatorFreeAndWipe(self.allocator, response_json);
+        return err;
+    };
+    return finishResponse(self, change.main, principal, request_id, request_digest, status, response_json, now);
+}
+
 fn markAllAnomaliesDirty(tx: *Tx, kind: ?[]const u8) !void {
     const rows = try model.Anomalies.collect(tx, .{});
     for (rows) |row| {
@@ -4994,6 +5207,7 @@ const RatioScan = struct {
 /// enabled default) and their missed seeding obligations.
 fn collectRatioCandidates(
     tx: *Tx,
+    files: *Readers,
     cursor: i64,
     maximum_users: usize,
     now: i64,
@@ -5007,13 +5221,14 @@ fn collectRatioCandidates(
     while (result.count < maximum_users) {
         const user = try users.next() orelse break;
         if (user.state != .enabled) continue;
-        const totals = try model.userTotals(tx, user);
+        const records = try files.of(user.id);
+        const totals = try model.userTotals(records, user);
         const effective = try userRatioPolicy(tx, user.id) orelse default_policy;
 
         var missed: i64 = 0;
         var minimum_allowed: i64 = std.math.maxInt(i64);
         {
-            var snatches = try model.Snatches.scanIndex(tx, 1, .{ model.ObligationState.missed, user.id }, .{});
+            var snatches = try model.Snatches.scanIndex(records, 1, .{ model.ObligationState.missed, user.id }, .{});
             defer snatches.deinit();
             while (try snatches.next()) |snatch| {
                 missed += 1;
@@ -5242,8 +5457,7 @@ fn UserRows(comptime T: type, comptime index: ?usize) type {
 /// Compares every user's totals with the user's torrents, adjustments and bonus
 /// entries. All are sorted by user, so it reads the file once and keeps one user
 /// in memory. An error that is in both numbers cannot be found.
-fn reconcile(tx: *Tx) !Reconciliation {
-    var report: Reconciliation = .{};
+fn reconcile(tx: *Tx, report: *Reconciliation) !void {
     var totals: UserRows(model.UserTotalsTable, null) = try .init(tx);
     defer totals.deinit();
     var torrents: UserRows(model.UserTorrentTotalsTable, null) = try .init(tx);
@@ -5305,10 +5519,6 @@ fn reconcile(tx: *Tx) !Reconciliation {
         // Only numbers of the rows ahead are used, and those are copies.
         tx.releaseRows();
     }
-    if (try model.Incidents.get(tx, .{model.IncidentKind.stopped_cleanup_unpersisted})) |incident| {
-        if (incident.state == .open) report.stopped_cleanup_losses = incident.count;
-    }
-    return report;
 }
 
 fn torrentSeedPolicy(tx: *Tx, torrent_id: i64) !?model.SeedPolicy {
@@ -7089,6 +7299,173 @@ test "absurd counters and a correction leave no false difference" {
     try std.testing.expect(std.mem.find(u8, report, "\"users_at_maximum\":1") != null);
 }
 
+test "a split site is managed like any other" {
+    const partitions = control_store.partitions;
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const users = 150;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/t.db", .{&temporary.sub_path});
+    {
+        var store = try control_store.Store.initialize(allocator, path, 1);
+        defer store.close();
+        _ = try store.createFirstAdmin(allocator, "operator", @splat(0xc1), 1);
+        var tx = try store.write();
+        defer tx.deinit();
+        _ = try model.Torrents.insert(&tx, .{ .id = 1, .info_hash = @splat(1), .size_bytes = 100, .access = .private, .created_at = 1, .updated_at = 1 });
+        var key = std.mem.zeroes(model.ClientKey);
+        key.session_incarnation = 1;
+        for (1..users + 1) |i| {
+            const id: i64 = @intCast(i);
+            var name: [8]u8 = undefined;
+            _ = try model.createUser(&tx, .{ .name = try std.fmt.bufPrint(&name, "u{d}", .{i}), .created_at = 1 });
+            _ = try model.UserTotalsTable.insert(&tx, .{ .user_id = id, .credited_uploaded = 100, .charged_downloaded = 1000, .snatches = 1, .updated_at = 1 });
+            _ = try model.UserTorrentTotalsTable.insert(&tx, .{ .user_id = id, .torrent_id = 1, .credited_uploaded = 100, .charged_downloaded = 1000, .snatches = 1, .last_completion = 1, .last_activity_at = 1 });
+            const client = try model.Clients.insert(&tx, .{ .user_id = id, .torrent_id = 1, .peer_fingerprint = @splat(1), .keys = &.{key} });
+            _ = try model.Snatches.insert(&tx, .{ .user_id = id, .torrent_id = 1, .number = 1, .session_id = client.id, .completed_at = 1, .downloaded_in_epoch = 1, .obligation_state = .open, .deadline_at = 200, .required_seed_seconds = 10 });
+            _ = try model.HeldCredits.insert(&tx, .{ .source_observation_id = @splat(@intCast(i)), .user_id = id, .torrent_id = 1, .amount = 7, .policy_generation = 0, .held_at = 1, .state = .held });
+        }
+        try tx.commit();
+    }
+    try control_store.split.run(io, allocator, path, .{});
+    var main = try control_store.Store.open(allocator, path, false);
+    defer main.close();
+    var set = try partitions.Set.open(io, allocator, &main, path, .{});
+    defer set.close();
+    var service = testService(&main);
+    service.partitions = &set;
+    var principal: AdminPrincipal = .{ .admin_id = 1, .token_id = 1, .name_length = 8 };
+    @memcpy(principal.name_buffer[0..8], "operator");
+    const has = struct {
+        fn f(text: []const u8, part: []const u8) !void {
+            if (std.mem.find(u8, text, part) != null) return;
+            std.debug.print("{s} is not in {s}\n", .{ part, text });
+            return error.TestExpectedText;
+        }
+    }.f;
+
+    // The second round is what an administrator sends again when the tracker
+    // stopped after the first file was written, but not the second.
+    for (0..3) |round| {
+        var adjusted = try service.adjustUserAccounting(principal, "adjust", @splat(1), "u70", "1", 50, 0, "test", 100);
+        defer adjusted.deinit();
+        try has(adjusted.json, "\"upload_credit_delta\":50");
+        var granted = try service.adjustBonus(principal, "grant", @splat(2), "u71", 500, "test", 100);
+        defer granted.deinit();
+        try has(granted.json, "\"current_micropoints\":500");
+        var restored = try service.restoreHeldCredit(principal, "restore", @splat(3), 72, "test", 100);
+        defer restored.deinit();
+        try has(restored.json, "\"amount\":7,");
+        var waived = try service.mutateObligation(principal, "waive", @splat(4), 73, .waive, "test", 100);
+        defer waived.deinit();
+        try has(waived.json, "\"obligation_state\":\"waived\"");
+        try std.testing.expectEqual(round == 2, adjusted.replayed and granted.replayed and restored.replayed and waived.replayed);
+        if (round == 0) {
+            var tx = try main.write();
+            defer tx.deinit();
+            for (try model.Idempotency.collect(&tx, .{})) |row| try model.Idempotency.deleteRow(&tx, row);
+            try tx.commit();
+            try std.testing.expectError(error.IdempotencyConflict, service.adjustUserAccounting(principal, "adjust", @splat(9), "u70", "1", 51, 0, "test", 100));
+        }
+    }
+    var output: [64 * 1024]u8 = undefined;
+    try has(try service.showUserAccounting("u70", &output), "\"credited_uploaded\":150,");
+    try has(try service.showUserAccounting("u72", &output), "\"credited_uploaded\":107,");
+    try has(try service.showBonus("u71", &output), "\"current_micropoints\":500,");
+    try has(try service.showUserTorrentAccounting("u70", "1", &output), "\"credited_uploaded\":150,");
+    const torrent = try service.showTorrentAccounting("1", &output);
+    try has(torrent, "\"users\":150,\"active_sessions\":150,");
+    try has(torrent, "\"credited_uploaded\":15057,");
+
+    // Pages go through all files in the order of the numbers.
+    inline for (.{ "listHeldCreditsPage", "listAccountingSessionsPage", "listAccountingSnatchesPage" }) |name| {
+        var next: ?i64 = null;
+        var expected: i64 = users;
+        while (expected > 0) {
+            const page = try @field(Service, name)(&service, .{ .limit = 40, .id = next }, &output);
+            var rest = page;
+            while (std.mem.find(u8, rest, "{\"id\":")) |at| {
+                rest = rest[at + 6 ..];
+                const number = try std.fmt.parseInt(i64, rest[0..std.mem.findScalar(u8, rest, ',').?], 10);
+                if (rest[std.mem.findScalar(u8, rest, ',').? + 1 ..][0..6].len == 6 and std.mem.startsWith(u8, rest[std.mem.findScalar(u8, rest, ',').? + 1 ..], "\"name\"")) continue;
+                try std.testing.expectEqual(expected, number);
+                expected -= 1;
+            }
+            next = expected + 1;
+        }
+        try std.testing.expectEqual(0, expected);
+    }
+
+    // All deadlines are over, except where it was waived. One file is busy at
+    // first, which stops only that one.
+    const missed = struct {
+        fn f(files: *partitions.Set) !usize {
+            var total: usize = 0;
+            for (files.files) |*file| {
+                var tx = try file.read();
+                defer tx.deinit();
+                for (try model.Snatches.collect(&tx, .{})) |row| total += @intFromBool(row.obligation_state == .missed);
+            }
+            return total;
+        }
+    }.f;
+    {
+        var busy = try set.files[3].write();
+        defer busy.deinit();
+        service.background_write_timeout_milliseconds = 1;
+        var failures: usize = 0;
+        for (0..200) |_| {
+            if (service.evaluateSeedObligations(16, 300)) |_| {} else |err| {
+                try std.testing.expectEqual(error.DatabaseBusy, err);
+                failures += 1;
+            }
+        }
+        try std.testing.expect(failures != 0);
+        // Users 3, 67 and 131 are in that file.
+        try std.testing.expectEqual(users - 1 - 3, try missed(&set));
+    }
+    for (0..64) |_| _ = try service.evaluateSeedObligations(16, 300);
+    try std.testing.expectEqual(users - 1, try missed(&set));
+    var restricted: usize = 0;
+    var ratio = try service.setRatioPolicy(principal, "ratio", @splat(5), null, 0, 0, 0, 0, 1000, true, 300);
+    defer ratio.deinit();
+    for (0..10) |_| restricted += (try service.evaluateRatioEnforcement(64, 300)).transitions;
+    try std.testing.expectEqual(users - 1, restricted);
+
+    // Points for seeding, from the policy in the main file.
+    {
+        var tx = try main.write();
+        defer tx.deinit();
+        var policy_row = (try model.BonusPolicies.get(&tx, .{one})).?;
+        policy_row.enabled = true;
+        policy_row.micropoints_per_seed_hour = 3600;
+        try model.BonusPolicies.update(&tx, policy_row);
+        try tx.commit();
+        for ([_]i64{ 70, 71, 140 }) |user| {
+            var part = try set.files[partitions.numberOf(user)].write();
+            defer part.deinit();
+            _ = try model.SeedingLists.insert(&part, .{ .period = 0, .user_id = user, .part = 1, .policy_generation = policy_row.generation, .intervals = &.{.{ .torrent_id = 1, .ended_at = 100, .seconds = 60 }} });
+            try part.commit();
+        }
+    }
+    const horizon: accounting_bonus.Horizon = .{ .complete_until = 10_000, .longest_interval = 100 };
+    var awarded: u64 = 0;
+    var calls: usize = 0;
+    while (calls < 5) : (calls += 1) {
+        const settled = try service.evaluateBonusAccrual(1, 10_000, horizon);
+        awarded += settled.awarded_micropoints;
+        if (!settled.more) break;
+    }
+    try std.testing.expectEqual(180, awarded);
+
+    const report = try service.reconcileAccounting(0, &output);
+    try has(report, "\"consistent\":true");
+    try has(report, "\"users\":150,\"user_torrents\":150,\"adjustment_rows\":2,\"bonus_rows\":4,\"snatch_rows\":150,");
+    try set.check(&main);
+}
+
 test "bonus adjustments and redemption are durable idempotent and reconcilable" {
     var fixture = try TestStore.init(std.testing.allocator);
     defer fixture.deinit(std.testing.allocator);
@@ -7401,7 +7778,8 @@ test "a stopped announce that finishes a download counts as a completion" {
     _ = try accounting_writer.applyBatch(store, &.{ first, last }, .{ .announce_interval_seconds = 1800, .seed_grace_seconds = 120 }, 1000);
     var tx = try store.read();
     defer tx.deinit();
-    const report = try reconcile(&tx);
+    var report: Reconciliation = .{};
+    try reconcile(&tx, &report);
     try std.testing.expectEqual(@as(u64, 1), report.snatch_rows);
     try std.testing.expectEqual(@as(u64, 0), report.user_mismatches);
     try std.testing.expectEqual(@as(u64, 0), report.user_torrent_mismatches);
