@@ -330,18 +330,17 @@ only while the table is full.
 | Field | Default | Meaning |
 |---|---:|---|
 | `enabled` | `true` | Durable private accounting pipeline |
-| `history_key_file` | `accounting-history.key` | Protected stable history key |
+| `history_key_file` | `accounting-history.key` | Secret key for the fingerprints of clients and addresses in the accounts |
 | `queue_capacity` | `16384` | Announces that can wait in each of a few shared queues, a power of two |
-| `maximum_batch` | `4096` | Maximum reduction batch per store transaction |
+| `maximum_batch` | `4096` | How many announces are taken from the queues at once, up to 4096 |
 | `commit_interval_milliseconds` | `5000` | How often announces are saved, up to 300000. A crash or power cut loses that much. Stops and completions are saved within about a second |
-| `database_busy_timeout_milliseconds` | `100` | Longest wait for the store's writer slot before a batch fails |
-| `seed_grace_seconds` | `120` | Grace used for seed-presence evaluation |
-| `wal_checkpoint_bytes` | `67108864` | Unsynced-bytes trigger for a durable sync (legacy name) |
-| `wal_checkpoint_interval_seconds` | `60` | Periodic durable sync (legacy name) |
+| `database_busy_timeout_milliseconds` | `100` | How long one try to save waits while something else writes to the database, up to 1000. After ten tries in a row, private announces are refused until one succeeds |
+| `seed_grace_seconds` | `120` | How much later than the announce interval a client may announce and still get its seeding time in full. At most the announce interval |
+| `wal_checkpoint_bytes` | `67108864` | Kept for older settings files. Every save is synced to the drive already |
+| `wal_checkpoint_interval_seconds` | `60` | The same |
 
-The queue is bounded from 64 through 65536. Private correctness is fail-closed:
-when required accounting work cannot be reserved, a new private announce is
-refused rather than silently losing accounting data.
+`queue_capacity` is from 64 to 65536. If an announce cannot be recorded, the tracker
+refuses it instead of losing it.
 
 ### `reachability`
 
