@@ -868,7 +868,7 @@ test "commands: a second tracker with the same database does not start" {
     const refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
     try t.check(refused.waitFor(20_000) != null, "a second tracker started", .{});
     try t.expectContains(refused.log(), "A tracker is already running in the folder");
-    try t.expectContains(refused.log(), h.root);
+    try t.expectContains(refused.log(), logged(h, h.root));
     try expect(try command(h, &.{"check"}), 0, &.{"The tracker can start"});
     try expect(try command(h, &.{ "backup", "b.db" }), 0, &.{});
 
@@ -895,6 +895,15 @@ test "commands: a second tracker with the same database does not start" {
     try site.stop(winner);
 }
 
+/// How the tracker's log, which is JSON, shows a path. On Windows a folder above
+/// the test's own can have its short name (RUNNER~1) in one place and its long one
+/// in another, so the path begins with the test's own folder there.
+fn logged(h: *Harness, path: []const u8) []const u8 {
+    const above = if (is_windows) std.fs.path.dirname(h.root).?.len else 0;
+    const text = h.json(path[above..]);
+    return text[1 .. text.len - 1];
+}
+
 /// Starts the tracker in `folder`, which it must refuse with these texts.
 fn refuseStart(h: *Harness, folder: []const u8, texts: []const []const u8) !void {
     const p = try h.spawn("refused", &.{h.tracker}, .{ .cwd = folder });
@@ -909,7 +918,7 @@ test "commands: a start without its folder or settings names them" {
     errdefer h.dumpLogs();
     const unfinished = try h.mkdir("unfinished");
     _ = try h.mkdir("unfinished/.tracker-data.initializing");
-    try refuseStart(h, unfinished, &.{ unfinished, ".tracker-data.initializing", "delete that folder" });
+    try refuseStart(h, unfinished, &.{ logged(h, unfinished), ".tracker-data.initializing", "delete that folder" });
     const empty = try h.mkdir("empty");
     const data = try h.mkdir("empty/tracker-data");
     try refuseStart(h, empty, &.{"The folder tracker-data is empty"});
@@ -920,7 +929,7 @@ test "commands: a start without its folder or settings names them" {
     const locked = try h.mkdir("locked");
     try std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o500), .{});
     defer std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o700), .{}) catch {};
-    try refuseStart(h, locked, &.{ "Cannot create the folder tracker-data in", locked, "permission denied" });
+    try refuseStart(h, locked, &.{ "Cannot create the folder tracker-data in", logged(h, locked), "permission denied" });
 }
 
 test "commands: check finds files that the tracker cannot write to" {
