@@ -17,12 +17,12 @@ release version.
 **The first start converts the database**, which takes seconds for small sites and
 minutes for very large ones. It needs free space, says how much and how long, and
 keeps the old file as `zopentracker.db.format1`. See
-[the guide](docs/administrator-guide.md#upgrade).
+[the guide](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/administrator-guide.md#upgrade).
 
 **Going back to 0.3.1 or 0.3.2** means going back to that old file. Everything since
 the upgrade is lost: credit, points and completions, and also new users, passkeys,
 bans and settings. A few settings must be removed from `zopentracker.json` as well.
-See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
+See [the guide](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/administrator-guide.md#going-back-to-031-or-032).
 
 ### What behaves differently
 
@@ -87,7 +87,7 @@ For programs that use the API:
   of them are known, at most nine. `anomaly_score` is gone.
 - **Breaking:** `invalid_json` now only means that the body is not JSON. A field that is
   missing, unknown, there twice or of the wrong type has an error code of its own, and
-  `field` says which one it is. See [the list](docs/web-api.md#writing-through-the-same-api).
+  `field` says which one it is. See [the list](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/web-api.md#writing-through-the-same-api).
 - `GET /admin/v1/accounting/reconcile` no longer refuses announces while it runs, so it
   never answers `409` or `503` because of them. It compares the totals of each user
   with the sum of their torrents. An error that is in both cannot be found.
@@ -105,7 +105,7 @@ For programs that use the API:
   - `zopentracker database split` divides the database of a very large site into 65
     files, so that accounting can write to several at a time. Most sites never need
     it, and the only way back is the old file. The tracker must be stopped. See
-    [the guide](docs/administrator-guide.md#split-a-very-large-database).
+    [the guide](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/administrator-guide.md#split-a-very-large-database).
   - `--help`, also after a command, and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
     write to its folder, and is shown what to run instead.
@@ -114,7 +114,7 @@ For programs that use the API:
   site, answers for `zopentracker.local` (Linux), can refuse addresses from outside the
   network, and lists the announce URLs. `ZOPENTRACKER_SETUP=lan` on the first start
   writes such a configuration. Off by default. See
-  [local networks](docs/local-networks.md).
+  [local networks](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/local-networks.md).
 - Users can keep the passkeys of another tracker. `POST /admin/v1/user-passkeys`
   takes over a 32-character hexadecimal `passkey`, and announce URLs may have
   the passkey after the word, as in UNIT3D: `/announce/<passkey>`. A resolver
@@ -123,7 +123,7 @@ For programs that use the API:
   /admin/v1/tls-status` and the metrics show when it does. The status also covers
   remote management.
 - Up to 1,024 TCP and 1,024 UDP workers, instead of 64 each. See
-  [large machines](docs/administrator-guide.md#large-machines).
+  [large machines](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/administrator-guide.md#large-machines).
 - Metrics count refused requests by reason: malformed, unknown user, unregistered
   torrent, not permitted, banned and accounting unavailable. For
   `local_network.restrict` there is `zopentracker_local_network_refused_total`.
@@ -137,10 +137,10 @@ For programs that use the API:
   instead of micropoints, and "No limit" instead of 4294967295. Hold the pointer over a
   value to see the exact one. Groups of settings are tables, not JSON.
 - Private accounting keeps up with many more announces and writes far less to the
-  drive. See [the measurements](docs/storage.md#measurements).
+  drive. See [the measurements](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/storage.md#measurements).
 - HTTP, HTTPS and both management listeners serve many slow connections with few
   workers. Waiting for a request, a handshake or a slow reader no longer holds a
-  worker. See the [administrator guide](docs/administrator-guide.md#network).
+  worker. See the [administrator guide](https://github.com/UsmanTariq2/ZOpenTracker/blob/v0.4.0/docs/administrator-guide.md#network).
 - Connections that wait may hold a quarter of the memory together, at most 1 GB.
 - The terminal output is new. The start shows the announce URLs, who can reach the
   tracker, the admin console and, until you delete it, the file with the first admin
