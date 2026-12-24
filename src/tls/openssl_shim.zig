@@ -107,6 +107,28 @@ fn loadAlgorithms() void {
     c.EVP_SIGNATURE_do_all_provided(null, ignore(c.EVP_SIGNATURE), null);
 }
 
+threadlocal var thread_ready = false;
+
+/// Must be true before a thread uses OpenSSL otherwise. OpenSSL makes the list
+/// of a thread's errors when it is needed. If there is no memory for it, that is
+/// an error of its own, which needs the list, and so on until the stack is full.
+///
+/// Threads of the server call it when they start. For any other one it looks for
+/// memory first, though another thread may still be faster to take that.
+pub fn prepareThread() bool {
+    if (thread_ready) return true;
+    // Much more than the list takes.
+    const room = std.c.malloc(16 * 1024);
+    std.mem.doNotOptimizeAway(room);
+    std.c.free(room orelse return false);
+    // Making the list can also fail without a word, so try it.
+    c.ERR_new();
+    c.ERR_set_error(c.ERR_LIB_USER, 1, null);
+    thread_ready = c.ERR_peek_error() != 0;
+    c.ERR_clear_error();
+    return thread_ready;
+}
+
 fn ignore(comptime Method: type) fn (?*Method, ?*anyopaque) callconv(.c) void {
     return struct {
         fn ignore(_: ?*Method, _: ?*anyopaque) callconv(.c) void {}
@@ -236,6 +258,10 @@ pub fn zot_tls_server_create(
         setMessage(error_buffer, error_buffer_length, "invalid TLS server arguments");
         return null;
     }
+    if (!prepareThread()) {
+        setMessage(error_buffer, error_buffer_length, "not enough memory");
+        return null;
+    }
     c.ERR_clear_error();
     const context = c.SSL_CTX_new(c.TLS_server_method()) orelse {
         setOpenSslError(error_buffer, error_buffer_length, "TLS context allocation failed");
@@ -275,6 +301,10 @@ pub fn zot_tls_session_create(
 ) ?*zot_tls_session {
     if (server == null or receive == null or send == null) {
         setMessage(error_buffer, error_buffer_length, "invalid TLS session arguments");
+        return null;
+    }
+    if (!prepareThread()) {
+        setMessage(error_buffer, error_buffer_length, "not enough memory");
         return null;
     }
     const method = streamBioMethod() orelse {
@@ -321,6 +351,10 @@ fn wants(session: *zot_tls_session) ?c_int {
 
 pub fn zot_tls_handshake(session: ?*zot_tls_session, error_buffer: [*c]u8, error_buffer_length: usize) c_int {
     const value = session orelse return -1;
+    if (!prepareThread()) {
+        setMessage(error_buffer, error_buffer_length, "not enough memory");
+        return zot_tls_no_memory;
+    }
     c.ERR_clear_error();
     if (c.SSL_accept(value.ssl) != 1) {
         if (wants(value)) |want| return want;
@@ -340,6 +374,10 @@ pub fn zot_tls_read(
     error_buffer_length: usize,
 ) isize {
     const value = session orelse return -1;
+    if (!prepareThread()) {
+        setMessage(error_buffer, error_buffer_length, "not enough memory");
+        return zot_tls_no_memory;
+    }
     c.ERR_clear_error();
     var amount: usize = 0;
     if (c.SSL_read_ex(value.ssl, buffer, length, &amount) == 1) {
@@ -363,6 +401,10 @@ pub fn zot_tls_write(
     error_buffer_length: usize,
 ) isize {
     const value = session orelse return -1;
+    if (!prepareThread()) {
+        setMessage(error_buffer, error_buffer_length, "not enough memory");
+        return zot_tls_no_memory;
+    }
     c.ERR_clear_error();
     var written: usize = 0;
     if (c.SSL_write_ex(value.ssl, buffer, length, &written) != 1) {
@@ -376,6 +418,7 @@ pub fn zot_tls_write(
 
 pub fn zot_tls_close_notify(session: ?*zot_tls_session) c_int {
     const value = session orelse return -1;
+    if (!prepareThread()) return -1;
     c.ERR_clear_error();
     return if (c.SSL_shutdown(value.ssl) >= 0) 0 else -1;
 }
@@ -467,6 +510,10 @@ pub fn zot_tls_generate_self_signed(
     }
     @memset(certificate_output[0..certificate_output_length], 0);
     @memset(key_output[0..key_output_length], 0);
+    if (!prepareThread()) {
+        setMessage(error_buffer, error_buffer_length, "not enough memory");
+        return -1;
+    }
     c.ERR_clear_error();
     if (generateSelfSigned(hostname, san.?, not_before, not_after, certificate_output, certificate_output_length, key_output, key_output_length)) {
         setMessage(error_buffer, error_buffer_length, "");

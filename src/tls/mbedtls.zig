@@ -23,6 +23,12 @@ pub fn useOwnMemory() error{TooLate}!void {
     if (!c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free)) return error.TooLate;
 }
 
+/// For a thread that will use TLS, called while there is enough memory. OpenSSL
+/// crashes if a thread runs out of memory before it has done anything else.
+pub fn prepareThread() void {
+    if (comptime is_openssl) _ = c.prepareThread();
+}
+
 var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);
 
 pub const MinimumVersion = enum(c_int) {

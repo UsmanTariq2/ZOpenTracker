@@ -594,9 +594,7 @@ test "clients refused for lack of memory are logged" {
 
     // Leaves the tracker 1 MiB of addresses to map.
     const size = try addressSpace(h, p);
-    const limit: std.os.linux.rlimit = .{ .cur = size + 1024 * 1024, .max = size + 1024 * 1024 };
-    const result = std.os.linux.prlimit(p.os_id, .AS, &limit, null);
-    try t.check(std.os.linux.errno(result) == .SUCCESS, "no limit could be set", .{});
+    try limitAddresses(p, size + 1024 * 1024);
 
     const started = t.nowMs(h.io);
     var served: usize = 0;
@@ -623,6 +621,44 @@ test "clients refused for lack of memory are logged" {
         const most = 1 + @divFloor(t.nowMs(h.io) - started, 10_000);
         try t.check(lines >= 1 and lines <= most, "{d} lines about refused clients: {s}", .{ lines, p.log() });
     }
+}
+
+test "HTTPS works again after memory was short from the first client on" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("tls-recovery");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-recovery-admin");
+    try h.selfSigned("localhost", "2", h.path("chain.pem"), h.path("key.pem"));
+    m.set("network.mode", "ipv6_only");
+    m.set("network.bind", "::1");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    m.set("rate_limits.enabled", false);
+    m.set("tracker_tcp.transport", "tls");
+    m.set("tracker_tcp.tls", .{ .certificate_chain_file = h.path("chain.pem"), .private_key_file = h.path("key.pem") });
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+    const p = try m.start("tls-recovery");
+
+    // Each step gets a little further before memory runs out, so that every
+    // first use of something fails once.
+    const size = try addressSpace(h, p);
+    for (0..80) |step| {
+        try limitAddresses(p, size + step * 32 * 1024);
+        for (0..2) |_| _ = stdRequest(h, m.tracker_port) catch {};
+        try t.check(!p.exited(), "the tracker ended with {d} KiB left", .{step * 32});
+    }
+    try limitAddresses(p, std.math.maxInt(u64));
+    for (0..40) |_| {
+        const answer = try stdRequest(h, m.tracker_port);
+        try t.check(t.startsWith(answer, "HTTP/1.1 404"), "not served: {s}", .{answer});
+    }
+}
+
+fn limitAddresses(p: *t.Process, bytes: u64) !void {
+    const limit: std.os.linux.rlimit = .{ .cur = bytes, .max = std.math.maxInt(u64) };
+    const result = std.os.linux.prlimit(p.os_id, .AS, &limit, null);
+    try t.check(std.os.linux.errno(result) == .SUCCESS, "no limit could be set", .{});
 }
 
 /// Bytes of addresses that `p` has mapped.
