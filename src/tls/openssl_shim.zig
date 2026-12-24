@@ -90,11 +90,35 @@ fn outOfMemory() bool {
     return std.mem.eql(u8, std.mem.span(reason), "malloc failure");
 }
 
+// ----------------------------------------------------------- memory shortage
+
+/// OpenSSL loads the algorithms of a kind when the first of them is needed. One
+/// that did not fit into memory then is missing for good (`ossl_method_construct`
+/// notes that the kind is loaded either way), and every handshake fails.
+fn loadAlgorithms() void {
+    c.EVP_MD_do_all_provided(null, ignore(c.EVP_MD), null);
+    c.EVP_CIPHER_do_all_provided(null, ignore(c.EVP_CIPHER), null);
+    c.EVP_MAC_do_all_provided(null, ignore(c.EVP_MAC), null);
+    c.EVP_KDF_do_all_provided(null, ignore(c.EVP_KDF), null);
+    c.EVP_RAND_do_all_provided(null, ignore(c.EVP_RAND), null);
+    c.EVP_KEYMGMT_do_all_provided(null, ignore(c.EVP_KEYMGMT), null);
+    c.EVP_KEYEXCH_do_all_provided(null, ignore(c.EVP_KEYEXCH), null);
+    c.EVP_KEM_do_all_provided(null, ignore(c.EVP_KEM), null);
+    c.EVP_SIGNATURE_do_all_provided(null, ignore(c.EVP_SIGNATURE), null);
+}
+
+fn ignore(comptime Method: type) fn (?*Method, ?*anyopaque) callconv(.c) void {
+    return struct {
+        fn ignore(_: ?*Method, _: ?*anyopaque) callconv(.c) void {}
+    }.ignore;
+}
+
 // ------------------------------------------------------------ shared policy
 
 /// Apply the tracker TLS policy to a context. `quic` skips TLS 1.2 settings
 /// (QUIC is TLS 1.3 only and ignores protocol version bounds).
 pub fn configureContext(context: *c.SSL_CTX, minimum_version: c_int, quic: bool) bool {
+    loadAlgorithms();
     if (!quic) {
         const floor: c_long = if (minimum_version == ZOT_TLS_MIN_1_3) c.TLS1_3_VERSION else c.TLS1_2_VERSION;
         if (c.SSL_CTX_ctrl(context, c.SSL_CTRL_SET_MIN_PROTO_VERSION, floor, null) != 1 or
