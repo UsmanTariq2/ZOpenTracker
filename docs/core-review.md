@@ -9,9 +9,8 @@ one-shard rule for announces, keep network output and durable accounting
 outside that lock, and retain the separate principal accounting lock for
 private quotas.
 
-The baseline is Zig tree `d9ff63d`. The original project notes live in
-`opentracker/docs/design` beside the original checkout. The most relevant
-sections are **02 Requirements and decisions** (S-10 and Performance),
+The baseline is Zig tree `d9ff63d`. The notes of the original project are not in
+this repository. The most relevant sections are **02 Requirements and decisions** (S-10 and Performance),
 **03 Architecture** (§§3–5), and **11 IPv6 logical peer identity** (§§2, 6).
 The older working note `implementation/logical-session-migration.md` still
 describes the key value as part of the identity. Design 11 and the actual

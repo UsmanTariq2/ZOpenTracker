@@ -89,6 +89,10 @@ Contract:
   it while `run` is active; it returns `error.ServiceNotRunning` otherwise.
   Requests and routes are those of the [management API](web-api.md).
   Responses are owned by the supplied allocator and are zeroed on `deinit`.
+- Without settings of its own, UDP is made for small machines here: one packet per
+  system call, and at most 5,000 replies to connects per second. A busy tracker
+  needs [`udp.io_backend`](administrator-guide.md#udp) and
+  `udp.connect_replies_per_second`.
 - Shutdown is process-wide: run at most one service per process.
 
 ### C hosts
@@ -119,10 +123,7 @@ source addresses and any private identity checks. This module can be linked
 without libc, libmdbx or mbedTLS. The full `zopentracker` module exports the
 same API under `embedded`. Import one of these two modules in a program.
 
-The original design used “embedded” for its (then SQLite) storage. This API adds an
-in-process data plane while retaining the original separation between
-network parsing, sharded peer state and durable policy. The standalone
-server owns the management UI, TLS, SQL accounting, enforcement, audit,
+The standalone server owns the management UI, TLS, accounting, enforcement, audit,
 reachability and service lifecycle. An embedded instance has independent,
 volatile state. It never connects to a running server or its database.
 

@@ -12,11 +12,11 @@ handled in batches. You manage users, torrents and rules from a browser
 console or a JSON API.
 
 **Lightweight** means there is little to install and run. The tracker is one
-program: about 1.5 MB when built for size and 2.4 MB when built for speed,
-console included. Users, torrents and accounting live in a local file, so you
-don't need a database server. The speed build uses about 18 MB of memory when
-idle with default settings on Linux. You can also make a fully static Linux
-build with no system dependencies.
+program of about 3 MB, console included, or 1.9 MB when built for size. Users,
+torrents and accounting live in a local file, so you don't need a database
+server. Idle, it uses 19 to 27 MB of memory with default settings on Linux,
+depending on the build. One of the downloads for Linux is fully static and has no
+system dependencies.
 
 It is made for:
 
@@ -27,9 +27,9 @@ It is made for:
 
 | Key numbers | |
 | --- | --- |
-| **Estimated capacity** | 20 million peers on one server in about 6.5 GB of RAM, or 1 million users with 20 torrents each. Large public trackers need [one setting raised](#how-many-users-can-it-handle) |
-| **UDP speed** | 1.89 million announces per second with 8 workers on an 8-core desktop, over loopback, without peer lists in the replies |
-| **Memory** | 327 bytes per peer, measured with 1 million peers in 100,000 swarms |
+| **Estimated capacity** | 20 million peers on one server in about 7.4 GB of RAM, or 1 million users with 20 torrents each. Large public trackers need [one setting raised](#how-many-users-can-it-handle) |
+| **UDP speed** | 2.09 million announces per second with 8 workers on an 8-core desktop, over loopback, without peer lists in the replies |
+| **Memory** | Up to 370 bytes per peer, measured with 1 million peers in 100,000 swarms |
 
 [Quick start](#quick-start) ·
 [How the numbers were obtained](#performance) ·
@@ -136,27 +136,27 @@ certificates and remote administration.
 ## Performance
 
 All figures are from one desktop machine: AMD Ryzen 7 9700X (8 cores, 16
-threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1. They come from builds optimized
-for speed on that CPU. The release downloads run on any CPU of their type and
-keep extra safety checks on, so they may be slower.
+threads), 30 GiB of RAM, Linux 7.3, Zig 0.17.1. Except for the two store figures,
+they come from builds like the release downloads, which run on any CPU of their
+type and keep extra safety checks on.
 
 **UDP announces, end to end over loopback**, default I/O settings, median of
-six runs:
+five runs:
 
 | UDP workers | 1 | 2 | 4 | 8 |
 | --- | ---: | ---: | ---: | ---: |
-| Announces per second | 529,000 | 889,000 | 1,476,000 | 1,892,000 |
+| Announces per second | 804,000 | 1,201,000 | 1,998,000 | 2,092,000 |
 
 **Individual parts:**
 
 | What | Result |
 | --- | ---: |
-| UDP, 8 workers, with 1 million peers already in memory | 1.57 million announces/s |
+| UDP, 8 workers, with 1 million peers already in memory | 2.02 million announces/s |
 | Peer store alone, no network, 4,096 swarms, 16 workers | 21.8 million announces/s |
 | Peer store alone, no network, every request on one 65,536-peer swarm | 1.2 million announces/s |
-| Private accounting alone, saved to disk, 100,000 sessions of 5,000 users on 10,000 torrents | 309,000–338,000 announces/s |
-| The same with 500,000 sessions of 25,000 users on 50,000 torrents | 298,000 announces/s |
-| The same with 2,000,000 sessions | 78,000 announces/s |
+| Private accounting alone, saved to disk, 100,000 sessions of 5,000 users on 10,000 torrents | 393,000 announces/s |
+| The same with 500,000 sessions of 25,000 users on 50,000 torrents | 206,000 announces/s |
+| The same with 2,000,000 sessions of 100,000 users on 200,000 torrents | 104,000 announces/s |
 
 Why it is fast:
 
@@ -167,8 +167,6 @@ Why it is fast:
   each other.
 - **UDP is batched.** On Linux, one system call can receive or send up to 16
   packets.
-- **Cheap connection checks.** Validating a UDP connection ID takes about
-  17 ns.
 
 **Read these limits with the numbers.** They are loopback results, not
 production throughput:
@@ -176,24 +174,23 @@ production throughput:
 - No real network card was used. Packet rate or bandwidth on a real link may
   run out first.
 - The load generator ran on the same CPU as the tracker, with rate limits off.
-- The UDP replies carried swarm counts but no peer addresses. The worker table
-  comes from clients that asked for none, and the tracker never hands out
-  loopback addresses. Real replies are larger and cost more. The store figures
+- The UDP replies carried swarm counts but no peer addresses, because the clients
+  asked for none. Real replies are larger and cost more. The store figures
   do include picking up to 50 peers.
 - Each test client reused its connection ID. A real client usually needs an
   extra connect round trip for each announce.
-- The two store figures predate some later changes to the store.
+- The two store figures come from a build for speed and predate later changes.
 - TLS and private accounting add work. HTTPS and HTTP/3 announce rates have
   not been measured on this machine.
 - The accounting figures depend on the drive: a WD Blue SN5000 NVMe drive with
-  btrfs, shared with other work. Every session announced once per commit, and
-  every commit is flushed to the drive.
+  btrfs, shared with other work. They are medians of five runs, which differed by
+  up to a factor of two. Every session announced once per commit, and every
+  commit is flushed to the drive.
 
-Sources: [UDP](docs/udp-architecture.md#measurements),
+Sources: [UDP, memory and size](bench/results/2026-12-24-published-build.md),
 [store](docs/core-implementation.md#small-swarms-and-memory),
 [single swarm](docs/core-review.md#evidence-before-the-sparse-family-change),
-[accounting](docs/storage.md#measurements),
-[memory and loaded UDP](bench/results/2026-12-15-memory-per-peer.md).
+[accounting](docs/storage-partitions.md#what-it-is-good-for).
 [bench/README.md](bench/README.md) explains how to run them yourself.
 
 ## How many users can it handle?
@@ -218,13 +215,13 @@ Two limits matter, and the lower one wins:
 
 | Limit | Calculation | Result |
 | --- | --- | ---: |
-| **Peers in memory** | Default `max_peers`; 20 million × 327 bytes ≈ 6.5 GB | **20 million** |
+| **Peers in memory** | Default `max_peers`; 20 million × 370 bytes = 7.4 GB | **20 million** |
 | Announce rate, default UDP connect ceiling | 100,000 connects/s × 1,800 s between announces | 180 million |
 
 **Private trackers have a third limit**, because every private announce is saved
 to disk. The largest private population tested is 2 million sessions. At the default
-interval they send about 1,100 announces per second, and the test drive saved up to
-78,000. Plan 0.5 GB of memory plus 1.25 GB for each million sessions
+interval they send about 1,100 announces per second, and the test drive saved
+104,000. Plan 0.5 GB of memory plus 1.25 GB for each million sessions
 ([details](docs/administrator-guide.md#14-performance-and-capacity)).
 
 Otherwise the peer limit applies long before the announce rate does. At the default
@@ -234,13 +231,13 @@ is an estimated 35 Mbit/s of outgoing traffic.
 
 Before you plan for that scale:
 
-- **RAM:** 6.5 GB is the tracker alone. Leave room for growth, connections and
+- **RAM:** 7.4 GB is the tracker alone. Leave room for growth, connections and
   the operating system; 16 GB is a sensible starting point. Memory per peer
   rises when most swarms have only one or two peers.
 - **Many networks:** the rate limiter is on by default. It remembers at most
   100,000 source networks (IPv4 /24 or IPv6 /64) and gives new ones
-  a shared, coarser limit when it is full. A large public tracker should raise `rate_limits.max_prefixes` to
-  reach these numbers. Idle networks are dropped after 10 minutes, plus a few
+  a shared, coarser limit when it is full. A large public tracker should raise
+  `rate_limits.max_prefixes` to reach these numbers. Idle networks are dropped after 10 minutes, plus a few
   minutes for the clean-up, however large the table is.
 - **Above 20 million:** raise `max_peers` and `max_sessions`, and `max_swarms`
   (default 2 million) if needed, and test first. Clean-up keeps up by itself:
@@ -270,8 +267,8 @@ To choose it yourself, add `-Dtls-backend=mbedtls -Dhttp3=false`.
 A native build is tuned for the CPU it is built on. If you will run it on a
 different machine, add `-Dcpu=baseline`.
 
-On x86_64 Linux, `release-small` gives 1.46 MB with system OpenSSL (not
-counted). A fully static Mbed TLS build is 1.51 MB.
+On x86_64 Linux, `release-small` gives 1.90 MB, with system OpenSSL (not
+counted) or fully static with Mbed TLS.
 [Binary size](docs/binary-size.md) breaks this down.
 
 ## Platform requirements
@@ -350,7 +347,7 @@ Run the complete examples with `zig build example-host` and
 
 ## Status and limits
 
-- The current version is 0.3.2. Until 1.0, minor versions may contain breaking
+- The current version is 0.4.0. Until 1.0, minor versions may contain breaking
   changes. See the [changelog](CHANGELOG.md).
 - Databases from older SQLite builds are refused and cannot be imported. Start
   with a new data directory.

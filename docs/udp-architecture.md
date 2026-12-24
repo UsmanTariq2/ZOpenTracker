@@ -71,7 +71,7 @@ The rules are in `config.planUdp`, with tests for each platform.
 - **Batch.** 16 on Linux, 4 on hosts with 1–2 usable CPUs (shorter bursts
   keep latency down when the worker shares a core), 1 for `blocking`.
 - The JSON log has the result, for example
-  `UDP tracker ready on [::]:6969 using BEP 15 (shared socket, mmsg I/O, batch 16)`.
+  `UDP tracker ready on [::]:6969 using BEP 15 (1 socket, mmsg I/O, batch 16)`.
 - **Buffers.** After setting them, the server reads `SO_RCVBUF`/`SO_SNDBUF`
   back. Linux reports double the usable size, which the read-back halves.
   If the kernel clamped either buffer to `net.core.rmem_max`/`wmem_max`,
@@ -313,6 +313,11 @@ announce (user and system, without softirq work charged to other tasks):
 | shared, mmsg | 1,091 ns | 1,566 ns | 2,558 ns |
 | shared, uring | 916 ns | 1,841 ns | 3,775 ns |
 | reuseport, mmsg | — | 1,433 ns | 1,700 ns |
+
+This table compares designs, from a build for speed at the time of the change. The
+published build of 0.4.0 answered 804,000, 1,201,000, 1,998,000 and 2,092,000
+announces per second with 1, 2, 4 and 8 workers
+([result](../bench/results/2026-12-24-published-build.md)).
 
 What this says:
 

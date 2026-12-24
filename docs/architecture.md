@@ -1,20 +1,14 @@
 # ZOpenTracker architecture
 
-14 December 2026 • Zig 0.17.1 • design review against Git baseline `d9ff63d`
-
 Read this first when changing the runtime. The [core implementation guide](core-implementation.md)
 records the sparse-family design, implementation and validation. The [measured store
 review](core-review.md), [embedding contract](embedding.md) and [web and
 management contract](web-api.md) cover their respective boundaries.
 
-## Goals, history and decisions
+## Goals and decisions
 
-The historical documents are in the original project's `opentracker/docs/design`
-directory. Read 02 for the original requirements, 03 and 09 for the July
-architecture, 11 for logical identity and 12–15 for TLS, management, accounting
-and the private roadmap. The corresponding working reports are in
-`opentracker/implementation`. Those documents describe multiple points in
-time. The following decisions reconcile them with the source in this checkout.
+The design notes of the original project are not in this repository. Where this page
+names a design document by its number, it means one of those.
 
 | Original intention | Current design | Open question or acceptance gate |
 |---|---|---|
@@ -62,7 +56,7 @@ shared between independently created trackers.
 | Accounting | [pipeline.zig](../src/accounting/pipeline.zig) owns the queues, the reducer and the committer thread. [batch.zig](../src/accounting/batch.zig) holds what is not written yet, [writer.zig](../src/accounting/writer.zig) stores it | Admission, order of announces, drain, commit failure and recovery |
 | Administration | [management](../src/management/) and server handlers serve browser and API operations. [storage](../src/storage/) owns the format record, the upgrade and transactions | Keep authority and validation at the server boundary |
 | Local networks | [runtime/local_network.zig](../src/runtime/local_network.zig) owns the address poll, the site table ([core/locality.zig](../src/core/locality.zig)) and the mDNS responder ([runtime/mdns.zig](../src/runtime/mdns.zig)) as one background task, only with `local_network.enabled`. The table is replaced under the exclusive policy gate. See [local networks](local-networks.md) | Peer preference, sites, admission, names |
-| Embedded host | [embedded.zig](../src/embedded.zig) wraps a store, connection tokens, optional limiter and private resolver | No implicit files, listeners, worker threads or SQL |
+| Embedded host | [embedded.zig](../src/embedded.zig) wraps a store, connection tokens, optional limiter and private resolver | No implicit files, listeners, worker threads or database |
 
 The standalone build links libmdbx and a TLS backend: system OpenSSL 4 on
 native Linux (needed for HTTP/3 and post-quantum key exchange), or vendored
@@ -151,7 +145,8 @@ Full design, library evaluation, configuration and measured sizes:
    credential channel and applies access decisions. A restricted leecher
    can be tracked as hidden with zero peers requested. Its accounting
    transition and peer publication are distinct decisions.
-3. When private accounting applies, the worker reserves its own queue slot.
+3. When private accounting applies, the worker reserves a place in the queue of
+   that user, which all workers share.
    Normal admission fails when capacity or writer health is insufficient.
    Cleanup has special rules below. No storage call is made by the store.
 4. The store validates port and completion, clamps requested count to the
@@ -368,12 +363,11 @@ commands specify validation steps and do not assert every platform has run.
    wraparound, storage failure, TLS reload and bounded shutdown. Validate
    embedded mode with no listener or database. Confirm static console assets
    are confined to management listeners.
-3. Stage with receive size 1. Monitor error rates, p99, queue depth, commit
+3. Stage it. Monitor error rates, p99, queue depth, commit
    latency, dropped stops, scope correctness, memory per session and restart
    recovery. A single incorrect peer disclosure or count mismatch blocks
    rollout irrespective of throughput.
-4. Evaluate one change at a time. Return batching to 1 and restart to undo
-   that experiment. For a code regression drain the service, deploy the
+4. Evaluate one change at a time. For a code regression drain the service, deploy the
    previous compatible binary and config, and verify state compatibility
    before opening the database. Never run two writers against the same test
    deployment for a performance comparison.

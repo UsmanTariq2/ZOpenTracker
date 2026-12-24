@@ -30,20 +30,20 @@ keep its data. On Linux:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf zopentracker-0.3.2-x86_64-linux-musl-standard.tar.gz
+tar xzf zopentracker-0.4.0-x86_64-linux-musl-standard.tar.gz
 mkdir tracker && cd tracker
-../zopentracker-0.3.2-x86_64-linux-musl-standard/bin/zopentracker
+../zopentracker-0.4.0-x86_64-linux-musl-standard/bin/zopentracker
 ```
 
 The check must print `OK` after the file name. On Windows, in PowerShell,
 compare the hash with the line for your file in `SHA256SUMS`:
 
 ```powershell
-Get-FileHash zopentracker-0.3.2-x86_64-windows-gnu-standard.zip -Algorithm SHA256
-Expand-Archive zopentracker-0.3.2-x86_64-windows-gnu-standard.zip -DestinationPath .
+Get-FileHash zopentracker-0.4.0-x86_64-windows-gnu-standard.zip -Algorithm SHA256
+Expand-Archive zopentracker-0.4.0-x86_64-windows-gnu-standard.zip -DestinationPath .
 mkdir tracker
 cd tracker
-..\zopentracker-0.3.2-x86_64-windows-gnu-standard\bin\zopentracker.exe
+..\zopentracker-0.4.0-x86_64-windows-gnu-standard\bin\zopentracker.exe
 ```
 
 The archive also contains an example configuration,
@@ -160,7 +160,8 @@ The configuration is validated at every start. Unknown fields, duplicate
 fields, invalid limits, unsafe management binding, missing TLS settings, and
 contradictory security settings stop startup before any listener opens. The log
 names the field and its line, for example `tracker-data/zopentracker.json line
-12: "admin.port" is not accepted`. Edit the file only while the tracker is stopped.
+12: "admin.port" is not accepted`. The tracker reads the file only when it starts, so
+restart it after a change. `zopentracker check` tests the file before that.
 
 ## 5. Start the tracker
 
@@ -432,8 +433,10 @@ key; send the result only to its owner through a confidential channel.
 
 `Ctrl+C`, SIGINT, and SIGTERM also request bounded graceful shutdown.
 
-To back up the tracker, stop it gracefully and copy the whole
-`tracker-data/` directory, including the key files, to protected storage.
+To back up the database, also while the tracker runs, use
+`zopentracker backup FILE`. It lists the settings and key files to copy with it. Never
+copy `zopentracker.db` itself while the tracker runs. The administrator guide shows
+[backups every night and how to restore one](administrator-guide.md#back-up).
 
 ## 11. Remote administration
 

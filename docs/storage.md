@@ -108,13 +108,16 @@ Binary size, stripped, `-Doptimize=small -Dtls-backend=mbedtls
 | aarch64-linux | 1,730,096 | 1,323,840 | 406,256 (23.5%) |
 | x86_64-windows | 2,241,024 | 1,854,464 | 386,560 (17.2%) |
 
-Accounting throughput, `zig build bench-accounting` (ReleaseFast). Every session
+Accounting throughput of 0.3.1 and 0.4.0, `zig build bench-accounting`, both built for
+speed. [The results of the published build](storage-partitions.md#what-it-is-good-for),
+which keeps the safety checks, are 393,000 announces per second with 100,000 sessions,
+206,000 with 500,000 and 104,000 with 2 million, as medians of other days. Every session
 announces once per commit, so no two announces share a write, and every commit is
 synced. Ryzen 7 9700X, WD Blue SN5000 NVMe drive, btrfs with zstd compression,
 2026-12-22 and 23. Other work used the drive at the same time. Where there is a
 range, it is the lowest and highest of several runs:
 
-| Workload | 0.3.1, announces/s | Now, announces/s |
+| Workload | 0.3.1, announces/s | 0.4.0, announces/s |
 | --- | ---: | ---: |
 | 100,000 sessions, 5,000 users, 10,000 torrents | 9,100 – 10,300 | 309,000 – 338,000 |
 | The same with a bonus policy on | 7,300 – 10,100 | 256,000 – 262,000 |
@@ -163,8 +166,7 @@ threshold 64 MiB, 256 reader slots.
 **Size limit.** `data.maximum_size_gib` sets the upper bound of the file, 1,024
 GiB by default. It reserves address space, not memory or disk. The tracker
 applies it to an existing file at every start, so a file made by 0.3.1, which
-stopped at 64 GiB, can grow further. The bound is stored in the file, and
-commands such as `database migrate` leave it alone. If the system cannot map
+stopped at 64 GiB, can grow further. The bound is stored in the file. If the system cannot map
 that much, the tracker tries half, a quarter and so on, down to 64 GiB.
 
 Everything lives in the unnamed main map. Keys start with a two-byte,

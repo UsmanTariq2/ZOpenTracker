@@ -91,13 +91,13 @@ release version and changes only when the schema changes incompatibly:
 ### Storage format version
 
 The control store records its format (`version.storage_format`, from
-`src/storage/store.zig` `current_format`, currently **1**):
+`src/storage/store.zig` `current_format`, currently **2**; 0.3 had 1):
 
-- Opening an older format migrates it forward in place
-  (migrate-on-open). The migration ships in the release that introduces
-  the new format, which is at least a minor release because the store can
-  no longer be opened by older binaries: there is no downgrade.
-  Operators back up the data directory before upgrading.
+- The tracker converts an older format into a new file at its first start and
+  keeps the old file ([Storage](storage.md#format-versions-and-migration)). The
+  conversion ships in the release that introduces the new format, which is at
+  least a minor release, because older programs cannot open the new file. Going
+  back means going back to the old file and losing what happened since.
 - A format that cannot be migrated (like the SQLite to libmdbx change in
   0.3.0, refused with `LegacySqliteDatabase`) is a breaking release and
   says so in the CHANGELOG.

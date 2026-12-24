@@ -37,9 +37,12 @@ contains:
 | `zopentracker.json` | Static runtime configuration (format version 2) | Required |
 | `zopentracker.db` | Durable control and accounting state | Required |
 | `zopentracker.db.p00` to `.p63` | Accounts of a [split database](#split-a-very-large-database) | Required, all of them |
-| `accounting-history.key` | Stable protected accounting-history identity | Required |
+| `accounting-history.key` | Secret key for the fingerprints of clients and addresses in the accounts. Without it, they are all new to the tracker | Required and secret |
 | `tls/tracker-chain.pem` | Tracker certificate chain | Required or reproducible |
 | `tls/tracker-key.pem` | Tracker private key | Required and secret |
+| The file named by `udp.connection_secret_file`, if set | Secret for UDP connection IDs | Optional, secret |
+| `initial-admin.token`, `reset-admin.token` | An administrator token to save elsewhere | None. Delete it once you have the token |
+| `zopentracker.db-lck` and others ending in `-lck` | Locks, without data | None. Created again |
 
 If remote management uses different certificate paths, include those files as
 well.
@@ -102,9 +105,9 @@ new connection gets the place of another one that waits:
 2. of the oldest one of the network with the most connections. A network is an
    IPv4 `/24` or an IPv6 `/48`. Loopback, private, link-local and unique local
    addresses and `100.64.0.0/10` count one by one. IPv4 clients behind NAT64
-   or SIIT (`64:ff9b::/96` and `64:ff9b:1::/48`) count by their IPv4 address,
-   here and in the rate limits. A translator with a prefix of its own is not
-   recognized: all its clients share a network.
+   or SIIT (`64:ff9b::/96` and `64:ff9b:1::/48`) count by their IPv4 `/24`
+   like others, here and in the rate limits. A translator with a prefix of its
+   own is not recognized: all its clients share a network.
 
 If no network has more than the one of the new connection, each keeps its
 place for three seconds, or one second for a TLS handshake. Until then the new
@@ -175,7 +178,28 @@ TLS fields:
 | `max_concurrent_handshakes` | `max_connections`, at most 4096 | TLS handshakes at a time |
 | `auto_reload` | `true` | Use changed certificate files without a restart |
 
-`management.tls` has the same fields. TLS failure never falls back to plaintext. Plaintext must be explicit.
+`management.tls` has the same fields. There, `max_concurrent_handshakes` follows
+`management.max_connections` if it is not set, and cannot be less than
+`management.workers`. TLS failure never falls back to plaintext. Plaintext must be
+explicit.
+
+### `http3`
+
+HTTP/3 needs a [build that has it](transport.md#summary) and
+`tracker_tcp.transport` set to `tls`. Otherwise this block does nothing.
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Serve HTTP/3 next to HTTPS |
+| `port` | see below | UDP port, different from `tracker_udp_port` |
+| `max_connections` | `64` | Connections at a time, 1–256, for each listener |
+| `idle_timeout_seconds` | `30` | Closes a connection that has had no request for this long, 1–600 |
+| `alt_svc_max_age_seconds` | `86400` | How long clients may remember that HTTP/3 is available. `0` does not advertise it |
+| `management` | `true` | Also serve remote management over HTTP/3, on UDP `management.port` |
+
+Without `port`, it is `tracker_tcp_port` if UDP uses another port, and otherwise the
+next one: 6970 by default. Open it for UDP in the firewall.
+[Transport](transport.md#configuration) has the details.
 
 ### `tracker`
 
@@ -233,7 +257,7 @@ Private operation requires accounting. Private plaintext needs both
 | `io_backend` | `"auto"` | `"auto"`, `"uring"`, `"mmsg"` (Linux) or `"blocking"` |
 | `receive_batch_size` | `0` | Datagrams per `recvmmsg`/`sendmmsg`; `0` is automatic, 1–16 (above 1 Linux only) |
 | `connect_limit_per_prefix` | `0` | Connects per second per /24 or /64; `0` uses `rate_limits.burst` |
-| `connect_replies_per_second` | `0` | Global connect-reply ceiling; `0` is 100,000 |
+| `connect_replies_per_second` | `0` | Connect replies per second for all clients together; `0` is 100,000, or 5,000 in the embedded library |
 | `receive_buffer_bytes` | `4194304` | Requested kernel receive buffer |
 | `send_buffer_bytes` | `4194304` | Requested kernel send buffer |
 
@@ -306,18 +330,17 @@ only while the table is full.
 | Field | Default | Meaning |
 |---|---:|---|
 | `enabled` | `true` | Durable private accounting pipeline |
-| `history_key_file` | `accounting-history.key` | Protected stable history key |
+| `history_key_file` | `accounting-history.key` | Secret key for the fingerprints of clients and addresses in the accounts |
 | `queue_capacity` | `16384` | Announces that can wait in each of a few shared queues, a power of two |
-| `maximum_batch` | `4096` | Maximum reduction batch per store transaction |
+| `maximum_batch` | `4096` | How many announces are taken from the queues at once, up to 4096 |
 | `commit_interval_milliseconds` | `5000` | How often announces are saved, up to 300000. A crash or power cut loses that much. Stops and completions are saved within about a second |
-| `database_busy_timeout_milliseconds` | `100` | Longest wait for the store's writer slot before a batch fails |
-| `seed_grace_seconds` | `120` | Grace used for seed-presence evaluation |
-| `wal_checkpoint_bytes` | `67108864` | Unsynced-bytes trigger for a durable sync (legacy name) |
-| `wal_checkpoint_interval_seconds` | `60` | Periodic durable sync (legacy name) |
+| `database_busy_timeout_milliseconds` | `100` | How long one try to save waits while something else writes to the database, up to 1000. After ten tries in a row, private announces are refused until one succeeds |
+| `seed_grace_seconds` | `120` | How much later than the announce interval a client may announce and still get its seeding time in full. At most the announce interval |
+| `wal_checkpoint_bytes` | `67108864` | Kept for older settings files. Every save is synced to the drive already |
+| `wal_checkpoint_interval_seconds` | `60` | The same |
 
-The queue is bounded from 64 through 65536. Private correctness is fail-closed:
-when required accounting work cannot be reserved, a new private announce is
-refused rather than silently losing accounting data.
+`queue_capacity` is from 64 to 65536. If an announce cannot be recorded, the tracker
+refuses it instead of losing it.
 
 ### `reachability`
 
@@ -548,9 +571,8 @@ A new private torrent has no group. Add one with `torrent-groups`
 ([section 7](#7-users-passkeys-and-groups)), or nobody can use it.
 
 Changing access publishes policy atomically and evicts incompatible live
-state. `POST /admin/v1/torrent-remove {"identifier":"<hash>"}` is a soft administrative removal: it disables the
-durable torrent and removes it from active publication without deleting its
-historical accounting.
+state. `POST /admin/v1/torrent-remove {"identifier":"<hash>"}` disables the torrent
+and stops publishing it. Its accounting is kept.
 
 ## 9. Accounting and enforcement
 
@@ -560,7 +582,7 @@ monotonic client counters into:
 - raw and credited upload;
 - raw and charged download;
 - seed time;
-- session history;
+- the last counters of each client on each torrent;
 - completed downloads/snatches;
 - per-user, per-torrent, and user/torrent totals.
 
@@ -602,8 +624,8 @@ An error that is in both numbers cannot be found.
   can still count. The bonus history has one entry per user and day for them.
 
 **What is deleted.** The record of a client goes when the tracker has run for 30 days
-since its last announce, but never while it has an open or missed obligation. If it returns later, it starts
-from its new counters. This time is fixed. Totals, completions, adjustments and
+since its last announce, but never while it has an open or missed obligation. If it
+returns later, it starts from its new counters. This time is fixed. Totals, completions, adjustments and
 held credits are never deleted.
 
 ## 10. Access and abuse policy
@@ -764,8 +786,9 @@ runuser -u zopentracker -- zopentracker backup /mnt/backup/zopentracker/2026-12-
 This also works while the tracker runs. The copy holds the database as it was at
 one moment, is checked before it gets its name, and is readable by its owner only.
 An existing file is never replaced. The folder can be on a network drive; the
-database itself cannot. As root, choose a folder where only root can write. While a large database is copied, its file can
-grow, because changes made meanwhile need new space.
+database itself cannot. As root, choose a folder where only root can write. While a
+large database is copied, its file can grow, because changes made meanwhile need new
+space.
 
 The backup holds the database only. The command lists the files to copy with it:
 the settings, the accounting key, the certificates with their keys and, if you use
@@ -844,9 +867,9 @@ shows the progress and the time left every 5 seconds.
   damaged, nothing is converted: restore your backup.
 - Clients that are seeding lose the seeding time between their last announce
   before the stop and the first one after it, as at every restart.
-- Settings that `init` wrote contain `"max_concurrent_handshakes": 512`, and that
-  number stays in force. Remove the line to get the new default, which withstands
-  attacks from more networks.
+- Settings made from the example file of 0.3 contain old defaults, which stay in
+  force: `"max_concurrent_handshakes": 512`, `"queue_capacity": 4096` and
+  `"commit_interval_milliseconds": 100`. Remove these lines to get the new ones.
 
 ### Split a very large database
 
@@ -864,8 +887,8 @@ runuser -u zopentracker -- zopentracker database split
 systemctl start zopentracker
 ```
 
-- It needs about as much free space as the database has, and says how much before it
-  begins.
+- It needs a quarter more free space than the database has, plus 128 MB, and says how
+  much before it begins.
 - You can stop it at any time, also with `kill -9` or a power cut. The tracker then
   starts with the old database, or completes the last step itself.
 - The old database stays as `zopentracker.db.unsplit`. Delete it when the tracker
@@ -899,8 +922,8 @@ systemctl start zopentracker
 
 If you don't know the name, enter any: the command lists the administrators that
 exist, and changes nothing. If it cannot tell whether the new token was saved,
-it says so and keeps the file: try that token before you delete it. While the tracker, or anything else, has the database
-open, it refuses to work.
+it says so and keeps the file: try that token before you delete it. While the
+tracker, or anything else, has the database open, it refuses to work.
 
 ### Going back to 0.3.1 or 0.3.2
 
@@ -934,7 +957,9 @@ that were stopped meanwhile is lost.
    - `auto_reload`, in `tracker_tcp.tls` and in `management.tls`;
    - `maximum_size_gib` in `data`.
 
-   A `commit_interval_milliseconds` above 5000 must be lowered to 5000.
+   Lower a `commit_interval_milliseconds` above 5000 to 5000, and more than 64
+   `workers` or `tcp_workers` to 64. If `max_connections` is below 512, set
+   `max_concurrent_handshakes` to no more than that.
 4. Start the older version.
 
 If you update again later, the old database is converted anew. What is in
@@ -1003,11 +1028,12 @@ targets. Large limits increase the possible memory footprint. Monitor actual
 peer/session counts and leave headroom for hash-table growth, connection
 buffers, TLS state, control generations, accounting queues, and the OS.
 
-Planning figures (the first is measured, the others are calculated):
+Planning figures. Those with a link to a result are measured, on a Ryzen 7 9700X; the
+others are calculated from them:
 
-- **Memory:** 327 bytes of resident memory per peer, with 1 million peers in
-  100,000 swarms ([result](../bench/results/2026-12-15-memory-per-peer.md)).
-  The default `max_peers` of 20,000,000 therefore needs an estimated 6.5 GB.
+- **Memory:** up to 370 bytes of resident memory per peer, with 1 million peers in
+  100,000 swarms ([result](../bench/results/2026-12-24-published-build.md)).
+  The default `max_peers` of 20,000,000 therefore needs an estimated 7.4 GB.
 - **Memory of a private tracker:** 0.5 GB plus 1.25 GB for each million sessions.
   A session is one client on one torrent. Of each 1.25 GB, about 0.35 GB is the peers and
   0.9 GB the database file, which is fastest when it fits in memory.
@@ -1063,15 +1089,16 @@ the CPU affinity and the cgroup quota leave. TCP and UDP get this many each:
 You can set up to 1,024 of each. The TCP workers cannot be more than
 `network.max_connections`.
 
-Measured with the standard Linux build on a machine with 8 cores and 16 threads:
+Measured with builds for Linux on a machine with 8 cores and 16 threads:
 
-- Memory of the tracker itself after the start, without any peers:
+- Memory of the tracker itself after the start, without any peers, with the
+  `linux-musl-standard` download. A build with OpenSSL needs about 8 MB more:
 
   | TCP + UDP workers | `accounting.enabled` is `true` (default) | `false` |
   |---|---:|---:|
-  | 8 + 8 | 17 MB | 3 MB |
-  | 512 + 512 | 49 MB | 36 MB |
-  | 1,024 + 1,024 | 82 MB | 68 MB |
+  | 8 + 8 | 19 MB | 5 MB |
+  | 512 + 512 | 36 MB | 22 MB |
+  | 1,024 + 1,024 | 53 MB | 39 MB |
 
 - 1,024 + 1,024 workers started 60 times without an error, in 0.1 seconds, the
   slowest in 0.3. Idle, they used 7 percent of one CPU.
@@ -1089,8 +1116,10 @@ threads, more than one processor, or a fast network card. What we expect there:
 - HTTP and HTTPS workers share one queue in the kernel, which passes on about 2.4
   million events per second. That is enough for about 1 million short
   connections per second. TLS handshakes need far more CPU time than that queue.
-- Private tracking is written to the database by one thread, whatever the number
-  of workers.
+- Private tracking is reduced by one thread and written to the database by another,
+  whatever the number of workers. After a
+  [split](#split-a-very-large-database) there are up to four such pairs, one for
+  every two CPUs.
 - On machines with several processors, memory of the other processor is slower to
   reach. The tracker does not take that into account.
 

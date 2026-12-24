@@ -52,9 +52,7 @@ embedded asset changes. The server has no runtime Bun dependency.
 1. **Establish the compiler baseline.** Keep `build.zig.zon`, CI, scripts and
    the developer guide on one compiler. The earlier development build used
    different optimization tags and standard library names. Use the 0.17.1
-   build modes `debug`, `safe`, `fast` and `small`. In
-   `src/management/client.zig` keep bracketed IPv6 endpoint parsing separate
-   from DNS hostname validation.
+   build modes `debug`, `safe`, `fast` and `small`.
 2. **Update each C dependency as a unit.** Verify archives before extraction,
    compare upstream source lists, then update `vendor/`, `build.zig` and
    [notices](../THIRD_PARTY_NOTICES.md) together. Rebuild the test binary,
@@ -72,7 +70,7 @@ embedded asset changes. The server has no runtime Bun dependency.
 4. **Integrate service-only behavior.** Wire validated configuration through
    `src/config.zig` and `src/main.zig`. Keep listener setup and OS-specific
    calls in `src/runtime/`. Use immutable policy views and bounded
-   accounting observations on the announce path. Put SQL work in
+   accounting observations on the announce path. Put database work in
    `src/storage/`, `src/management/` or the accounting writer. Test queue
    saturation, restart, failed reload and shutdown with active workers.
 5. **Expose one management contract.** Extend the authenticated dispatcher
@@ -183,7 +181,7 @@ and the bundled `psa/crypto_config.h` require a threading backend for
 concurrent PSA use. The project now sets `MBEDTLS_THREADING_C` and
 `MBEDTLS_THREADING_PTHREAD` in
 [the PSA user configuration](../src/tls/zopentracker_psa_crypto_user_config.h).
-The C shim rejects builds missing either macro. Linux uses POSIX threads.
+[The backend](../src/tls/mbedtls_shim.zig) rejects builds missing either macro. Linux uses POSIX threads.
 The Zig Windows GNU target supplies Winpthreads. A different Windows
 toolchain needs a compatible pthread implementation or a separate supported
 threading backend. This change leaves the C-free embedding module untouched.

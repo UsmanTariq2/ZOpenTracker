@@ -22,19 +22,71 @@ the upgrade is lost: credit, points and completions, and also new users, passkey
 bans and settings. A few settings must be removed from `zopentracker.json` as well.
 See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 
-### Removed
+### What behaves differently
 
-- **Breaking:** the settings page of the console and `GET` and `POST
-  /admin/v1/settings`. Nothing in the tracker ever read these records. Existing
-  databases open as before, and their settings are ignored.
-- **Breaking:** the accounting history with one row for each announce. What
+Your settings file stays valid. If it came from the example file, it contains three old
+defaults, which stay in force: `"max_concurrent_handshakes": 512`, `"queue_capacity":
+4096` and `"commit_interval_milliseconds": 100`. Remove these lines to get the new ones.
+
+Check these points before you update:
+
+- **Database:** it has a new format, which older versions cannot read.
+- **Private accounting is saved every 5 seconds**, not every 100 ms, unless your
+  settings say otherwise. Stops and completions are saved within about a second. After
+  a power cut, up to that much is missing. Ratio rules, obligations and points use
+  what is saved, so a restriction can come up to that much later, and points up to
+  about 30 minutes later. `accounting.commit_interval_milliseconds` can be up to
+  5 minutes.
+- **Stopping:** open connections get three quarters of
+  `network.shutdown_grace_seconds` to finish, 15 seconds by default instead of 20. The
+  rest is for saving the accounting. Nothing changes if `accounting.enabled` is `false`.
+- **Connections:** `network.max_connections` means what it says. 0.3.2 stopped at 768
+  connections, and at 64 or a quarter of the workers for one network. Now, when all
+  places are taken, networks with many connections make room for others.
+- **TLS handshakes at a time:** if `max_concurrent_handshakes` is not set, it is
+  `max_connections`, at most 4,096. It was 512.
+- **Workers:** the automatic number is still 8 on machines with up to 16 CPUs, and then
+  grows by one for every four CPUs. Above 8 UDP workers, Linux uses one socket for
+  every four, so run such a tracker under a user of its own.
+- **Accounting queue:** `accounting.queue_capacity` is now for each of the queues that
+  all workers share, not for each worker. The default is 16,384 instead of 4,096.
+- **Renewed certificates** are used within 15 seconds without a command. Set
+  `tls.auto_reload` to `false` to keep the old behaviour.
+- **SIGHUP** checks the certificate files at once. Before, it stopped the process. In a
+  terminal it still does, but cleanly.
+- **Log and terminal:** the texts are new, so check any alerts that match them. JSON log
+  lines have a `time` field (UTC), except in the embedded library. A failed start ends
+  with `ZOpenTracker did not start (NAME).`
+- **Refused users:** a user with a valid passkey learns why: `unregistered torrent`,
+  `not permitted`, or `try again later` while accounting is unavailable. Everyone else
+  still gets `request unavailable` for everything.
+- **Ratio and seeding policies** accept times up to ten years (315,360,000 seconds).
+- **Long absence:** a client that was away while the tracker ran for more than 30 days
+  starts from its new counters. Its record is kept as long as it has an open or missed
+  obligation.
+- **Points** that are given automatically make one entry per user and day in the bonus
+  history.
+- **HTTP/3:** a request with more than 16 KiB of headers ends without an answer instead
+  of a `413`. Its connection stays open.
+
+For programs that use the API:
+
+- **Breaking:** `GET` and `POST /admin/v1/settings` and the settings page of the console
+  are gone. Nothing in the tracker ever read these records.
+- **Breaking:** the accounting history with one row for each announce is gone. What
   counts is kept: totals, completions with their obligations, adjustments, held
   credits and points.
-- **Breaking:** in `GET /admin/v1/accounting/reconcile`, the fields `ledger_rows`,
-  `bonus_source_mismatches` and `completion_rows`, in `bonus-policy` the field
-  `accrue_after_ledger_id`, and in the status `reconciliation_rejected`. They
-  described that history. The metric
-  `zopentracker_accounting_reconciliation_rejected_total` is gone too.
+- **Breaking:** these fields described that history and are gone: `ledger_rows`,
+  `bonus_source_mismatches` and `completion_rows` in `GET
+  /admin/v1/accounting/reconcile`, `accrue_after_ledger_id` in `bonus-policy`, and
+  `reconciliation_rejected` in the status. So is the metric
+  `zopentracker_accounting_reconciliation_rejected_total`.
+- **Breaking:** `GET /admin/v1/accounting/sessions` lists each client of a user on a
+  torrent once, also if it announces with several keys. `announce_keys` says how many
+  of them are known, at most nine. `anomaly_score` is gone.
+- `GET /admin/v1/accounting/reconcile` no longer refuses announces while it runs, so it
+  never answers `409` or `503` because of them. It compares the totals of each user
+  with the sum of their torrents. An error that is in both cannot be found.
 
 ### Added
 
@@ -44,152 +96,100 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   - `zopentracker backup FILE` makes a consistent, checked copy of the database
     while the tracker runs. It never replaces a file.
   - `zopentracker reset-admin NAME` gives an administrator a new token when no
-    other works. The tracker must be stopped. The older tokens of that
-    administrator stop working.
+    other works, and ends the older ones. The tracker must be stopped.
   - `zopentracker database split` divides the database of a very large site into 65
     files, so that accounting can write to several at a time. Most sites never need
-    it. It cannot be undone, and keeps the old file. The tracker must be stopped. See
+    it, and it cannot be undone. The tracker must be stopped. See
     [the guide](docs/administrator-guide.md#split-a-very-large-database).
   - `--help` and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
     write to its folder, and is shown what to run instead.
-- A systemd timer in `deploy/` for daily backups.
-- Local networks: a new optional `local_network` block for trackers on a
-  company or home network, over IPv6 alone if need be. It prefers peers on the
-  requester's own link and site, answers for `zopentracker.local` (Linux),
-  follows the machine's own prefixes, can refuse addresses from outside the
-  network, and lists the announce URLs at start, in the console and in
-  `GET /admin/v1/status`. Off by default. See
+- Local networks: an optional `local_network` block for trackers on a company or home
+  network, over IPv6 alone if need be. It prefers peers on the requester's own link and
+  site, answers for `zopentracker.local` (Linux), can refuse addresses from outside the
+  network, and lists the announce URLs. `ZOPENTRACKER_SETUP=lan` on the first start
+  writes such a configuration. Off by default. See
   [local networks](docs/local-networks.md).
-- `ZOPENTRACKER_SETUP=lan` on the first start writes a configuration for a
-  local network.
-- Renewed certificates are picked up within seconds, for the tracker, remote
-  management and HTTP/3. Open connections finish on the old certificate, and a
-  pair that is incomplete or does not match is not used. Set
-  `tls.auto_reload` to `false` to keep the old behaviour.
-- The tracker warns daily when a certificate expires within 14 days.
-  `GET /admin/v1/tls-status` and the metrics show when it does, and the status
-  also covers remote management.
-- SIGHUP checks the certificate files at once. Before, it stopped the process.
-  In a terminal it still does, but cleanly.
 - Users can keep the passkeys of another tracker. `POST /admin/v1/user-passkeys`
   takes over a 32-character hexadecimal `passkey`, and announce URLs may have
   the passkey after the word, as in UNIT3D: `/announce/<passkey>`. A resolver
   in a program that embeds the tracker can now get 32 characters as well as 64.
-- Examples for Linux in `deploy/`: a hardened systemd unit, a container file and
-  a certbot hook. The Linux downloads include them.
+- A daily warning when a certificate expires within 14 days. `GET
+  /admin/v1/tls-status` and the metrics show when it does. The status also covers
+  remote management.
+- Up to 1,024 TCP and 1,024 UDP workers, instead of 64 each. See
+  [large machines](docs/administrator-guide.md#large-machines).
 - Metrics count refused requests by reason: malformed, unknown user, unregistered
   torrent, not permitted, banned and accounting unavailable. For
   `local_network.restrict` there is `zopentracker_local_network_refused_total`.
+- `data.maximum_size_gib` limits the size of the database, 1,024 GiB by default.
+- Examples for Linux in `deploy/`: a hardened systemd unit, a timer for daily backups, a
+  container file and a certbot hook. The Linux downloads include them.
 
 ### Changed
 
+- Private accounting keeps up with many more announces and writes far less to the
+  drive. See [the measurements](docs/storage.md#measurements).
 - HTTP, HTTPS and both management listeners serve many slow connections with few
-  workers. Waiting for a request, a TLS handshake or a slow reader no longer
-  holds a worker, and `network.max_connections` means what it says: the limits
-  of 0.3.2 to 768 connections, 64 per network and a quarter of the workers are
-  gone. When all places are taken, networks with many connections make room for
-  others. See the [administrator guide](docs/administrator-guide.md#network).
-- Connections that wait may hold a quarter of the memory together, at most 1 GB. Then
-  the network that holds most has to give some back.
-- `max_concurrent_handshakes` is `max_connections`, at most 4,096, if it is not set. It
-  was 512. `init` wrote that number into the settings; remove the line to get the
-  new default.
-- Up to 1,024 TCP and 1,024 UDP workers, instead of 64 each. The automatic number
-  is still 8 on machines with up to 16 CPUs, and then grows by one for every
-  four CPUs. Above 8 UDP workers, Linux uses one socket for every four, so run
-  such a tracker under a user of its own. See
-  [large machines](docs/administrator-guide.md#large-machines).
+  workers. Waiting for a request, a handshake or a slow reader no longer holds a
+  worker. See the [administrator guide](docs/administrator-guide.md#network).
+- Connections that wait may hold a quarter of the memory together, at most 1 GB.
+- The terminal output is new. The start shows the announce URLs, who can reach the
+  tracker, the admin console and, until you delete it, the file with the first admin
+  token. A repeated warning appears once a minute with a count.
 - The tracker needs less memory for each worker.
 - The tracker raises its own limit on open files as far as the system allows,
   and warns if `network.max_connections` does not fit. The embedded library
   leaves the limit of its program alone.
-- **Breaking:** the database has a new format, which older versions cannot read.
-  Accounting writes far less to the drive and keeps up with many more announces.
-- **Breaking:** `GET /admin/v1/accounting/sessions` lists each client of a user on a
-  torrent once. A client that announces with several keys, for example one for
-  each of its addresses, had several entries before. `announce_keys` says how
-  many of its keys are known, at most nine, and `anomaly_score` is gone.
-- `GET /admin/v1/accounting/reconcile` no longer refuses announces while it runs,
-  so it never answers `409` or `503` because of them. It compares the totals of
-  each user with the sum of their torrents. An error that is in both cannot be
-  found.
-- Announces are saved every 5 seconds by default, not every 100 ms.
-  `accounting.commit_interval_milliseconds` can be up to 5 minutes, and a value in
-  your settings stays in force. Stops and completions are saved within about a second.
-- Ratio rules, obligations and points use what is saved. A restriction can come
-  later by up to that interval, and points up to about 30 minutes later.
-- Automatic points make one entry per user and day in the bonus history.
-- A client that was away while the tracker ran for more than 30 days starts from its new counters. Its
-  record is kept as long as it has an open or missed obligation.
-- The terminal output is new. The start shows the announce URLs, who can reach
-  the tracker, the admin console and, until you delete it, the file with the
-  first admin token. Messages are in plain language, without symbols. Later lines
-  have the time and a level, long ones wrap, and a repeated warning appears once a
-  minute with a count.
-- JSON log lines have a `time` field (UTC), except in the embedded library.
-  Most warnings and errors are worded differently, so check any alerts that match
-  their text. A failed start ends with `ZOpenTracker did not start (NAME).`
-  instead of the bare error name. The notes about the temporary UDP connection
-  secret and a UDP port that is released late are now `info`.
-- A user with a valid passkey learns why a request was refused: `unregistered
-  torrent`, `not permitted`, or `try again later` while accounting is
-  unavailable. Everyone else still gets `request unavailable` for everything.
-- HTTP/3 uses nghttp3 1.20.0. A request with more than 16 KiB of headers now
-  ends without an answer instead of a `413`; its connection stays open.
+- HTTP/3 uses nghttp3 1.20.0.
 
 ### Fixed
+
+Private tracking:
 
 - A stop could lose the last private announces when another program, such as a
   backup tool, kept the database locked for more than about two seconds. The tracker
   now tries for most of `shutdown_grace_seconds`, and says how many were lost.
-- IPv4 clients that reach an IPv6 tracker through NAT64 or SIIT
-  (`64:ff9b::/96`, `64:ff9b:1::/48`) no longer share one rate limit. They count by
-  their IPv4 network.
-- A client that cancels a full scrape over HTTP/3 no longer keeps others from
-  getting one.
-- An HTTP/3 request that is refused for its headers is dropped at once, not
-  when its client has finished sending.
-- `http3.idle_timeout_seconds` was ignored. It now closes connections that have
-  had no request for that long.
-- Memory no longer keeps growing with the number of requests. HTTPS requests to
-  the static Linux builds added the most, up to 18 KiB each, and refused HTTP/3
-  requests with large headers about 14 KiB. This also applies to embedded hosts,
-  except that Mbed TLS keeps using libc there unless the host calls
-  `zt_use_own_tls_memory()`.
-- Clients that are turned away because memory has run out are now logged, at most
-  once in ten seconds with their number. Before, most of them were only counted,
-  and some had a line each.
-- With OpenSSL, a shortage of memory could stop the tracker, or leave it refusing
-  every HTTPS client until it was restarted. It now serves them again as soon as
-  there is memory.
-- A seeding policy with an extreme `deadline_seconds` or `completion_grace_seconds`
-  stopped the accounting of everyone who completed the torrent, and a ratio policy with
-  an extreme `restriction_seconds` stopped the ratio rules for all users. Both are now at
-  most ten years (315,360,000), and larger values that are already stored do no harm.
+- Private announces are no longer refused as soon as a change by an administrator
+  keeps the database busy for 100 ms.
+- Extreme times in a seeding or ratio policy could stop accounting or the ratio rules.
+  Values that are already stored do no harm any more.
 - Reconciliation reported a difference for good after an administrator corrected
   absurd counters. Such users are now counted in `users_at_maximum`.
 - A download that ended with a `stopped` announce was missing from the history, so
   that reconciliation reported a difference. The totals and completions were right.
-  After the upgrade it no longer reports one.
-- Private announces are no longer refused as soon as a change by an administrator
-  keeps the database busy for 100 ms.
-- The screen after a start only points to `initial-admin.token` while the token in
-  it works.
+- `GET /admin/v1/ratio-policy/users/<user>` showed the global
+  `restriction_seconds` for a user whose own policy has none. It now shows
+  `null`, which is what was enforced all along.
+
+Network:
+
+- On a Linux machine with several addresses, UDP replies come from the address the
+  client asked. Before, they could come from another one, and libtorrent
+  clients such as qBittorrent ignored them. This applies when the tracker
+  listens on `::`.
+- IPv4 clients that reach an IPv6 tracker through NAT64 or SIIT
+  (`64:ff9b::/96`, `64:ff9b:1::/48`) no longer share one rate limit. They count by
+  their IPv4 network.
+- A client announcing from several IPv6 addresses keeps one of each kind
+  (unique local and global). Before, two unique local addresses could push out
+  the global one, hiding the client from part of the network.
+- `http3.idle_timeout_seconds` was ignored. It now closes connections that have
+  had no request for that long, but not while a slow client is still receiving an answer.
+- HTTP/3 requests that are cancelled or refused no longer hold up other requests.
+
+Running it:
+
+- Memory no longer keeps growing with the number of requests. In embedded hosts, Mbed
+  TLS keeps using libc unless the host calls `zt_use_own_tls_memory()`.
+- With OpenSSL, the tracker recovers by itself after a shortage of memory. Clients that
+  are turned away because of one are logged, at most once in ten seconds with their
+  number.
+- A power cut soon after the first start could lose the new database.
 - A failed first write while opening the database is reported as an error. Before,
   the program aborted.
 - A completely full disk could end the start with a bus error on Linux. The
   tracker now says that there is no space left.
-- On a Linux machine with several addresses, UDP replies come from the address the
-  client asked. Before, they could come from another one, and libtorrent
-  clients such as qBittorrent ignored them. This applies when the tracker
-  listens on `::`. A machine with one address per family does no extra work.
-- A client announcing from several IPv6 addresses keeps one of each kind
-  (unique local and global). Before, two unique local addresses could push out
-  the global one, hiding the client from part of the network.
-- `GET /admin/v1/ratio-policy/users/<user>` showed the global
-  `restriction_seconds` for a user whose own policy has none. It now shows
-  `null`, which is what was enforced all along.
 
 ## [0.3.2] - 2026-12-23
 
