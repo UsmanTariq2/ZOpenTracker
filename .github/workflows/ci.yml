@@ -94,7 +94,8 @@ jobs:
       - name: Install build and test dependencies
         run: |
           dnf -y install --setopt=install_weak_deps=False \
-            tar gzip xz git pkgconf-pkg-config openssl openssl-devel curl
+            tar gzip xz git pkgconf-pkg-config openssl openssl-devel curl \
+            strace iproute fuse-overlayfs util-linux
           openssl version
           curl --version | head -n 2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
