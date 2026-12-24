@@ -834,3 +834,45 @@ test "commands: a failed write while the database opens is an error, not a crash
     } else return t.fail("every reset failed", .{});
     try t.check(failures > 0, "no write failed", .{});
 }
+
+test "commands: a second tracker with the same database does not start" {
+    const h = try Harness.create("second");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var site = try Site.init(h);
+    const running = try site.start();
+    // Everything but the database is its own.
+    const ports = try h.freePorts(2);
+    h.setJson(&site.config, "network.tracker_tcp_port", ports[0]);
+    h.setJson(&site.config, "network.tracker_udp_port", ports[0]);
+    h.setJson(&site.config, "admin.port", ports[1]);
+    try h.writeJsonValue(h.path(Site.config_file), site.config);
+    const refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
+    try t.check(refused.waitFor(20_000) != null, "a second tracker started", .{});
+    try t.expectContains(refused.log(), "A tracker is already running in the folder");
+    try t.expectContains(refused.log(), h.root);
+    try expect(try command(h, &.{"check"}), 0, &.{"The tracker can start"});
+    try expect(try command(h, &.{ "backup", "b.db" }), 0, &.{});
+
+    // A crash leaves nothing that is in the way.
+    running.forceKill();
+    site.api.port = ports[1];
+    const after = try site.start();
+    after.forceKill();
+
+    // Of two at the same moment, one runs.
+    const both = [_]*t.Process{
+        try h.spawn("one", &.{h.tracker}, .{ .cwd = h.root }),
+        try h.spawn("two", &.{h.tracker}, .{ .cwd = h.root }),
+    };
+    for (0..600) |_| {
+        if (both[0].exited() or both[1].exited()) break;
+        t.sleepMs(h.io, 50);
+    }
+    const winner = both[@intFromBool(both[0].exited())];
+    try h.waitHealthy(winner, site.api);
+    const loser = both[@intFromBool(!both[0].exited())];
+    try t.check(!winner.exited() and loser.exited(), "both or none run", .{});
+    try t.expectContains(loser.log(), "A tracker is already running");
+    try site.stop(winner);
+}

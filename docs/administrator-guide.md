@@ -47,6 +47,12 @@ contains:
 If remote management uses different certificate paths, include those files as
 well.
 
+Only one tracker can use a database. While it runs it holds a lock on
+`zopentracker.db.running-lck`, and a second one refuses to start, also from another
+container that shares the folder. The system releases the lock when the process ends,
+even after a crash, so there is nothing to clean up. Do not delete the file while a
+tracker runs. Several trackers on one machine each need a folder and ports of their own.
+
 Run ZOpenTracker under a dedicated unprivileged operating-system account. That
 account needs:
 
@@ -1138,7 +1144,8 @@ an explicit architectural decision.
 
 1. Read the logged startup error: configuration, schema and TLS validation
    all run before any listener opens.
-2. Confirm configured ports are free.
+2. Confirm that no other tracker runs in the same folder and that the configured
+   ports are free.
 3. Confirm the bind address exists and dual-stack uses `::`.
 4. Check filesystem access to `tracker-data/`, the history key, and TLS key.
 5. If a file such as `zopentracker.db.p05` is named as missing, older or newer: the

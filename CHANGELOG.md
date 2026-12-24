@@ -90,6 +90,7 @@ For programs that use the API:
 
 ### Added
 
+- A second tracker with the same database refuses to start and names the folder.
 - Commands for the program itself. Without arguments it still runs the tracker.
   - `zopentracker check` checks the settings, certificates and database, also while
     the tracker runs. The exit status is 0 if all is well and 1 if not.

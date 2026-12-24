@@ -2,6 +2,7 @@
 const std = @import("std");
 const zt = @import("../root.zig");
 const database_split = @import("database_split.zig");
+const run_lock = @import("run_lock.zig");
 const embedded = @import("features").embedded;
 const log = zt.logging;
 
@@ -70,6 +71,8 @@ pub fn serveWith(
 
     var tokens = try loadConnectionTokens(io, allocator, config);
     defer tokens.deinit();
+    const running = try run_lock.acquire(io, allocator, config.data.database_file);
+    defer if (running) |file| file.close(io);
     try database_split.finish(io, allocator, config.data.database_file);
     try @import("database_upgrade.zig").run(io, allocator, config.data.database_file);
     var control_store = zt.control_store.ControlStore.openWithLimit(
@@ -255,8 +258,8 @@ fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(
         path,
         switch (@as(anyerror, err)) {
             error.LockFileIsLink => "its lock file, with -lck at the end, is a link, which root does not follow. Find out who made it, then delete the link",
-            error.StorageFailure => zt.control_store.mdbx.lastErrorText(),
-            else => @errorName(err),
+            error.Busy => "a command such as zopentracker reset-admin or database split uses it. Start the tracker when that is done",
+            else => @import("commands.zig").reasonFor(err),
         },
     });
     return err;
