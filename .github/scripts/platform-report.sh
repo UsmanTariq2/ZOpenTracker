@@ -36,5 +36,5 @@ openssl_version=$(openssl version 2>/dev/null || echo "not installed")
 } >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 
 if [ "$major" -lt "$min_major" ] || { [ "$major" -eq "$min_major" ] && [ "$minor" -lt "$min_minor" ]; }; then
-  echo "::notice title=Kernel below the 7.3 target::runner kernel $kernel is older than the recommended $min_major.$min_minor; UDP uses recvmmsg/sendmmsg by default, io_uring-specific tests skip if the features are absent, and the nightly kernel VM job covers the target kernel"
+  echo "::notice title=Kernel below the 7.3 target::runner kernel $kernel is older than the recommended $min_major.$min_minor; UDP uses recvmmsg/sendmmsg by default, io_uring-specific tests skip if the features are absent, and the kernel VM job of nightly.yml covers the target kernel"
 fi

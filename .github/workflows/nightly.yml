@@ -1,19 +1,19 @@
 # Slow or probe-only jobs kept out of pull-request CI: native Windows on
-# Arm, QEMU user-mode unit tests, macOS cross builds, the kernel 7.3+ VM,
+# Arm, riscv64 unit tests under QEMU, macOS cross builds, the kernel 7.3+ VM,
 # Transmission interop and benchmarks. Only 64-bit targets are supported.
-# docs/ci.md explains each job.
-name: Nightly
+# Started by hand on the release branch, once before each release.
+# docs/ci.md explains each job. The file keeps its old name, by which GitHub
+# knows the workflow.
+name: Before a release
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: before-release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -35,16 +35,12 @@ jobs:
       - run: zig build storage-fault -Doptimize=safe
 
   qemu-user:
-    # Unit tests for targets without a hosted runner, under QEMU user mode
-    # (zig build -fqemu). Syscalls QEMU does not emulate (io_uring among
-    # them) make the affected tests skip or fail; see docs/ci.md.
-    name: QEMU ${{ matrix.target }} - unit tests
+    # Unit tests for riscv64, which has no hosted runner, under QEMU user mode
+    # (zig build -fqemu). It does not emulate io_uring and the robust locks
+    # that libmdbx needs, so those tests skip; see docs/ci.md.
+    name: QEMU riscv64-linux-musl - unit tests
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [riscv64-linux-musl, aarch64-linux-musl]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,9 +51,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user
       - uses: ./.github/actions/setup-zig
         with:
-          cache-key: nightly-qemu-${{ matrix.target }}
-      - run: zig build test -fqemu -Dtarget=${{ matrix.target }} -Dtls-backend=mbedtls -Dhttp3=false
-      - run: zig build example-embedded -fqemu -Dtarget=${{ matrix.target }}
+          cache-key: nightly-qemu-riscv64-linux-musl
+      - run: zig build test -fqemu -Dtarget=riscv64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false
+      - run: zig build example-embedded -fqemu -Dtarget=riscv64-linux-musl
 
   macos-cross:
     # Compile-only portability canary; macOS is not a supported runtime.
