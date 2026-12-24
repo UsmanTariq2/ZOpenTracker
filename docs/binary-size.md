@@ -1,6 +1,8 @@
 # Binary size
 
-This page lists the size of each build profile and what each feature costs.
+This page lists the size of each build profile and what each feature costs. The
+sizes of today are under [Current x86_64 Linux sizes](#current-x86_64-linux-sizes);
+the rest is the record of how they came about.
 Measured with Zig 0.17.1 on 14 December 2026, cross-compiled from Linux
 x86_64. All results are in bytes and stripped (the default except in Debug).
 Unless noted, builds use `-Dtls-backend=mbedtls -Dhttp3=false`, which gives
@@ -161,14 +163,19 @@ layout.
 
 ## Current x86_64 Linux sizes
 
-Built on 15 December 2026 at commit 1b2daf5, stripped. They replace the
-x86_64-linux figures above, which predate later changes.
+Built on 24 December 2026 at commit 775342d, stripped. They replace the
+x86_64-linux figures above, which are from before 0.4.0. The second column has the
+same builds from 15 December (commit 1b2daf5), where they were measured.
 
-| Build | Size |
-| --- | ---: |
-| `zig build release-small` (OpenSSL linked dynamically, HTTP/3) | 1,461,736 |
-| `zig build release-fast` (OpenSSL linked dynamically, HTTP/3) | 2,435,896 |
-| Static Mbed TLS, `small` (first command below) | 1,509,064 |
+| Build | Size | 15 December |
+| --- | ---: | ---: |
+| Release download `linux-musl-standard` (static Mbed TLS) | 3,286,112 | |
+| Release build with OpenSSL 4 (linked dynamically) and HTTP/3 | 2,990,392 | |
+| Release download `minimal` (static, no console, TLS 1.3 only) | 1,856,048 | |
+| `zig build release-small` (OpenSSL linked dynamically, HTTP/3) | 1,904,800 | 1,461,736 |
+| `zig build release-fast` (OpenSSL linked dynamically, HTTP/3) | 3,134,176 | 2,435,896 |
+| Static Mbed TLS, `small` (first command below) | 1,903,424 | 1,509,064 |
+| The same without the console (`-Dwebui=false`) | 1,871,168 | |
 
 ## Reproducing
 
