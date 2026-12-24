@@ -566,11 +566,10 @@ test "root refuses a link in place of the lock file" {
     defer h.destroy();
     errdefer h.dumpLogs();
     // Root of a user namespace; some systems do not allow one.
-    const unshare = try h.requireTool("unshare");
-    const probe = try h.run(&.{ unshare, "-Ur", "true" }, 5000);
-    if (!probe.ok()) return Harness.skip("no user namespaces", probe.output);
+    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user" };
+    try h.requireSystem("no user namespaces", &(isolated ++ [_][]const u8{"true"}));
     const f = try Fixture.init(h, .dual_stack);
-    const command = [_][]const u8{ unshare, "-Ur", h.driver, "--config", f.config };
+    const command = isolated ++ [_][]const u8{ h.driver, "--config", f.config };
     const lock = h.path("data/zopentracker.db-lck");
     const other = h.path("other");
     try h.writeFile(other, "0123456789");

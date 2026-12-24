@@ -489,14 +489,12 @@ test "commands: a full disk stops backup and reset-admin without damage" {
     const h = try Harness.create("full-disk");
     defer h.destroy();
     errdefer h.dumpLogs();
-    _ = try h.requireTool("unshare");
+    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount" };
+    const small = try h.mkdir("small");
+    try h.requireSystem("no mounts in a user namespace", &(isolated ++ [_][]const u8{ "mount", "-t", "tmpfs", "-o", "size=1m,mode=755", "tmpfs", small }));
     const site = try Site.init(h);
     const running = try site.start();
     try site.stop(running);
-    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount" };
-    _ = try h.mkdir("small");
-    const probe = try h.run(&(isolated ++ [_][]const u8{ "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", h.path("small") }), 10_000);
-    if (!probe.ok()) return Harness.skip("no mounts in a user namespace", probe.output);
 
     // The disk is full except for $2 bytes.
     try h.writeFile(h.path("backup.sh"),
@@ -564,8 +562,11 @@ test "commands: root leaves the data of another user alone" {
     errdefer h.dumpLogs();
     for ([_][]const u8{ "unshare", "runuser", "setpriv" }) |tool| _ = try h.requireTool(tool);
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--map-auto", "--mount" };
-    const probe = try h.run(&(isolated ++ [_][]const u8{ "sh", "-c", "runuser -u daemon -- true && setpriv --reuid=12345 --regid=12345 --clear-groups -- true" }), 10_000);
-    if (!probe.ok()) return Harness.skip("no user namespace with a range of users", probe.output);
+    const probe =
+        \\set -e; runuser -u daemon -- true; setpriv --reuid=12345 --regid=12345 --clear-groups -- true
+        \\mount -t tmpfs tmpfs "$1"; cd "$1"; touch file; chown 12345 file; mount --bind /dev/null file
+    ;
+    try h.requireSystem("no mounts in a user namespace with a range of users", &(isolated ++ [_][]const u8{ "sh", "-c", probe, "sh", try h.mkdir("site") }));
     const site = try Site.init(h);
     try site.stop(try site.start());
 
@@ -637,7 +638,7 @@ test "commands: root leaves the data of another user alone" {
         \\fi
         \\
         \\# Somebody puts another folder in the place of the one that was checked.
-        \\if command -v strace > /dev/null; then
+        \\if strace -f -o /dev/null -e trace=fchdir -e inject=fchdir:delay_exit=1:when=1 true; then
         \\  cp -r tracker-data evil; ln -s ../victim evil/zopentracker.db-lck; chown -R -h 12345 evil
         \\  for c in "check" "backup new.db" "reset-admin admin"; do
         \\    strace -f -o trace -e trace=fchdir -e inject=fchdir:delay_exit=1500000:when=1 $z $c > out 2>&1 & pid=$!
@@ -704,7 +705,6 @@ test "commands: root leaves the data of another user alone" {
         \\grep -q "podman run --rm --user 12345:12345 -v VOLUME:/data IMAGE reset-admin admin" out || fail "container: $(cat out)"
         \\echo "ALL GOOD"
     );
-    _ = try h.mkdir("site");
     const p = try h.spawn("root", &(isolated ++ [_][]const u8{ "sh", "root.sh", h.tracker }), .{ .cwd = h.root });
     const term = p.waitFor(120_000) orelse return t.fail("root.sh did not end", .{});
     try t.check(term.success(), "root.sh {f}: {s}", .{ term, p.log()[p.log().len -| 3000..] });
@@ -717,13 +717,19 @@ test "commands: a backup to a network drive" {
     const h = try Harness.create("network-drive");
     defer h.destroy();
     errdefer h.dumpLogs();
-    for ([_][]const u8{ "unshare", "fuse-overlayfs" }) |tool| _ = try h.requireTool(tool);
-    const site = try Site.init(h);
-    try site.stop(try site.start());
-    _ = try h.mkdir("drive");
-    try h.writeFile(h.path("drive.sh"),
+    _ = try h.requireTool("fuse-overlayfs");
+    const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount", "sh" };
+    const mount =
         \\mount -t tmpfs -o mode=755 tmpfs drive && mkdir drive/lower drive/upper drive/work drive/mount || exit 90
         \\fuse-overlayfs -o lowerdir=drive/lower,upperdir=drive/upper,workdir=drive/work drive/mount || exit 90
+        \\
+    ;
+    try h.requireSystem("no FUSE mount in a user namespace", &(isolated ++ [_][]const u8{
+        "-c", "cd \"$1\"\n" ++ mount ++ "touch drive/mount/file && umount drive/mount", "sh", std.fs.path.dirname(try h.mkdir("drive")).?,
+    }));
+    const site = try Site.init(h);
+    try site.stop(try site.start());
+    try h.writeFile(h.path("drive.sh"), mount ++
         \\"$1" backup drive/mount/new.db; result=$?
         \\echo "files: $(ls -A drive/mount)"
         \\cp -r tracker-data drive/mount/ && (cd drive/mount && "$1" check)
@@ -731,9 +737,8 @@ test "commands: a backup to a network drive" {
         \\umount drive/mount
         \\exit $result
     );
-    const p = try h.spawn("drive", &.{ "unshare", "--user", "--map-root-user", "--mount", "sh", "drive.sh", h.tracker }, .{ .cwd = h.root });
+    const p = try h.spawn("drive", &(isolated ++ [_][]const u8{ "drive.sh", h.tracker }), .{ .cwd = h.root });
     const term = p.waitFor(60_000) orelse return t.fail("drive.sh did not end", .{});
-    if (term == .exited and term.exited == 90) return Harness.skip("no FUSE mount in a user namespace", p.log());
     try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 0, &.{ "complete and was checked", "files: new.db\n", "split.db.p00 to .p63", "cannot be used on a network drive" });
 }
 
@@ -742,10 +747,8 @@ test "commands: a tracker in another PID namespace counts as running" {
     const h = try Harness.create("pid-namespace");
     defer h.destroy();
     errdefer h.dumpLogs();
-    _ = try h.requireTool("unshare");
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child" };
-    const probe = try h.run(&(isolated ++ [_][]const u8{"true"}), 10_000);
-    if (!probe.ok()) return Harness.skip("no PID namespace in a user namespace", probe.output);
+    try h.requireSystem("no PID namespace in a user namespace", &(isolated ++ [_][]const u8{"true"}));
     const site = try Site.init(h);
     const running = try h.spawn("tracker", &(isolated ++ [_][]const u8{h.tracker}), .{ .cwd = h.root });
     try h.waitHealthy(running, site.api);
@@ -758,24 +761,26 @@ test "commands: a tracker in another PID namespace counts as running" {
     running.forceKill();
 }
 
-// Every step at which the lock file is opened fails once.
+// Every step at which the lock file is opened fails once. Where processors have
+// `open`, two fail together: strace counts it apart from `openat`. aarch64 has only
+// `openat`, so there the check before libmdbx opens the file also fails alone. The
+// tracker ignores that, and the reset succeeds.
 test "commands: reset-admin never deletes a token that may be the only valid one" {
     if (comptime !t.is_linux) return error.SkipZigTest;
     const h = try Harness.create("uncertain");
     defer h.destroy();
     errdefer h.dumpLogs();
-    _ = try h.requireTool("strace");
+    try h.requireStrace();
     const site = try Site.init(h);
     try site.stop(try site.start());
     const token_path = h.path(Site.token_file);
     var uncertain: usize = 0;
-    var finished = false;
-    for (1..20) |step| {
+    for (1..40) |step| {
         // Root opens the files by their bare names, from inside the folder, and
-        // strace compares the names as they are. Not every processor has `open`.
+        // strace compares the names as they are.
         const p = try h.spawn("strace", &.{
             "strace",  "-f",
-            "-o",      "/dev/null",
+            "-o",      "trace",
             "-P",      Site.database ++ "-lck",
             "-P",      "zopentracker.db-lck",
             "-e",      "trace=?open,openat",
@@ -784,22 +789,23 @@ test "commands: reset-admin never deletes a token that may be the only valid one
             "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
-        finished = term.success();
-        try t.check(step > 1 or !finished, "strace injected no error: is the lock file opened by another name?", .{});
-        if (finished or t.contains(p.log(), "not certain")) {
+        const injected = t.contains(try h.readFile(h.path("trace")), "(INJECTED)");
+        try t.check(injected or term.success(), "reset-admin failed by itself: {s}", .{p.log()});
+        if (term.success() or t.contains(p.log(), "not certain")) {
             // The file has the token that works now.
             const changed = site.with(try h.readFile(token_path));
             try changed.stop(try changed.start());
             try h.deleteFile(token_path);
-            if (!finished) uncertain += 1;
+            if (!term.success()) uncertain += 1;
         } else {
-            if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
             try t.expectContains(p.log(), "Cannot use the database");
             try t.check(!h.exists(token_path), "a failed reset left a token", .{});
         }
-        if (finished) break;
-    }
-    try t.check(finished and uncertain > 0, "finished: {}, uncertain results: {d}", .{ finished, uncertain });
+        if (injected) continue;
+        try t.check(step > 1, "strace injected no error: is the lock file opened by another name?", .{});
+        break;
+    } else return t.fail("the lock file is opened too often", .{});
+    try t.check(uncertain > 0, "no result was uncertain", .{});
 }
 
 // strace makes one write to the database file fail, each one in turn.
@@ -808,7 +814,7 @@ test "commands: a failed write while the database opens is an error, not a crash
     const h = try Harness.create("write-error");
     defer h.destroy();
     errdefer h.dumpLogs();
-    _ = try h.requireTool("strace");
+    try h.requireStrace();
     const site = try Site.init(h);
     try site.stop(try site.start());
     const original = try h.readFile(h.path(Site.database));
@@ -822,7 +828,6 @@ test "commands: a failed write while the database opens is an error, not a crash
             "-e",     h.fmt("inject=" ++ calls ++ ":error=EIO:when={d}", .{step}), h.tracker, "reset-admin", "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
-        if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
         try t.check(term == .exited and term.exited <= 1, "write {d}: {f}", .{ step, term });
         if (term.success()) break;
         failures += 1;

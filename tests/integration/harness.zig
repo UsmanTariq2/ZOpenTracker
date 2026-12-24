@@ -929,10 +929,22 @@ pub const Harness = struct {
         };
     }
 
-    /// For what this system does not allow, with the output that shows it.
-    pub fn skip(what: []const u8, output: []const u8) error{SkipZigTest} {
-        std.debug.print("skipping: {s}: {s}\n", .{ what, std.mem.trim(u8, output, " \n") });
+    /// Skips the test, with the reason, unless `argv` succeeds. It does exactly
+    /// what the test needs from this system, and nothing with the tracker, so
+    /// every failure after it is a real one. `what` is what is missing then.
+    pub fn requireSystem(h: *Harness, what: []const u8, argv: []const []const u8) !void {
+        _ = try h.requireTool(argv[0]);
+        const result = try h.run(argv, 10_000);
+        if (result.ok()) return;
+        std.debug.print("skipping: {s}: {s}\n", .{ what, std.mem.trim(u8, result.output, " \n") });
         return error.SkipZigTest;
+    }
+
+    /// For tests in which strace makes system calls fail.
+    pub fn requireStrace(h: *Harness) !void {
+        try h.requireSystem("strace may not trace or inject errors", &.{
+            "strace", "-f", "-o", "/dev/null", "-e", "trace=fchdir", "-e", "inject=fchdir:error=EIO:when=1", "true",
+        });
     }
 
     pub fn env(h: *Harness, name: []const u8) ?[]const u8 {
