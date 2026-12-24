@@ -506,7 +506,7 @@ pub const Harness = struct {
         h.gpa = h.arena_state.allocator();
         var random: [8]u8 = undefined;
         h.io.random(&random);
-        const base = tempBase(h.gpa, environ);
+        const base = try @import("test_folder").base(h.gpa, environ);
         h.root = try std.fmt.allocPrint(h.gpa, "{s}{c}zot-{s}-{x}", .{
             base, std.fs.path.sep, name, std.mem.readInt(u64, &random, .little),
         });
@@ -519,15 +519,6 @@ pub const Harness = struct {
         h.loadgen = try std.fs.path.resolve(h.gpa, &.{ cwd, options.loadgen });
         h.source_root = try std.fs.path.resolve(h.gpa, &.{ cwd, options.source_root });
         return h;
-    }
-
-    fn tempBase(gpa: Allocator, environ: std.process.Environ) []const u8 {
-        const names: []const []const u8 = if (is_windows) &.{ "TEMP", "TMP" } else &.{"TMPDIR"};
-        for (names) |name| {
-            const value = environ.getAlloc(gpa, name) catch continue;
-            if (value.len != 0) return std.mem.trimEnd(u8, value, "/\\");
-        }
-        return if (is_windows) "C:\\Windows\\Temp" else "/tmp";
     }
 
     pub fn destroy(h: *Harness) void {

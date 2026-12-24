@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_folder = @import("test_folder");
 const control_cache = @import("../control/cache.zig");
 const reachability = @import("../reachability.zig");
 const policy = @import("../core/policy.zig");
@@ -7304,10 +7305,10 @@ test "a split site is managed like any other" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const users = 150;
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    var buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/t.db", .{&temporary.sub_path});
+    var buffer: [test_folder.path_length]u8 = undefined;
+    const path = try temporary.bufPath(&buffer, "t.db");
     {
         var store = try control_store.Store.initialize(allocator, path, 1);
         defer store.close();

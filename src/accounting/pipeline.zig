@@ -7,6 +7,7 @@
 //! A split site has a queue and batches for each of its files. Up to four such
 //! pairs of threads share the files between them.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const observation = @import("observation.zig");
 const history_key = @import("history_key.zig");
 const queue_mod = @import("queue.zig");
@@ -1096,13 +1097,9 @@ fn expectCleanupLoss(store: *storage.Store, expected: i64) !void {
 }
 
 test "a place is given back when the announce is refused, and refused when degraded" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const database_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting.db",
-        .{&temporary.sub_path},
-    );
+    const database_path = try temporary.path(std.testing.allocator, "accounting.db");
     defer std.testing.allocator.free(database_path);
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
@@ -1135,13 +1132,9 @@ test "a place is given back when the announce is refused, and refused when degra
 }
 
 test "a full queue refuses its own users and nobody else" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const database_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting-full.db",
-        .{&temporary.sub_path},
-    );
+    const database_path = try temporary.path(std.testing.allocator, "accounting-full.db");
     defer std.testing.allocator.free(database_path);
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
@@ -1175,13 +1168,9 @@ test "a full queue refuses its own users and nobody else" {
 }
 
 test "pipeline drains a published reservation and stops after durable commit" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const database_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting-run.db",
-        .{&temporary.sub_path},
-    );
+    const database_path = try temporary.path(std.testing.allocator, "accounting-run.db");
     defer std.testing.allocator.free(database_path);
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
@@ -1245,13 +1234,9 @@ test "pipeline drains a published reservation and stops after durable commit" {
 }
 
 test "stops that were lost are reported, each once" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const database_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting-incident.db",
-        .{&temporary.sub_path},
-    );
+    const database_path = try temporary.path(std.testing.allocator, "accounting-incident.db");
     defer std.testing.allocator.free(database_path);
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
@@ -1286,13 +1271,9 @@ test "stops that were lost are reported, each once" {
 }
 
 test "durable writer failure degrades admission and bounded shutdown reports drain failure" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const database_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting-failure.db",
-        .{&temporary.sub_path},
-    );
+    const database_path = try temporary.path(std.testing.allocator, "accounting-failure.db");
     defer std.testing.allocator.free(database_path);
     var initialized = try storage.ControlStore.initialize(
         std.testing.allocator,
@@ -1353,10 +1334,10 @@ test "a split site accounts every user in the right file, also after a restart" 
     const allocator = std.testing.allocator;
     const model = storage.model;
     const users = 200;
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    var buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/t.db", .{&temporary.sub_path});
+    var buffer: [test_folder.path_length]u8 = undefined;
+    const path = try temporary.bufPath(&buffer, "t.db");
     {
         var store = try storage.ControlStore.initialize(allocator, path, 1);
         defer store.close();
@@ -1493,16 +1474,16 @@ test "a stop notes rejected announces after a wait for the main file" {
 
 /// A split site with a user for every file, for tests of its stop.
 const StopSite = struct {
-    directory: std.testing.TmpDir,
-    path_buffer: [64]u8 = undefined,
+    directory: test_folder.TmpDir,
+    path_buffer: [test_folder.path_length]u8 = undefined,
     path: []const u8 = "",
 
     const io = std.testing.io;
     const users = storage.partitions.count;
 
     fn init(self: *StopSite) !void {
-        self.* = .{ .directory = std.testing.tmpDir(.{}) };
-        self.path = try std.fmt.bufPrint(&self.path_buffer, ".zig-cache/tmp/{s}/t.db", .{&self.directory.sub_path});
+        self.* = .{ .directory = test_folder.tmpDir(.{}) };
+        self.path = try self.directory.bufPath(&self.path_buffer, "t.db");
         {
             var store = try storage.ControlStore.initialize(std.testing.allocator, self.path, 1);
             defer store.close();

@@ -21,6 +21,7 @@
 //! The first thing written, and the last deleted, is `.split`. So files `.pNN`
 //! beside it are its own, and any others are never touched.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const store_mod = @import("store.zig");
 const table = @import("table.zig");
 const codec = @import("codec.zig");
@@ -437,8 +438,8 @@ fn digestRest(tx: *Tx) !Digest {
 
 /// A database with records of 130 users, in a folder of its own.
 const Site = struct {
-    directory: std.testing.TmpDir,
-    path_buffer: [64]u8 = undefined,
+    directory: test_folder.TmpDir,
+    path_buffer: [test_folder.path_length]u8 = undefined,
     path_length: usize = 0,
 
     const gpa = std.testing.allocator;
@@ -446,9 +447,9 @@ const Site = struct {
     const users = 130;
 
     fn init() !Site {
-        var site: Site = .{ .directory = std.testing.tmpDir(.{}) };
+        var site: Site = .{ .directory = test_folder.tmpDir(.{}) };
         errdefer site.directory.cleanup();
-        site.path_length = (try std.fmt.bufPrint(&site.path_buffer, ".zig-cache/tmp/{s}/t.db", .{&site.directory.sub_path})).len;
+        site.path_length = (try site.directory.bufPath(&site.path_buffer, "t.db")).len;
         var store = try Store.initialize(gpa, site.path(), 1);
         defer store.close();
         var tx = try store.write();
@@ -639,10 +640,12 @@ test "a split never touches files that are not its own" {
     try std.testing.expectError(error.SplitKeptFileExists, run(Site.io, Site.gpa, site.path(), .{}));
     try dir.deleteFile(Site.io, "t.db" ++ kept_suffix);
     {
-        var other = try Store.initialize(Site.gpa, ".zig-cache/tmp/other-split.db", 1);
+        var elsewhere = test_folder.tmpDir(.{});
+        defer elsewhere.cleanup();
+        var buffer: [test_folder.path_length]u8 = undefined;
+        var other = try Store.initialize(Site.gpa, try elsewhere.bufPath(&buffer, "other.db"), 1);
         other.close();
-        defer for ([_][]const u8{ ".zig-cache/tmp/other-split.db", ".zig-cache/tmp/other-split.db-lck" }) |name| std.Io.Dir.cwd().deleteFile(Site.io, name) catch {};
-        try std.Io.Dir.cwd().rename(".zig-cache/tmp/other-split.db", dir, "t.db" ++ unfinished_suffix, Site.io);
+        try elsewhere.dir.rename("other.db", dir, "t.db" ++ unfinished_suffix, Site.io);
     }
     try std.testing.expectError(error.SplitFileInTheWay, run(Site.io, Site.gpa, site.path(), .{}));
     try dir.deleteFile(Site.io, "t.db" ++ unfinished_suffix);

@@ -38,6 +38,12 @@ pub fn build(b: *std.Build) void {
     ) orelse (profile == .standalone);
     version_options = addVersionOptions(b);
 
+    test_folder = b.createModule(.{
+        .root_source_file = b.path("src/test_folder.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const core = b.addModule("zopentracker-core", .{
         .root_source_file = b.path("src/embedded.zig"),
         .target = target,
@@ -489,6 +495,7 @@ fn addStorage(
     });
     translate.addIncludePath(include);
     module.addImport("mdbx", translate.createModule());
+    module.addImport("test_folder", test_folder);
 
     module.link_libc = true;
     module.addIncludePath(include);
@@ -923,6 +930,8 @@ fn addFeatureOptions(b: *std.Build, module: *std.Build.Module, webui: bool, embe
 const zon = @import("build.zig.zon");
 
 /// The `build_version` options module, created once in build().
+/// Where tests put their files, see src/test_folder.zig.
+var test_folder: *std.Build.Module = undefined;
 var version_options: ?*std.Build.Step.Options = null;
 
 /// Resolves the full semantic version of this build:
@@ -1099,7 +1108,10 @@ fn addEmbeddedSteps(
             .root_source_file = b.path("tests/host_memory.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
+            .imports = &.{
+                .{ .name = "zopentracker", .module = host_mod },
+                .{ .name = "test_folder", .module = test_folder },
+            },
         }),
     });
     allowSystemOpenSsl(memory_test, tls_backend);
@@ -1224,7 +1236,10 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
         .root_source_file = b.path("tests/integration/harness.zig"),
         .target = in.target,
         .optimize = in.optimize,
-        .imports = &.{.{ .name = "integration_options", .module = options.createModule() }},
+        .imports = &.{
+            .{ .name = "integration_options", .module = options.createModule() },
+            .{ .name = "test_folder", .module = test_folder },
+        },
     });
 
     // The suites spawn the tracker, so this host must be able to run the
@@ -1343,7 +1358,7 @@ fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
     verify_run.addPassthruArgs();
 
     // The harness's own unit tests (pattern matcher, parsers, bzip2).
-    for ([_]*std.Build.Module{ harness, live_bench.root_module, verify_vendor.root_module }) |module| {
+    for ([_]*std.Build.Module{ test_folder, harness, live_bench.root_module, verify_vendor.root_module }) |module| {
         const unit = b.addTest(.{ .root_module = module });
         in.check.dependOn(&unit.step);
         if (runnable or module == verify_vendor.root_module) in.unit_tests.dependOn(&b.addRunArtifact(unit).step);
