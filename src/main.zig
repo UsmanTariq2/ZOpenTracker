@@ -78,6 +78,7 @@ fn command(init: std.process.Init, parsed: zt.commands.Parsed, args: []const [:0
 }
 
 fn run(init: std.process.Init) !void {
+    try zt.tls.useOwnMemory();
     const lan = if (init.environ_map.get("ZOPENTRACKER_SETUP")) |setup| blk: {
         if (!std.mem.eql(u8, setup, "lan")) return error.UnknownSetup;
         break :blk true;

@@ -573,3 +573,64 @@ test "SIGHUP checks the certificate files at once" {
     try waitGeneration(h, api, 2, 0);
     try t.stopGraceful(api, p);
 }
+
+test "clients refused for lack of memory are logged" {
+    if (comptime !t.is_linux) return error.SkipZigTest;
+    const h = try Harness.create("tls-memory");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-memory-admin");
+    try h.selfSigned("localhost", "2", h.path("chain.pem"), h.path("key.pem"));
+    m.set("network.mode", "ipv6_only");
+    m.set("network.bind", "::1");
+    m.set("network.tracker_tcp_port", m.tracker_port);
+    m.set("network.tracker_udp_port", m.tracker_port);
+    m.set("rate_limits.enabled", false);
+    m.set("tracker_tcp.transport", "tls");
+    m.set("tracker_tcp.tls", .{ .certificate_chain_file = h.path("chain.pem"), .private_key_file = h.path("key.pem") });
+    m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+    const p = try m.start("tls-memory");
+    const mbedtls = t.contains(try m.api().get("metrics"), "tls_backend=\"mbedtls\"");
+
+    // Leaves the tracker 1 MiB of addresses to map.
+    const size = try addressSpace(h, p);
+    const limit: std.os.linux.rlimit = .{ .cur = size + 1024 * 1024, .max = size + 1024 * 1024 };
+    const result = std.os.linux.prlimit(p.os_id, .AS, &limit, null);
+    try t.check(std.os.linux.errno(result) == .SUCCESS, "no limit could be set", .{});
+
+    const started = t.nowMs(h.io);
+    var served: usize = 0;
+    for (0..40) |_| {
+        const answer = stdRequest(h, m.tracker_port) catch continue;
+        if (t.startsWith(answer, "HTTP/1.1 404")) served += 1;
+    }
+    var refused = served < 40;
+    if (mbedtls) {
+        // One client at a time fits.
+        try t.check(served == 40, "only {d} of 40 clients were served", .{served});
+        // Many at once do not.
+        var sessions: std.ArrayList(*t.TlsSession) = .empty;
+        defer for (sessions.items) |session| session.close();
+        for (0..60) |_| try sessions.append(h.gpa, t.TlsSession.open(h, m.tracker_port, null, 3000) catch break);
+        refused = sessions.items.len < 60;
+        try t.check(refused, "60 clients at once fit into 1 MiB", .{});
+        t.sleepMs(h.io, 200);
+    }
+    try t.check(!p.exited(), "the tracker ended", .{});
+    if (refused) {
+        // Not a line for each of them.
+        const lines = std.mem.count(u8, p.log(), "Clients turned away since the last report: ");
+        const most = 1 + @divFloor(t.nowMs(h.io) - started, 10_000);
+        try t.check(lines >= 1 and lines <= most, "{d} lines about refused clients: {s}", .{ lines, p.log() });
+    }
+}
+
+/// Bytes of addresses that `p` has mapped.
+fn addressSpace(h: *Harness, p: *t.Process) !u64 {
+    const file = try std.Io.Dir.cwd().openFile(h.io, h.fmt("/proc/{d}/statm", .{p.os_id}), .{});
+    defer file.close(h.io);
+    var buffer: [256]u8 = undefined;
+    const amount = try file.readStreaming(h.io, &.{&buffer});
+    var fields = std.mem.tokenizeScalar(u8, buffer[0..amount], ' ');
+    return try std.fmt.parseInt(u64, fields.next().?, 10) * std.heap.pageSize();
+}

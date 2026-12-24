@@ -17,6 +17,9 @@ comptime {
         @compileError("refresh Mbed TLS and its pinned TF-PSA-Crypto 1.3.0 sources together");
 }
 
+/// What `zot_tls_handshake` returns if memory ran out.
+pub const zot_tls_no_memory: c_int = c.PSA_ERROR_INSUFFICIENT_MEMORY;
+
 pub const ZOT_TLS_MIN_1_2: c_int = 12;
 pub const ZOT_TLS_MIN_1_3: c_int = 13;
 
@@ -43,7 +46,23 @@ pub const zot_tls_session = struct {
     send: *const fn (?*anyopaque, [*c]const u8, usize) callconv(.c) isize,
 };
 
-const allocator = std.heap.c_allocator;
+var allocator = std.heap.c_allocator;
+
+/// Takes memory from elsewhere than libc. Only before anything else here is
+/// used, as what one allocator gave cannot go back to another. False if PSA is
+/// initialised already, unless `own` is in use since before.
+pub fn zot_tls_use_memory(own: std.mem.Allocator, calloc: *const Calloc, free: *const Free) bool {
+    if (allocator.vtable == own.vtable) return true;
+    // Only PSA tells whether it is in use. This call allocates nothing.
+    var byte: u8 = 0;
+    if (c.psa_generate_random(&byte, 1) != c.PSA_ERROR_BAD_STATE) return false;
+    allocator = own;
+    _ = c.mbedtls_platform_set_calloc_free(calloc, free);
+    return true;
+}
+
+pub const Calloc = fn (usize, usize) callconv(.c) ?*anyopaque;
+pub const Free = fn (?*anyopaque) callconv(.c) void;
 
 // Mbed TLS keeps these pointers, so they need static storage.
 const tracker_ciphersuites = [_]c_int{
@@ -65,6 +84,11 @@ fn setError(code: c_int, buffer: [*c]u8, length: usize) void {
     if (buffer == null or length == 0) return;
     if (code == 0) {
         buffer[0] = 0;
+        return;
+    }
+    if (code == zot_tls_no_memory) {
+        // mbedtls_strerror does not know this one.
+        _ = std.fmt.bufPrintSentinel(buffer[0..length], "not enough memory", .{}, 0) catch {};
         return;
     }
     c.mbedtls_strerror(code, buffer, length);

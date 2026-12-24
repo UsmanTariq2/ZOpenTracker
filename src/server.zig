@@ -843,6 +843,11 @@ pub const Server = struct {
             _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
             if (handshake) _ = self.metrics.tls_handshake_failures.fetchAdd(1, .monotonic);
         } else if (handshake) _ = self.metrics.management_tls_handshake_failures.fetchAdd(1, .monotonic);
+        switch (err) {
+            // The client did nothing wrong then.
+            error.OutOfMemory, error.SystemResources, error.SessionFailed => return connection.owner.turnedAway(err, connection.tlsError()),
+            else => {},
+        }
         log.debug("{s} ended: {s} {s}", .{
             if (handshake) "TLS handshake" else "HTTP connection",
             @errorName(err),
@@ -872,7 +877,10 @@ pub const Server = struct {
         };
         const heard = connection.session != null or connection.input.items.len != 0;
         owner.park(connection, interest, heard) catch |err| {
-            if (err == error.NoMemoryLeft) self.countRejected(owner.kind) else self.connectionFailed(connection, err);
+            if (err == error.NoMemoryLeft) {
+                self.countRejected(owner.kind);
+                owner.turnedAway(err, "");
+            } else self.connectionFailed(connection, err);
             owner.close(connection);
         };
     }

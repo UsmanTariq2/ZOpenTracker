@@ -34,6 +34,8 @@ pub fn main(init: std.process.Init) !void {
     const dir = try std.fmt.bufPrintSentinel(&dir_buffer, ".zig-cache/tmp/embedded-c-abi-{x}", .{&random}, 0);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
+    // Nothing here has used Mbed TLS yet.
+    if (c.zt_use_own_tls_memory() != c.ZT_OK) return error.TlsMemoryRefused;
     var token: [65]u8 = undefined;
     defer std.crypto.secureZero(u8, &token);
     if (c.zt_initialize(dir.ptr, "operator", try freePort(io), &token) != c.ZT_OK)

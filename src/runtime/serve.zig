@@ -24,7 +24,7 @@ pub fn serveWith(
     path: []const u8,
     hooks: ?Hooks,
 ) !void {
-    const allocator = std.heap.smp_allocator;
+    const allocator = zt.heap.allocator;
     var config = try zt.config.load(io, arena, path);
     log.record("Starting ZOpenTracker {s}", .{zt.version.string});
     log.record("Configuration loaded from {s}", .{path});

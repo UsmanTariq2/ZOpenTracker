@@ -4,6 +4,7 @@
 //! first), both Zig over translate-c'd headers; see
 //! `-Dtls-backend` in build.zig and docs/transport.md.
 const std = @import("std");
+const heap = @import("../heap.zig");
 const c = @import("tls_backend");
 
 /// True when the linked backend is OpenSSL (post-quantum hybrid capable).
@@ -11,6 +12,16 @@ pub const is_openssl = @import("transport_options").tls_openssl;
 
 /// False for Mbed TLS builds made with `-Dtls12=false` (TLS 1.3 only).
 pub const tls12_available = c.tls12_available;
+
+/// Lets Mbed TLS take its memory from the program's own allocator. Call it
+/// before anything else in the process uses Mbed TLS, and before other threads
+/// do. `TooLate` if PSA is initialised already; other uses go unnoticed. Calling
+/// it again does no harm. OpenSSL keeps using libc, where it is no problem: only
+/// the libc of static musl builds never finds all free memory.
+pub fn useOwnMemory() error{TooLate}!void {
+    if (comptime is_openssl) return;
+    if (!c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free)) return error.TooLate;
+}
 
 var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);
 
@@ -23,6 +34,7 @@ pub const Error = error{
     ConfigurationFailed,
     SessionFailed,
     HandshakeFailed,
+    OutOfMemory,
     ReadFailed,
     WriteFailed,
     /// Repeat the call when the connection can be read, or written.
@@ -174,6 +186,7 @@ pub const Session = struct {
         error_buffer: *[error_buffer_length]u8,
     ) Error!void {
         const result = c.zot_tls_handshake(self.handle, error_buffer, error_buffer.len);
+        if (result == c.zot_tls_no_memory) return error.OutOfMemory;
         try checkWants(result);
         if (result != 0) return error.HandshakeFailed;
     }
