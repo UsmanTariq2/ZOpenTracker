@@ -69,11 +69,6 @@ tracker built with poll. `-Dpoll` uses it for everything:
 zig build test integration integration-tls -Dpoll --summary all
 ```
 
-### Fixtures
-
-The files in `examples/import-v1/` are policy files of a version before the database. No
-program or test reads them any more.
-
 ### Failures
 
 A failing test prints the output of each process it started.
