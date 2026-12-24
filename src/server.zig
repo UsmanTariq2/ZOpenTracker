@@ -486,7 +486,8 @@ pub const Server = struct {
         log.gap(); // Ctrl+C leaves "^C" on the line.
         const stopped_at = std.Io.Clock.awake.now(self.io).toMilliseconds();
         const stop_times: StopTimes = .init(self.config.network.shutdown_grace_seconds, self.accounting != null);
-        log.screen("Stopping. Open connections get up to {d} seconds to finish.", .{std.math.divCeil(i64, stop_times.connections, 1000) catch unreachable});
+        const seconds = std.math.divCeil(i64, stop_times.connections, 1000) catch unreachable;
+        log.screen("Stopping. Open connections get up to {d} second{s} to finish.", .{ seconds, if (seconds == 1) "" else "s" });
         self.ready.store(false, .release);
         // The workers finish what clients asked for, or end it at the deadline.
         self.connections_end.store(stopped_at + stop_times.connections, .monotonic);

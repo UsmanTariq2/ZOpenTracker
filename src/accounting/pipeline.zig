@@ -833,13 +833,14 @@ pub const Pipeline = struct {
         ));
         if (previous == next) return;
         switch (next) {
-            .degraded => if (self.stop_requested.load(.acquire))
-                log.warn("The last accounting cannot be saved yet: {s}. ZOpenTracker keeps trying for up to {d} seconds, then it stops.", .{
-                    reason,
-                    @divTrunc(@max(0, self.stop_deadline.load(.acquire) - std.Io.Clock.awake.now(self.io).toMilliseconds()) + 999, 1000),
-                })
-            else
-                log.warn("Announces for private torrents cannot be saved, so they are refused for now: {s}. ZOpenTracker keeps trying. Check the free disk space and the database file.", .{reason}),
+            .degraded => if (self.stop_requested.load(.acquire)) {
+                const seconds = @divTrunc(@max(0, self.stop_deadline.load(.acquire) - std.Io.Clock.awake.now(self.io).toMilliseconds()) + 999, 1000);
+                log.warn("The last accounting cannot be saved yet: {s}. ZOpenTracker keeps trying for up to {d} second{s}, then it stops.", .{
+                    reason, seconds, if (seconds == 1) "" else "s",
+                });
+            } else {
+                log.warn("Announces for private torrents cannot be saved, so they are refused for now: {s}. ZOpenTracker keeps trying. Check the free disk space and the database file.", .{reason});
+            },
             .failed => log.err("{d} announces for private torrents could not be saved before the stop and are not counted: {s}.", .{ self.lost_at_stop, reason }),
             .healthy, .draining => if (previous == .degraded)
                 log.info("Announces for private torrents are saved again.", .{}),
