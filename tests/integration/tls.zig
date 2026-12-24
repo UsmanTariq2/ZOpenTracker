@@ -555,6 +555,7 @@ test "clients refused for lack of memory are logged" {
     const result = std.os.linux.prlimit(p.os_id, .AS, &limit, null);
     try t.check(std.os.linux.errno(result) == .SUCCESS, "no limit could be set", .{});
 
+    const started = t.nowMs(h.io);
     var served: usize = 0;
     for (0..40) |_| {
         const answer = stdRequest(h, m.tracker_port) catch continue;
@@ -573,7 +574,12 @@ test "clients refused for lack of memory are logged" {
         t.sleepMs(h.io, 200);
     }
     try t.check(!p.exited(), "the tracker ended", .{});
-    if (refused) try t.check(t.contains(p.log(), "not enough memory"), "refused clients were not logged: {s}", .{p.log()});
+    if (refused) {
+        // Not a line for each of them.
+        const lines = std.mem.count(u8, p.log(), "Clients turned away since the last report: ");
+        const most = 1 + @divFloor(t.nowMs(h.io) - started, 10_000);
+        try t.check(lines >= 1 and lines <= most, "{d} lines about refused clients: {s}", .{ lines, p.log() });
+    }
 }
 
 /// Bytes of addresses that `p` has mapped.

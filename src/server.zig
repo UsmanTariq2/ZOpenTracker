@@ -152,6 +152,8 @@ pub const Server = struct {
     management_connection_queue: ConnectionQueue = .{ .share = 1 },
     open_connections: connections.OpenConnections = .{},
     open_management_connections: connections.OpenConnections = .{},
+    refusals: Refusals = .{},
+    management_refusals: Refusals = .{},
     /// Set when stopping: slow clients are cut off at this time.
     connections_end: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
     tcp_accept_mutex: std.Io.Mutex = .init,
@@ -793,7 +795,7 @@ pub const Server = struct {
             plain.close(self.io);
             _ = self.active_connections.fetchSub(1, .monotonic);
             _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
-            logNoMemory("tracker");
+            self.turnedAway(.tracker, "no memory", "");
             return null;
         };
         stream.* = transport.Stream.initPlain(
@@ -806,8 +808,18 @@ pub const Server = struct {
         return stream;
     }
 
-    fn logNoMemory(service: []const u8) void {
-        log.err("There was not enough memory for a new connection to the {s}, and the client was turned away.", .{service});
+    /// Reports a client that got no connection, which is nearly always for
+    /// lack of memory. There can be thousands a second.
+    fn turnedAway(self: *Server, service: enum { tracker, management }, reason: []const u8, detail: []const u8) void {
+        const refusals = if (service == .tracker) &self.refusals else &self.management_refusals;
+        const count = refusals.note(nowSeconds(self.io)) orelse return;
+        log.err("New connections to {s} could not be set up ({s}{s}{s}). Clients turned away since the last report: {d}.", .{
+            if (service == .tracker) "the tracker" else "remote management",
+            reason,
+            if (detail.len == 0) "" else ": ",
+            detail,
+            count,
+        });
     }
 
     /// UDP sockets on a wildcard address. Replies name their source address
@@ -956,10 +968,7 @@ pub const Server = struct {
                             1,
                             .monotonic,
                         );
-                        log.err(
-                            "An HTTPS connection could not be set up, and the client was turned away: {s}: {s}",
-                            .{ @errorName(err), stream.tlsError() },
-                        );
+                        self.turnedAway(.tracker, @errorName(err), stream.tlsError());
                         _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
                         return false;
                     };
@@ -969,7 +978,7 @@ pub const Server = struct {
                         1,
                         .monotonic,
                     );
-                    if (err == error.OutOfMemory) logNoMemory("tracker") else log.debug(
+                    if (err == error.OutOfMemory) self.turnedAway(.tracker, "no memory", "") else log.debug(
                         "TLS handshake ended: {s}: {s}",
                         .{ @errorName(err), stream.tlsError() },
                     );
@@ -2360,7 +2369,7 @@ pub const Server = struct {
                     1,
                     .monotonic,
                 );
-                logNoMemory("remote management");
+                self.turnedAway(.management, "no memory", "");
                 continue;
             };
             stream.* = transport.Stream.initPlain(
@@ -2404,7 +2413,7 @@ pub const Server = struct {
             const tls_server = self.management_certificate.acquire(self.io) orelse return false;
             defer tls_server.release();
             stream.enableTls(tls_server) catch |err| {
-                if (err == error.OutOfMemory) logNoMemory("remote management");
+                if (err != error.HandshakeFailed) self.turnedAway(.management, @errorName(err), stream.tlsError());
                 _ = self.metrics.management_tls_handshake_failures.fetchAdd(
                     1,
                     .monotonic,
@@ -6260,6 +6269,32 @@ pub const Server = struct {
         try stream.writeAll(self.io, body, deadline);
     }
 };
+
+/// Limits the log to one line in a while about clients that are turned away.
+const Refusals = struct {
+    const interval_seconds = 10;
+
+    count: std.atomic.Value(u64) = .init(0),
+    /// When the next line may be written.
+    next: std.atomic.Value(u64) = .init(0),
+
+    /// How many clients to report now, with this one. Null for no line.
+    fn note(self: *Refusals, now: u64) ?u64 {
+        _ = self.count.fetchAdd(1, .monotonic);
+        const next = self.next.load(.monotonic);
+        if (now < next or self.next.cmpxchgStrong(next, now + interval_seconds, .monotonic, .monotonic) != null) return null;
+        return self.count.swap(0, .monotonic);
+    }
+};
+
+test "clients turned away are reported once in ten seconds with their number" {
+    var refusals: Refusals = .{};
+    try std.testing.expectEqual(1, refusals.note(100));
+    for (0..5) |_| try std.testing.expectEqual(null, refusals.note(109));
+    try std.testing.expectEqual(6, refusals.note(110));
+    try std.testing.expectEqual(null, refusals.note(111));
+    try std.testing.expectEqual(2, refusals.note(500));
+}
 
 /// Tracks DatabaseBusy across maintenance ticks so that contention is reported
 /// once when it starts and once when a whole tick completes without it.

@@ -127,8 +127,9 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   requests with large headers about 14 KiB. This also applies to embedded hosts,
   except that Mbed TLS keeps using libc there unless the host calls
   `zt_use_own_tls_memory()`.
-- Clients that are turned away because memory has run out are now logged. Before,
-  most of them were only counted.
+- Clients that are turned away because memory has run out are now logged, at most
+  once in ten seconds with their number. Before, most of them were only counted,
+  and some had a line each.
 - A seeding policy with an extreme `deadline_seconds` or `completion_grace_seconds`
   stopped the accounting of everyone who completed the torrent, and a ratio policy with
   an extreme `restriction_seconds` stopped the ratio rules for all users. Both are now at
