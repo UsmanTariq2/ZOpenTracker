@@ -42,6 +42,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const path = config_path orelse return error.MissingConfigPath;
     if (check_only) return if (zt.commands.check(init.io, arena, path, args)) {} else error.ProblemsFound;
+    try zt.tls.useOwnMemory();
     return zt.serve(init, path);
 }
 
@@ -118,7 +119,7 @@ fn runDatabase(
     }
     const directory = data_dir orelse return error.MissingDataDirectory;
     const version = if (std.mem.eql(u8, command, "check"))
-        try zt.bootstrap.check(allocator, directory)
+        try zt.bootstrap.check(io, allocator, directory)
     else if (std.mem.eql(u8, command, "migrate"))
         try zt.bootstrap.migrate(io, allocator, directory)
     else
@@ -157,7 +158,7 @@ fn runBackup(
     if (args.len < 3) return error.MissingBackupCommand;
     if (std.mem.eql(u8, args[2], "verify")) {
         if (args.len != 4) return error.InvalidBackupArgument;
-        try zt.bootstrap.verifyBackup(allocator, args[3]);
+        try zt.bootstrap.verifyBackup(io, allocator, args[3]);
         std.debug.print("backup verified: {s}\n", .{args[3]});
         return;
     }

@@ -4,7 +4,7 @@
 const std = @import("std");
 const zt = @import("zopentracker");
 
-const allocator = std.heap.smp_allocator;
+const allocator = zt.heap.allocator;
 
 const Handle = struct {
     threaded: std.Io.Threaded,
@@ -55,12 +55,20 @@ const error_not_running: c_int = -3;
 const error_buffer_too_small: c_int = -4;
 const error_timeout: c_int = -5;
 const error_service: c_int = -6;
+const error_too_late: c_int = -7;
 
 /// Full semantic version of the library, e.g. "0.3.0" or
 /// "0.3.0-dev.4+g1a2b3c4d5e6f". Static storage; never NULL. Its
 /// MAJOR.MINOR.PATCH equals the header's ZT_VERSION_* macros.
 export fn zt_version() [*:0]const u8 {
     return zt.version.c_string.ptr;
+}
+
+/// Lets Mbed TLS use the library's allocator instead of libc, for the whole
+/// process. Only before anything in the process has used Mbed TLS.
+export fn zt_use_own_tls_memory() c_int {
+    zt.tls.useOwnMemory() catch return error_too_late;
+    return ok;
 }
 
 /// Creates `data_dir` with an embedded configuration and writes the

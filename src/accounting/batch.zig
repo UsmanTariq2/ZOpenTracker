@@ -307,7 +307,8 @@ pub const Batch = struct {
     }
 
     pub fn isEmpty(self: *const Batch) bool {
-        return self.pairs.count() == 0 and self.evidence.items.len == 0;
+        return self.pairs.count() == 0 and self.evidence.items.len == 0 and
+            self.addresses.count() == 0 and self.events.count() == 0;
     }
 
     /// How large it is, in units of a pair with one client. Whatever a member

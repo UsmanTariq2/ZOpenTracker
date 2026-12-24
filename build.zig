@@ -647,6 +647,7 @@ fn addMbedTls(
         \\#include "mbedtls/net_sockets.h"
         \\#include "mbedtls/oid.h"
         \\#include "mbedtls/pk.h"
+        \\#include "mbedtls/platform.h"
         \\#include "mbedtls/ssl.h"
         \\#include "mbedtls/ssl_ciphersuites.h"
         \\#include "mbedtls/version.h"
@@ -1089,6 +1090,17 @@ fn addEmbeddedSteps(
     );
     host_step.dependOn(&run_host.step);
 
+    const memory_test = b.addExecutable(.{
+        .name = "embedded-memory-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/host_memory.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zopentracker", .module = host_mod }},
+        }),
+    });
+    allowSystemOpenSsl(memory_test, tls_backend);
+
     // A C host's view: the translated header resolved against the library.
     const header = b.addTranslateC(.{
         .root_source_file = b.path("include/zopentracker.h"),
@@ -1142,6 +1154,10 @@ fn addEmbeddedSteps(
     if (target.query.isNative()) {
         test_step.dependOn(&run_host.step);
         test_step.dependOn(&b.addRunArtifact(c_example).step);
+        test_step.dependOn(&b.addRunArtifact(memory_test).step);
+        const late_call = b.addRunArtifact(memory_test);
+        late_call.addArg("late");
+        test_step.dependOn(&late_call.step);
     }
     return test_step;
 }

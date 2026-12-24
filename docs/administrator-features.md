@@ -24,6 +24,7 @@ left untouched.
 |---|---|
 | `zopentracker check` | Check settings, certificates, keys and database; exit status 0 or 1 |
 | `zopentracker backup FILE` | Consistent, checked copy of the database in a new file |
+| `zopentracker database split` | Divides the database of a very large site into 65 files, once |
 | `zopentracker reset-admin NAME` | New token for an administrator, in a file; only while the tracker is stopped |
 | `zopentracker --version`, `--help` | Version, and this list |
 

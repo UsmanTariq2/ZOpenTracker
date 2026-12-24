@@ -96,12 +96,7 @@ pub fn sequenceKey(space: u16) [5]u8 {
 
 pub fn nextSequence(tx: *Tx, space: u16, at_least: i64) !i64 {
     const key = sequenceKey(space);
-    var current: i64 = 0;
-    if (try tx.getRaw(&key)) |raw| {
-        if (raw.len != 8) return error.CorruptRecord;
-        current = std.mem.readInt(i64, raw[0..8], .little);
-    }
-    const from = @max(current + 1, at_least);
+    const from = @max(try lastNumber(tx, space) + 1, at_least);
     const next = from + @mod(tx.numbering.offset - from, tx.numbering.step);
     var out: [8]u8 = undefined;
     std.mem.writeInt(i64, &out, next, .little);
@@ -109,15 +104,17 @@ pub fn nextSequence(tx: *Tx, space: u16, at_least: i64) !i64 {
     return next;
 }
 
+/// The highest number given to a row of this table so far.
+pub fn lastNumber(tx: *Tx, space: u16) !i64 {
+    const raw = try tx.getRaw(&sequenceKey(space)) orelse return 0;
+    if (raw.len != 8) return error.CorruptRecord;
+    return std.mem.readInt(i64, raw[0..8], .little);
+}
+
 /// Makes sure that `value` and everything below it is never given to a new row.
 pub fn bumpSequence(tx: *Tx, space: u16, value: i64) !void {
     const key = sequenceKey(space);
-    var current: i64 = 0;
-    if (try tx.getRaw(&key)) |raw| {
-        if (raw.len != 8) return error.CorruptRecord;
-        current = std.mem.readInt(i64, raw[0..8], .little);
-    }
-    if (value <= current) return;
+    if (value <= try lastNumber(tx, space)) return;
     var out: [8]u8 = undefined;
     std.mem.writeInt(i64, &out, value, .little);
     try tx.putRaw(&key, &out);
@@ -493,13 +490,17 @@ pub fn Table(comptime RowType: type) type {
         /// to the same index key, and that every row has its index entries.
         /// Frees the rows the transaction decoded before.
         pub fn verify(tx: *Tx) !u64 {
-            return verifyWith(tx, struct {
-                fn tick(_: @This(), _: u64) !void {}
-            }{});
+            return verifyRows(tx, null);
         }
 
         /// `verify` that calls `progress.tick(n)` after every `n` entries.
+        /// `progress` is a pointer.
         pub fn verifyWith(tx: *Tx, progress: anytype) !u64 {
+            return verifyRows(tx, .of(progress));
+        }
+
+        /// Both share this, because it is a lot of code for every table.
+        fn verifyRows(tx: *Tx, progress: ?Ticker) !u64 {
             var rows: u64 = 0;
             var it = try scan(tx, .{}, .{});
             defer it.deinit();
@@ -518,7 +519,7 @@ pub fn Table(comptime RowType: type) type {
                 rows += 1;
                 if (rows % 1024 == 0) {
                     tx.releaseRows();
-                    try progress.tick(1024);
+                    if (progress) |ticker| try ticker.tick(ticker.context, 1024);
                 }
             }
             inline for (0..indexes.len) |i| {
@@ -535,7 +536,7 @@ pub fn Table(comptime RowType: type) type {
                     entries += 1;
                     if (entries % 1024 == 0) {
                         tx.releaseRows();
-                        try progress.tick(1024);
+                        if (progress) |ticker| try ticker.tick(ticker.context, 1024);
                     }
                 }
             }
@@ -543,6 +544,21 @@ pub fn Table(comptime RowType: type) type {
         }
     };
 }
+
+const Ticker = struct {
+    context: *anyopaque,
+    tick: *const fn (*anyopaque, u64) anyerror!void,
+
+    fn of(progress: anytype) Ticker {
+        const Pointer = @TypeOf(progress);
+        return .{ .context = progress, .tick = struct {
+            fn tick(context: *anyopaque, entries: u64) anyerror!void {
+                const pointer: Pointer = @ptrCast(@alignCast(context));
+                try pointer.tick(entries);
+            }
+        }.tick };
+    }
+};
 
 test "rows of a cluster lie together and are scanned apart" {
     const store_mod = @import("store.zig");

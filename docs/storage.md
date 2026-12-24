@@ -151,7 +151,7 @@ there it can stay on although the file does not fit.
 
 ## Layout
 
-One file, `zopentracker.db` in the data directory, opened with
+One file, or [65 after a split](storage-partitions.md): `zopentracker.db` in the data directory, opened with
 `MDBX_NOSUBDIR`. libmdbx keeps its reader table in `zopentracker.db-lck`
 next to it. The lock file holds no data and is recreated if deleted while no
 process has the store open.
@@ -177,6 +177,8 @@ big-endian space id:
 | `00 00 'u'` | What the upgrade made this file from, and whether it is complete |
 | `00 00 'c'` | Creation time, i64 little-endian |
 | `00 00 'b'` | Number of the last accounting batch |
+| `00 00 'b' ++ partition` | The same for each partition of a split site, in the main file |
+| `00 00 'i'`, `00 00 'd'` | Which file of which split site this is, and whether the split is complete |
 | `00 00 't'` | Seconds the tracker has run with this file, over all starts |
 | `space ++ 00 ++ pk` | A row |
 | `space ++ (i+1) ++ index fields [++ pk]` | Secondary index `i`; the value is the encoded primary key |
@@ -184,7 +186,7 @@ big-endian space id:
 | `00 00 's' ++ space` | Auto-id sequence for the table |
 
 Space ids are fixed in [`src/storage/model.zig`](../src/storage/model.zig).
-There are 38 tables, for example users (4), credentials (5), torrents (8),
+There are 39 tables, for example users (4), credentials (5), torrents (8),
 audit (26) and idempotency results (27).
 
 **What a user has on a torrent is stored side by side**, so an announce changes
@@ -384,17 +386,13 @@ default mode.
     from double-crediting.
 - **Backup.** `zopentracker backup FILE`
   ([administrator guide](administrator-guide.md#12-backups-migration-and-recovery))
-  makes a consistent copy with `mdbx_env_copy` and compaction while the tracker
+  makes a consistent copy with `mdbx_txn_copy2pathname` and compaction while the tracker
   runs. The copy is called `FILE.incomplete` until it has passed the integrity
   check, so a file with the final name is always a complete backup. To restore,
   stop the tracker and put it in the place of `zopentracker.db`.
 
-  A split database will keep this command and its meaning. `FILE` stays the
-  copy of the main file, which holds the manifest, and each partition is copied to
-  `FILE.pNN` beside it. All snapshots are opened during one short pause of the
-  writers, and `FILE` gets its name last. It therefore still marks a complete
-  backup, and the site ID and generation in each file show whether the
-  files belong together. No target may exist beforehand.
+  A split database becomes [65 files](storage-partitions.md#backup). `FILE` still
+  marks a complete backup.
 - **Access from other processes.** `reset-admin` opens the file with
   `MDBX_EXCLUSIVE`. libmdbx then refuses while any other process has it open, and
   keeps a tracker from opening it until the change is done. The kernel releases the

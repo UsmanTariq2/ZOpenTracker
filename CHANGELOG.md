@@ -46,6 +46,10 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   - `zopentracker reset-admin NAME` gives an administrator a new token when no
     other works. The tracker must be stopped. The older tokens of that
     administrator stop working.
+  - `zopentracker database split` divides the database of a very large site into 65
+    files, so that accounting can write to several at a time. Most sites never need
+    it. It cannot be undone, and keeps the old file. The tracker must be stopped. See
+    [the guide](docs/administrator-guide.md#split-a-very-large-database).
   - `--help` and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
     write to its folder, and is shown what to run instead.
@@ -136,6 +140,9 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 
 ### Fixed
 
+- A stop could lose the last private announces when another program, such as a
+  backup tool, kept the database locked for more than about two seconds. The tracker
+  now tries for most of `shutdown_grace_seconds`, and says how many were lost.
 - IPv4 clients that reach an IPv6 tracker through NAT64 or SIIT
   (`64:ff9b::/96`, `64:ff9b:1::/48`) no longer share one rate limit. They count by
   their IPv4 network.
@@ -145,6 +152,14 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
   when its client has finished sending.
 - `http3.idle_timeout_seconds` was ignored. It now closes connections that have
   had no request for that long.
+- Memory no longer keeps growing with the number of requests. HTTPS requests to
+  the static Linux builds added the most, up to 18 KiB each, and refused HTTP/3
+  requests with large headers about 14 KiB. This also applies to embedded hosts,
+  except that Mbed TLS keeps using libc there unless the host calls
+  `zt_use_own_tls_memory()`.
+- Clients that are turned away because memory has run out are now logged, at most
+  once in ten seconds with their number. Before, most of them were only counted,
+  and some had a line each.
 - A seeding policy with an extreme `deadline_seconds` or `completion_grace_seconds`
   stopped the accounting of everyone who completed the torrent, and a ratio policy with
   an extreme `restriction_seconds` stopped the ratio rules for all users. Both are now at
