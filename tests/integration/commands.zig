@@ -758,24 +758,26 @@ test "commands: a tracker in another PID namespace counts as running" {
     running.forceKill();
 }
 
-// Every step at which the lock file is opened fails once.
+// Every step at which the lock file is opened fails once. Where processors have
+// `open`, two fail together: strace counts it apart from `openat`. aarch64 has only
+// `openat`, so there the check before libmdbx opens the file also fails alone. The
+// tracker ignores that, and the reset succeeds.
 test "commands: reset-admin never deletes a token that may be the only valid one" {
     if (comptime !t.is_linux) return error.SkipZigTest;
     const h = try Harness.create("uncertain");
     defer h.destroy();
     errdefer h.dumpLogs();
-    _ = try h.requireTool("strace");
+    try h.requireStrace();
     const site = try Site.init(h);
     try site.stop(try site.start());
     const token_path = h.path(Site.token_file);
     var uncertain: usize = 0;
-    var finished = false;
-    for (1..20) |step| {
+    for (1..40) |step| {
         // Root opens the files by their bare names, from inside the folder, and
-        // strace compares the names as they are. Not every processor has `open`.
+        // strace compares the names as they are.
         const p = try h.spawn("strace", &.{
             "strace",  "-f",
-            "-o",      "/dev/null",
+            "-o",      "trace",
             "-P",      Site.database ++ "-lck",
             "-P",      "zopentracker.db-lck",
             "-e",      "trace=?open,openat",
@@ -784,22 +786,23 @@ test "commands: reset-admin never deletes a token that may be the only valid one
             "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
-        finished = term.success();
-        try t.check(step > 1 or !finished, "strace injected no error: is the lock file opened by another name?", .{});
-        if (finished or t.contains(p.log(), "not certain")) {
+        const injected = t.contains(try h.readFile(h.path("trace")), "(INJECTED)");
+        try t.check(injected or term.success(), "reset-admin failed by itself: {s}", .{p.log()});
+        if (term.success() or t.contains(p.log(), "not certain")) {
             // The file has the token that works now.
             const changed = site.with(try h.readFile(token_path));
             try changed.stop(try changed.start());
             try h.deleteFile(token_path);
-            if (!finished) uncertain += 1;
+            if (!term.success()) uncertain += 1;
         } else {
-            if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
             try t.expectContains(p.log(), "Cannot use the database");
             try t.check(!h.exists(token_path), "a failed reset left a token", .{});
         }
-        if (finished) break;
-    }
-    try t.check(finished and uncertain > 0, "finished: {}, uncertain results: {d}", .{ finished, uncertain });
+        if (injected) continue;
+        try t.check(step > 1, "strace injected no error: is the lock file opened by another name?", .{});
+        break;
+    } else return t.fail("the lock file is opened too often", .{});
+    try t.check(uncertain > 0, "no result was uncertain", .{});
 }
 
 // strace makes one write to the database file fail, each one in turn.
@@ -808,7 +811,7 @@ test "commands: a failed write while the database opens is an error, not a crash
     const h = try Harness.create("write-error");
     defer h.destroy();
     errdefer h.dumpLogs();
-    _ = try h.requireTool("strace");
+    try h.requireStrace();
     const site = try Site.init(h);
     try site.stop(try site.start());
     const original = try h.readFile(h.path(Site.database));
@@ -822,7 +825,6 @@ test "commands: a failed write while the database opens is an error, not a crash
             "-e",     h.fmt("inject=" ++ calls ++ ":error=EIO:when={d}", .{step}), h.tracker, "reset-admin", "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
-        if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
         try t.check(term == .exited and term.exited <= 1, "write {d}: {f}", .{ step, term });
         if (term.success()) break;
         failures += 1;
