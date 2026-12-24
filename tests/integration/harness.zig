@@ -483,6 +483,9 @@ pub const Harness = struct {
     /// Absolute paths of the executables under test (build options are
     /// relative to the build root, and some tests change directory).
     driver: []const u8 = "",
+    /// The driver that waits for connections with poll on Linux, too.
+    poll_driver: []const u8 = "",
+    use_poll: bool = false,
     tracker: []const u8 = "",
     storage_fault: []const u8 = "",
     loadgen: []const u8 = "",
@@ -510,6 +513,7 @@ pub const Harness = struct {
         try Io.Dir.cwd().createDirPath(h.io, h.root);
         const cwd = try std.process.currentPathAlloc(io, h.gpa);
         h.driver = try std.fs.path.resolve(h.gpa, &.{ cwd, options.driver });
+        h.poll_driver = try std.fs.path.resolve(h.gpa, &.{ cwd, options.poll_driver });
         h.tracker = try std.fs.path.resolve(h.gpa, &.{ cwd, options.tracker });
         h.storage_fault = try std.fs.path.resolve(h.gpa, &.{ cwd, options.storage_fault });
         h.loadgen = try std.fs.path.resolve(h.gpa, &.{ cwd, options.loadgen });
@@ -799,7 +803,7 @@ pub const Harness = struct {
     }
 
     pub fn startTracker(h: *Harness, name: []const u8, config_path: []const u8) !*Process {
-        return h.spawn(name, &.{ h.driver, "--config", config_path }, .{});
+        return h.spawn(name, &.{ if (h.use_poll) h.poll_driver else h.driver, "--config", config_path }, .{});
     }
 
     /// Readiness probe used by the tracker tests: the public listener answers

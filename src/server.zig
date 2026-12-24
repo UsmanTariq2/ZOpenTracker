@@ -30,8 +30,9 @@ const passkey = @import("core/passkey.zig");
 const rate_limit = @import("rate_limit.zig");
 const RateLimiter = rate_limit.RateLimiter;
 const reachability = @import("reachability.zig");
-const connections = @import("runtime/connection_queue.zig");
-const ConnectionQueue = connections.ConnectionQueue;
+const connections = @import("runtime/connections.zig");
+const Connection = connections.Connection;
+const Poller = @import("runtime/poller.zig").Poller;
 const http3 = @import("runtime/http3.zig");
 
 /// RFC 7838 Alt-Svc header advertising a live HTTP/3 listener. Written once
@@ -55,7 +56,7 @@ const AltSvc = struct {
 
     /// Header line (with CRLF) for TLS-over-TCP responses, else "".
     fn line(self: *const AltSvc, stream: *const transport.Stream) []const u8 {
-        if (stream.tls_session == null) return "";
+        if (!stream.advertise_http3) return "";
         return self.buffer[0..self.len.load(.acquire)];
     }
 };
@@ -82,9 +83,9 @@ const Http3Listener = struct {
 /// Every store shard is cleaned once in this time, so a peer is removed at
 /// most this long after its timeout, plus the time the clean-up itself takes.
 const expiry_rotation_seconds = 30;
-/// One of a rate limiter's 64 shards is cleaned this often, so an idle entry
-/// stays at most about four minutes longer than `rate_limit_idle_seconds`.
-const prune_interval_seconds = 4;
+/// Every shard of a rate limiter is cleaned once in this time, so an idle entry
+/// stays at most this much longer than `rate_limit_idle_seconds`.
+const prune_rotation_seconds = 256;
 const rate_limit_idle_seconds = 600;
 /// How often the certificate files are compared with the ones in use.
 const certificate_check_seconds = 15;
@@ -99,11 +100,19 @@ const runtime_cpus = @import("runtime/cpus.zig");
 /// where both work. Set from the A/B in docs/udp-architecture.md: io_uring
 /// was not >= 5% faster at 1, 4 and 8 workers.
 const udp_prefer_uring = false;
-/// Whether `udp.socket_mode = auto` prefers per-worker SO_REUSEPORT
-/// sockets. Set from the same A/B: one shared socket was faster at 4 and 8
-/// workers on loopback, where reuseport's 4-tuple hash left workers up to
-/// 20% apart. Re-measure on NIC hardware with RSS before changing.
-const udp_prefer_reuseport = false;
+
+/// Listeners and the workers that serve their connections.
+const ConnectionGroup = struct {
+    server: *Server,
+    poller: *Poller,
+    listeners: []connections.Listener,
+    next_sweep: std.atomic.Value(i64) = .init(0),
+
+    fn isEmpty(self: *const ConnectionGroup) bool {
+        for (self.listeners) |*item| if (!item.isEmpty()) return false;
+        return true;
+    }
+};
 
 const ManagementOrigin = enum {
     local,
@@ -137,34 +146,22 @@ pub const Server = struct {
     management_principal_rate_limiter: ?*RateLimiter = null,
     connection_tokens: connection_token.ConnectionTokens,
     metrics: Metrics = .{},
-    udp_plan: config_mod.UdpPlan = .{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 },
+    udp_plan: config_mod.UdpPlan = .{ .sockets = 1, .io_backend = .blocking, .batch_size = 1 },
     background_tasks: std.Io.Group = .init,
-    handshake_tasks: std.Io.Group = .init,
     connection_tasks: std.Io.Group = .init,
+    full_scrape_tasks: std.Io.Group = .init,
     accounting_tasks: std.Io.Group = .init,
     reachability_tasks: std.Io.Group = .init,
-    management_handshake_tasks: std.Io.Group = .init,
-    management_connection_tasks: std.Io.Group = .init,
-    /// Accepted TLS connections before their handshake.
-    handshake_queue: ConnectionQueue = .{ .share = 1 },
-    connection_queue: ConnectionQueue = .{ .share = 1 },
-    management_handshake_queue: ConnectionQueue = .{ .share = 1 },
-    management_connection_queue: ConnectionQueue = .{ .share = 1 },
-    open_connections: connections.OpenConnections = .{},
-    open_management_connections: connections.OpenConnections = .{},
+    tracker_connections: connections.Counters = .{},
+    local_connections: connections.Counters = .{},
+    remote_connections: connections.Counters = .{},
     /// Set when stopping: slow clients are cut off at this time.
     connections_end: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
-    tcp_accept_mutex: std.Io.Mutex = .init,
-    management_accept_mutex: std.Io.Mutex = .init,
-    active_connections: std.atomic.Value(usize) = .init(0),
     background_started: std.atomic.Value(usize) = .init(0),
     ready: std.atomic.Value(bool) = .init(false),
     control_ready: std.atomic.Value(bool) = .init(true),
     stopping: std.atomic.Value(bool) = .init(false),
     active_full_scrapes: std.atomic.Value(u16) = .init(0),
-    active_tls_handshakes: std.atomic.Value(usize) = .init(0),
-    active_management_connections: std.atomic.Value(usize) = .init(0),
-    active_management_tls_handshakes: std.atomic.Value(usize) = .init(0),
     tracker_certificate: certificates.Slot = .{ .name = "the tracker" },
     management_certificate: certificates.Slot = .{ .name = "remote management" },
     started_at_seconds: u64 = 0,
@@ -173,6 +170,12 @@ pub const Server = struct {
 
     pub fn run(self: *Server) !void {
         self.started_at_seconds = nowSeconds(self.io);
+        self.metrics.udp_workers = try self.allocator.alloc(metrics_mod.UdpWorkerCounters, @max(self.config.udp.workers, 1));
+        defer {
+            self.allocator.free(self.metrics.udp_workers);
+            self.metrics.udp_workers = &.{};
+        }
+        @memset(self.metrics.udp_workers, .{});
         defer self.tracker_certificate.install(self.io, null);
         defer self.management_certificate.install(self.io, null);
         if (self.config.tcpTransport() == .tls)
@@ -237,49 +240,97 @@ pub const Server = struct {
             } else null;
         defer if (management_server) |*server| server.deinit(self.io);
 
-        const handshake_workers: usize = if (self.config.tracker_tcp.tls) |tls_config|
-            @min(self.config.network.tcp_workers, tls_config.max_concurrent_handshakes)
-        else
-            self.config.network.tcp_workers;
-        // Every connection holds a worker while its request arrives. No
-        // network may take more than a quarter of them.
-        const limited = self.rate_limiter != null;
-        self.handshake_queue = .{ .share = if (limited) workerShare(handshake_workers) else handshake_workers };
-        self.connection_queue = .{ .share = if (limited)
-            workerShare(self.config.network.tcp_workers)
-        else
-            self.config.network.tcp_workers };
-        const management_share = workerShare(self.config.management.workers);
-        self.management_handshake_queue = .{ .share = management_share };
-        self.management_connection_queue = .{ .share = management_share };
-        self.io.random(std.mem.asBytes(&self.open_connections.seed));
-        self.io.random(std.mem.asBytes(&self.open_management_connections.seed));
+        const udp_memory = try udp_io.WorkerMemory.alloc(self.allocator, @max(self.config.udp.workers, 1));
+        defer udp_io.WorkerMemory.free(self.allocator, udp_memory);
+
+        const network = self.config.network;
+        const management = self.config.management;
+        const connection_limit = self.connectionLimit();
+        var tracker_poller: Poller = try .init(self.io);
+        defer tracker_poller.deinit(self.io, self.allocator);
+        var tracker_listeners = [1]connections.Listener{try .init(
+            self.io,
+            self.allocator,
+            .tracker,
+            &tcp_server,
+            &tracker_poller,
+            &self.connections_end,
+            &self.tracker_connections,
+            .{
+                .limit = connection_limit,
+                // More than a quarter should not go to whoever is slow.
+                .memory_limit = @intCast(std.math.clamp((runtime_cpus.memory(self.io) orelse 1 << 30) / 4, 16 << 20, 1 << 30) / 1024),
+                .header_seconds = network.header_timeout_seconds,
+                .write_seconds = network.write_timeout_seconds,
+                .certificate = if (self.config.tcpTransport() == .tls) &self.tracker_certificate else null,
+                .handshake_limit = if (self.config.tracker_tcp.tls) |value| value.handshakes(connection_limit) else 0,
+                .handshake_seconds = if (self.config.tracker_tcp.tls) |value| value.handshake_timeout_seconds else 0,
+            },
+        )};
+        defer tracker_listeners[0].deinit();
+        var tracker_group: ConnectionGroup = .{ .server = self, .poller = &tracker_poller, .listeners = &tracker_listeners };
+
+        // Its work can be slow, so it has workers of its own.
+        var management_poller: Poller = try .init(self.io);
+        defer management_poller.deinit(self.io, self.allocator);
+        var management_buffer: [2]connections.Listener = undefined;
+        var management_listeners: std.ArrayList(connections.Listener) = .initBuffer(&management_buffer);
+        defer for (management_listeners.items) |*item| item.deinit();
+        if (admin_server) |*server| management_listeners.appendAssumeCapacity(try .init(
+            self.io,
+            self.allocator,
+            .local,
+            server,
+            &management_poller,
+            &self.connections_end,
+            &self.local_connections,
+            .{
+                .limit = 64,
+                .header_seconds = network.header_timeout_seconds,
+                .write_seconds = network.write_timeout_seconds,
+            },
+        ));
+        if (management_server) |*server| {
+            management_listeners.appendAssumeCapacity(try .init(
+                self.io,
+                self.allocator,
+                .remote,
+                server,
+                &management_poller,
+                &self.connections_end,
+                &self.remote_connections,
+                .{
+                    .limit = management.max_connections,
+                    .header_seconds = management.header_timeout_seconds,
+                    .write_seconds = management.write_timeout_seconds,
+                    .certificate = &self.management_certificate,
+                    .handshake_limit = management.tls.?.handshakes(management.max_connections),
+                    .handshake_seconds = management.tls.?.handshake_timeout_seconds,
+                },
+            ));
+        }
+        var management_group: ConnectionGroup = .{ .server = self, .poller = &management_poller, .listeners = management_listeners.items };
+        // One more than for remote management alone, for the local listener.
+        const management_workers: usize = @as(usize, @intFromBool(admin_server != null)) +
+            if (management_server != null) management.workers else 0;
         self.connections_end.store(std.math.maxInt(i64), .monotonic);
 
         errdefer self.background_tasks.cancel(self.io);
-        errdefer self.handshake_tasks.cancel(self.io);
+        errdefer self.full_scrape_tasks.cancel(self.io);
         errdefer self.connection_tasks.cancel(self.io);
         errdefer self.accounting_tasks.cancel(self.io);
         errdefer self.reachability_tasks.cancel(self.io);
-        errdefer self.management_handshake_tasks.cancel(self.io);
-        errdefer self.management_connection_tasks.cancel(self.io);
-        errdefer self.connection_queue.close(self.io);
-        errdefer self.management_connection_queue.close(self.io);
-        errdefer self.connections_end.store(0, .monotonic);
         // Most tasks look at this only, so without it a failed start hangs.
-        errdefer self.stopping.store(true, .release);
-        for (0..handshake_workers) |worker_index|
-            try self.handshake_tasks.concurrent(
-                self.io,
-                tcpWorkerTask,
-                .{ self, &tcp_server, worker_index },
-            );
-        for (0..self.config.network.tcp_workers) |worker_index|
-            try self.connection_tasks.concurrent(
-                self.io,
-                httpWorkerTask,
-                .{ self, worker_index },
-            );
+        errdefer {
+            self.stopping.store(true, .release);
+            self.connections_end.store(0, .monotonic);
+        }
+        for ([_]*ConnectionGroup{ &tracker_group, &management_group }) |group|
+            for (group.listeners) |*item| try item.poller.arm(self.io, &item.watch, .read);
+        for (0..network.tcp_workers) |worker_index|
+            try self.connection_tasks.concurrent(self.io, connectionTask, .{ self, &tracker_group, worker_index });
+        for (0..management_workers) |worker_index|
+            try self.connection_tasks.concurrent(self.io, connectionTask, .{ self, &management_group, worker_index });
         // HTTP/3 is opportunistic: a failed QUIC start logs a warning and the
         // tracker keeps serving HTTP/1.1 over TLS without advertising h3.
         var http3_tasks: usize = 0;
@@ -307,6 +358,7 @@ pub const Server = struct {
             try self.background_tasks.concurrent(self.io, udpTask, .{
                 self,
                 udp_sockets[worker_index % udp_sockets.len],
+                &udp_memory[worker_index],
                 @as(usize, self.config.network.tcp_workers) + worker_index,
             });
         if (self.accounting != null)
@@ -329,41 +381,26 @@ pub const Server = struct {
             try self.background_tasks.concurrent(self.io, certificateTask, .{self});
         if (self.local_network != null)
             try self.background_tasks.concurrent(self.io, localNetworkTask, .{self});
-        if (admin_server) |*admin|
-            try self.background_tasks.concurrent(self.io, adminTask, .{ self, admin });
-        if (management_server) |*remote|
-            for (0..self.config.management.workers) |worker_index| {
-                try self.management_handshake_tasks.concurrent(
-                    self.io,
-                    remoteManagementHandshakeTask,
-                    .{ self, remote, worker_index },
-                );
-                try self.management_connection_tasks.concurrent(
-                    self.io,
-                    remoteManagementWorkerTask,
-                    .{ self, worker_index },
-                );
-            };
 
         const expected_background: usize =
-            handshake_workers +
             self.config.network.tcp_workers +
+            management_workers +
             self.config.udp.workers + 2 + http3_tasks +
             @intFromBool(watch_certificates) +
             self.config.reachability.workers *
                 @intFromBool(self.reachability != null) +
-            @intFromBool(self.local_network != null) +
-            @intFromBool(admin_server != null) +
-            @as(usize, self.config.management.workers) * 2 *
-                @intFromBool(management_server != null);
-        const startup_deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(5),
-        );
-        while (self.background_started.load(.acquire) != expected_background) {
-            if (std.Io.Clock.awake.now(self.io).nanoseconds >=
-                startup_deadline.nanoseconds)
-                return error.BackgroundStartupTimeout;
+            @intFromBool(self.local_network != null);
+        // Many workers on a busy machine take their time, so only a standstill
+        // is an error.
+        var started: usize = 0;
+        var changed_at = std.Io.Clock.awake.now(self.io);
+        while (started != expected_background) {
             try self.io.sleep(.fromMilliseconds(1), .awake);
+            const now = std.Io.Clock.awake.now(self.io);
+            const before = started;
+            started = self.background_started.load(.acquire);
+            if (started != before) changed_at = now;
+            if (changed_at.durationTo(now).toSeconds() >= 5) return error.BackgroundStartupTimeout;
         }
         self.ready.store(true, .release);
         defer self.ready.store(false, .release);
@@ -377,12 +414,12 @@ pub const Server = struct {
             },
         );
         log.record(
-            "UDP tracker ready on [{s}]:{d} using BEP 15 ({s} socket{s}, {s} I/O, batch {d})",
+            "UDP tracker ready on [{s}]:{d} using BEP 15 ({d} socket{s}, {s} I/O, batch {d})",
             .{
                 self.config.network.bind,
                 self.config.trackerUdpPort(),
-                @tagName(self.udp_plan.socket_mode),
-                if (self.udp_plan.socket_mode == .reuseport) " per worker" else "",
+                self.udp_plan.sockets,
+                if (self.udp_plan.sockets == 1) "" else "s",
                 @tagName(self.udp_plan.io_backend),
                 self.udp_plan.batch_size,
             },
@@ -431,24 +468,16 @@ pub const Server = struct {
         log.gap(); // Ctrl+C leaves "^C" on the line.
         log.screen("Stopping. Open connections get up to {d} seconds to finish.", .{self.config.network.shutdown_grace_seconds});
         self.ready.store(false, .release);
-        // Everything below waits for connections, so slow clients get their
-        // deadline first.
+        // The workers finish what clients asked for, or end it at the deadline.
         const drain_deadline = std.Io.Clock.awake.now(self.io).addDuration(
             .fromSeconds(self.config.network.shutdown_grace_seconds),
         );
         self.connections_end.store(drain_deadline.toMilliseconds(), .monotonic);
         self.background_tasks.cancel(self.io);
         self.reachability_tasks.cancel(self.io);
-        self.management_handshake_tasks.cancel(self.io);
-        try self.handshake_tasks.await(self.io);
         try self.reachability_tasks.await(self.io);
-        self.connection_queue.close(self.io);
-        self.management_connection_queue.close(self.io);
-        // The workers finish what is queued, or fail it at the deadline.
         try self.connection_tasks.await(self.io);
-        try self.management_connection_tasks.await(self.io);
-        self.dropQueued(&self.handshake_queue, destroyConnection);
-        self.dropQueued(&self.management_handshake_queue, destroyManagementConnection);
+        try self.full_scrape_tasks.await(self.io);
         if (self.accounting) |pipeline| {
             // Credit is worth most of the time, and some even after slow clients.
             const grace = @as(i64, self.config.network.shutdown_grace_seconds) * 1000;
@@ -486,17 +515,17 @@ pub const Server = struct {
         );
     }
 
-    /// Datagrams handled by each UDP worker, to show how evenly the kernel
-    /// spread flows (SO_REUSEPORT hashes the 4-tuple).
+    /// Shows how evenly the datagrams were spread (SO_REUSEPORT hashes the
+    /// 4-tuple).
     fn logUdpWorkerSpread(self: *Server) void {
-        var text: [512]u8 = undefined;
-        var writer: std.Io.Writer = .fixed(&text);
-        const first = self.config.network.tcp_workers;
-        for (0..self.config.udp.workers) |i| {
-            const count = self.metrics.udpWorker(first + i).datagrams.load(.monotonic);
-            writer.print("{s}{d}", .{ if (i == 0) "" else " ", count }) catch break;
+        var fewest: u64 = std.math.maxInt(u64);
+        var most: u64 = 0;
+        for (self.metrics.udp_workers) |*worker| {
+            const count = worker.datagrams.load(.monotonic);
+            fewest = @min(fewest, count);
+            most = @max(most, count);
         }
-        log.record("UDP datagrams per worker: {s}", .{writer.buffered()});
+        log.record("UDP datagrams per worker: {d} to {d} ({d} workers)", .{ fewest, most, self.metrics.udp_workers.len });
     }
 
     fn startHttp3(self: *Server, kind: Http3Kind) ?*Http3Listener {
@@ -649,7 +678,7 @@ pub const Server = struct {
     fn http3Handle(context: *anyopaque, peer: std.Io.net.IpAddress, request: []const u8) ?[]u8 {
         const state: *Http3Listener = @ptrCast(@alignCast(context));
         const self = state.server;
-        var exchange: transport.Exchange = .{
+        var stream: transport.Stream = .{
             .allocator = self.allocator,
             .request = request,
             .source = peer,
@@ -664,8 +693,7 @@ pub const Server = struct {
             // taken it, so only one large one at a time.
             .large_response_allowed = state.engine.bufferedBytes() < 1024 * 1024,
         };
-        defer exchange.deinit();
-        var stream = transport.Stream.initExchange(self.io, &exchange);
+        defer stream.deinit();
         switch (state.kind) {
             .tracker => {
                 // The announce worker slot reserved for HTTP/3 by
@@ -680,132 +708,255 @@ pub const Server = struct {
                 log.debug("HTTP/3 management request ended: {s}", .{@errorName(err)});
             },
         }
-        if (exchange.response.items.len == 0) return null;
-        return exchange.response.toOwnedSlice(self.allocator) catch null;
+        if (stream.response.items.len == 0) return null;
+        return stream.response.toOwnedSlice(self.allocator) catch null;
     }
 
-    fn tcpWorkerTask(
+    /// What the tracker accepts at a time: the setting, or what the system's
+    /// limit on open files leaves.
+    fn connectionLimit(self: *const Server) usize {
+        const wanted = self.config.network.max_connections;
+        if (comptime std.posix.rlimit_resource == void) return wanted;
+        var files = (std.posix.getrlimit(.NOFILE) catch return wanted).cur;
+        // The limit can be higher on macOS, but its poll takes no more.
+        if (comptime @import("builtin").os.tag.isDarwin()) files = @min(files, std.c.OPEN_MAX);
+        const reserved = 128 + 2 * connections.Listener.leaving_limit + self.config.udp.workers +
+            self.config.management.max_connections + self.config.reachability.workers;
+        const available = @max(16, (std.math.cast(usize, files) orelse return wanted) -| reserved);
+        if (available >= wanted) return wanted;
+        log.warn("The system lets ZOpenTracker open {d} files, so at most {d} connections are open at a time instead of the {d} in network.max_connections. Raise the limit on open files (LimitNOFILE in systemd, ulimit -n in a shell).", .{ files, available, wanted });
+        return available;
+    }
+
+    /// One worker. It serves whatever has something to do and never waits for
+    /// a client.
+    fn connectionTask(
         self: *Server,
-        tcp_server: *listener.TcpServer,
+        group: *ConnectionGroup,
         worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
-        const uses_tls = self.config.tracker_tcp.tls != null;
-        while (!self.stopping.load(.acquire)) {
-            if (self.handshake_queue.tryTake(self.io, worker_index)) |stream| {
-                if (self.establishTls(stream)) self.enqueue(stream);
-                continue;
+        while (true) {
+            const stopping = self.stopping.load(.acquire);
+            const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            const sweep_at = group.next_sweep.load(.monotonic);
+            if (now >= sweep_at and group.next_sweep.cmpxchgStrong(
+                sweep_at,
+                now + @as(i64, if (stopping) 50 else 500),
+                .monotonic,
+                .monotonic,
+            ) == null) for (group.listeners) |*item| if (item.sweep(stopping)) group.next_sweep.store(now, .monotonic);
+            if (stopping and group.isEmpty()) return group.poller.wakeAll(self.io);
+            const watch = group.poller.wait(self.io, self.allocator, 100) orelse continue;
+            switch (watch.kind) {
+                .listener => self.acceptConnection(@fieldParentPtr("watch", watch), worker_index),
+                .connection => {
+                    const connection: *Connection = @fieldParentPtr("watch", watch);
+                    if (connection.owner.resumed(connection))
+                        self.serveConnection(connection, worker_index)
+                    else
+                        self.dropConnection(connection);
+                },
             }
-            // Leave the rest to the system's backlog.
-            if (self.active_connections.load(.monotonic) >= self.connectionLimit()) {
-                try self.io.sleep(.fromMilliseconds(5), .awake);
-                continue;
-            }
-            const stream = try self.acceptConnection(tcp_server) orelse continue;
-            if (!uses_tls)
-                self.enqueue(stream)
-            else if (!self.handshake_queue.put(self.io, stream))
-                self.destroyConnection(stream);
         }
     }
 
-    fn enqueue(self: *Server, stream: *transport.Stream) void {
-        if (!self.connection_queue.put(self.io, stream)) self.destroyConnection(stream);
-    }
-
-    /// Open connections one network may have at a time.
-    fn networkConnectionLimit(self: *const Server) usize {
-        if (self.rate_limiter == null) return std.math.maxInt(usize);
-        return @max(64, self.config.rate_limits.burst);
-    }
-
-    /// Several networks at their limit leave room for others, within the
-    /// number of files a process may commonly open.
-    fn connectionLimit(self: *const Server) usize {
-        return @min(self.config.network.max_connections, 768);
-    }
-
-    fn workerShare(workers: usize) usize {
-        return @max(1, workers / 4);
-    }
-
-    fn dropQueued(
-        self: *Server,
-        queue: *ConnectionQueue,
-        comptime destroy: fn (*Server, *transport.Stream) void,
-    ) void {
-        queue.close(self.io);
-        while (queue.tryTake(self.io, 0)) |stream| destroy(self, stream);
-    }
-
-    fn acceptConnection(self: *Server, tcp_server: *listener.TcpServer) std.Io.Cancelable!?*transport.Stream {
-        self.tcp_accept_mutex.lockUncancelable(self.io);
-        if (self.stopping.load(.acquire)) {
-            self.tcp_accept_mutex.unlock(self.io);
-            return null;
+    fn acceptConnection(self: *Server, from: *connections.Listener, worker_index: usize) void {
+        if (self.stopping.load(.acquire)) return;
+        const accepted = from.server.accept();
+        if (accepted) |_| {} else |err| if (err != error.WouldBlock) {
+            // Mostly the limit on open files. The connection stays in the
+            // system's queue meanwhile.
+            if (from.now() >= from.accept_warned_at +| 60 * std.time.ms_per_s) {
+                from.accept_warned_at = from.now();
+                log.err("A new TCP connection could not be accepted: {s}. If this repeats, raise the limit on open files for ZOpenTracker.", .{@errorName(err)});
+            }
+            from.makeRoom();
+            self.io.sleep(.fromMilliseconds(20), .awake) catch self.io.recancel();
         }
-        const accepted = tcp_server.acceptTimeout(self.io, 100) catch |err| {
-            self.tcp_accept_mutex.unlock(self.io);
-            if (self.stopping.load(.acquire)) return null;
-            if (err == error.Canceled) return error.Canceled;
-            log.err("A new TCP connection could not be accepted: {s}. If this repeats, raise the limit on open files for ZOpenTracker.", .{@errorName(err)});
-            return null;
+        // Another worker may accept the next one already.
+        while (true) {
+            const armed = if (accepted) |_| from.poller.again(self.io, &from.watch) else |_| from.poller.arm(self.io, &from.watch, .read);
+            if (armed) |_| break else |_| {}
+            if (self.stopping.load(.acquire)) break;
+            self.io.sleep(.fromMilliseconds(20), .awake) catch self.io.recancel();
+        }
+        const stream = accepted catch return;
+        if (!self.admitConnection(from.kind, stream)) return stream.close(self.io);
+        const network = connections.networkOf(address_boundary.fromSocket(stream.source_address));
+        const connection = from.enter(stream, network) orelse {
+            stream.close(self.io);
+            return self.countRejected(from.kind);
         };
-        self.tcp_accept_mutex.unlock(self.io);
-        const plain = accepted orelse return null;
-        if (!self.admits(plain.source_address)) {
-            plain.close(self.io);
-            return null;
+        // The request is usually here already.
+        self.serveConnection(connection, worker_index);
+    }
+
+    fn admitConnection(self: *Server, kind: connections.Listener.Kind, stream: listener.TcpStream) bool {
+        if (kind == .tracker and !self.admits(stream.source_address)) return false;
+        const limiter = switch (kind) {
+            .tracker => self.handshake_rate_limiter,
+            .remote => self.management_rate_limiter,
+            .local => null,
+        } orelse return true;
+        if (limiter.allow(address_boundary.fromSocket(stream.source_address), nowSeconds(self.io))) return true;
+        _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
+        _ = (if (kind == .tracker)
+            &self.metrics.tls_handshake_rejected
+        else
+            &self.metrics.management_source_rate_limited).fetchAdd(1, .monotonic);
+        return false;
+    }
+
+    fn countRejected(self: *Server, kind: connections.Listener.Kind) void {
+        _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
+        if (kind == .remote) _ = self.metrics.management_connection_rejected.fetchAdd(1, .monotonic);
+    }
+
+    /// Closes a connection that had to leave.
+    fn dropConnection(self: *Server, connection: *Connection) void {
+        switch (connection.ended.?) {
+            .displaced => self.countRejected(connection.owner.kind),
+            .late => self.connectionFailed(connection, error.Timeout),
         }
-        const source = address_boundary.fromSocket(plain.source_address);
-        if (self.handshake_rate_limiter) |limiter| {
-            if (!limiter.allow(source, nowSeconds(self.io))) {
-                plain.close(self.io);
-                _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
-                _ = self.metrics.tls_handshake_rejected.fetchAdd(
-                    1,
-                    .monotonic,
-                );
-                return null;
-            }
-        }
-        plain.setReceiveTimeout(self.config.network.header_timeout_seconds) catch {
-            plain.close(self.io);
+        connection.owner.close(connection);
+    }
+
+    fn connectionFailed(self: *Server, connection: *Connection, err: anyerror) void {
+        const handshake = connection.phase == .handshake;
+        if (connection.owner.kind == .tracker) {
             _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-            return null;
+            if (handshake) _ = self.metrics.tls_handshake_failures.fetchAdd(1, .monotonic);
+        } else if (handshake) _ = self.metrics.management_tls_handshake_failures.fetchAdd(1, .monotonic);
+        log.debug("{s} ended: {s} {s}", .{
+            if (handshake) "TLS handshake" else "HTTP connection",
+            @errorName(err),
+            connection.tlsError(),
+        });
+    }
+
+    /// Goes on with a connection until it is finished or has to wait. Then
+    /// nobody but the poller holds it.
+    fn serveConnection(self: *Server, connection: *Connection, worker_index: usize) void {
+        const owner = connection.owner;
+        const interest: listener.Readiness = if (self.advanceConnection(connection, worker_index)) |taken_over| {
+            if (!taken_over) owner.close(connection);
+            return;
+        } else |err| switch (err) {
+            error.WantRead => .read,
+            error.WantWrite => .write,
+            error.TooManyHandshakes => {
+                self.countRejected(owner.kind);
+                if (owner.kind == .tracker) _ = self.metrics.tls_handshake_rejected.fetchAdd(1, .monotonic);
+                return owner.close(connection);
+            },
+            else => {
+                self.connectionFailed(connection, err);
+                return owner.close(connection);
+            },
         };
-        plain.setSendTimeout(self.config.network.write_timeout_seconds) catch {
-            plain.close(self.io);
-            _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-            return null;
+        const heard = connection.session != null or connection.input.items.len != 0;
+        owner.park(connection, interest, heard) catch |err| {
+            if (err == error.NoMemoryLeft) self.countRejected(owner.kind) else self.connectionFailed(connection, err);
+            owner.close(connection);
         };
-        const network = connections.networkOf(source);
-        if (!self.open_connections.enter(network, self.networkConnectionLimit())) {
-            plain.close(self.io);
-            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
-            return null;
+    }
+
+    /// True when another thread has taken over the connection.
+    fn advanceConnection(self: *Server, connection: *Connection, worker_index: usize) !bool {
+        const owner = connection.owner;
+        if (connection.phase == .handshake) {
+            if (connection.session == null) {
+                // TLS needs much more memory than a connection that is silent.
+                if (!try connection.stream.hasInput()) return error.WantRead;
+                if (!owner.enterHandshake(connection)) return error.TooManyHandshakes;
+                const server = owner.options.certificate.?.acquire(self.io) orelse return error.MissingCertificate;
+                defer server.release();
+                try connection.startTls(server);
+            }
+            try connection.session.?.handshake(&connection.tls_error);
+            owner.leaveHandshake(connection);
+            _ = (if (owner.kind == .tracker)
+                &self.metrics.tls_handshakes
+            else
+                &self.metrics.management_tls_handshakes).fetchAdd(1, .monotonic);
+            connection.phase = .request;
+            connection.deadline = owner.deadlineIn(owner.options.header_seconds);
         }
-        if (!self.reserveConnection()) {
-            self.open_connections.leave(network);
-            plain.close(self.io);
-            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
-            return null;
+        if (connection.phase == .request) {
+            var buffer: [http.max_head_bytes]u8 = undefined;
+            const request = try receiveRequest(connection, &buffer);
+            var stream: transport.Stream = .{
+                .allocator = self.allocator,
+                .request = request,
+                .source = connection.stream.source_address,
+                .response_limit = if (owner.kind == .tracker) 256 * 1024 else 32 * 1024 * 1024,
+                .advertise_http3 = connection.session != null,
+                .connection = connection,
+            };
+            defer stream.deinit();
+            const result = switch (owner.kind) {
+                .tracker => self.handleConnection(&stream, worker_index),
+                .local => self.handleManagement(&stream, .local),
+                .remote => self.handleManagement(&stream, .remote),
+            };
+            if (stream.taken_over) return true;
+            if (stream.response.items.len == 0) {
+                try result;
+                return false;
+            }
+            result catch |err| self.connectionFailed(connection, err);
+            connection.output = stream.response;
+            stream.response = .empty;
+            connection.input.clearAndFree(self.allocator);
+            connection.phase = .response;
+            connection.deadline = owner.deadlineIn(owner.options.write_seconds);
         }
-        const stream = self.allocator.create(transport.Stream) catch {
-            self.open_connections.leave(network);
-            plain.close(self.io);
-            _ = self.active_connections.fetchSub(1, .monotonic);
-            _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
-            return null;
-        };
-        stream.* = transport.Stream.initPlain(
-            self.io,
-            plain,
-            self.config.network.write_timeout_seconds,
-        );
-        stream.network = network;
-        stream.stop_at = &self.connections_end;
-        return stream;
+        while (connection.sent != connection.output.items.len)
+            connection.sent += try connection.write(connection.output.items[connection.sent..]);
+        return false;
+    }
+
+    /// A whole request, in `buffer` or in `connection.input`. Management
+    /// requests may also be too long or incomplete: their handler answers that.
+    fn receiveRequest(connection: *Connection, buffer: []u8) ![]const u8 {
+        const tracker = connection.owner.kind == .tracker;
+        while (true) {
+            const input = &connection.input;
+            const amount = try connection.read(buffer);
+            if (amount == 0) return if (tracker) error.EndOfStream else input.items;
+            const all = if (input.items.len == 0) buffer[0..amount] else all: {
+                try keepInput(connection, buffer[0..amount]);
+                break :all input.items;
+            };
+            if (tracker) {
+                if (all.len > http.max_head_bytes) return error.HeaderTooLarge;
+                // The end can only be in what is new.
+                if (std.mem.findPos(u8, all, all.len - amount -| 3, "\r\n\r\n") != null) return all;
+                if (all.len == http.max_head_bytes) return error.HeaderTooLarge;
+            } else {
+                const state = management_protocol.requiredLength(all) catch return all;
+                if (state) |value| if (all.len >= value.total_length) return all;
+            }
+            if (input.items.len == 0) try keepInput(connection, all);
+        }
+    }
+
+    /// Grows in the sizes the allocator has, so that nothing is unused that
+    /// does not have to be.
+    fn keepInput(connection: *Connection, bytes: []const u8) !void {
+        const input = &connection.input;
+        const needed = input.items.len + bytes.len;
+        if (needed > input.capacity)
+            try input.ensureTotalCapacityPrecise(connection.owner.allocator, @max(256, try std.math.ceilPowerOfTwo(usize, needed)));
+        input.appendSliceAssumeCapacity(bytes);
+    }
+
+    fn reserve(comptime T: type, counter: *std.atomic.Value(T), limit: T) bool {
+        var current = counter.load(.monotonic);
+        while (current < limit)
+            current = counter.cmpxchgWeak(current, current + 1, .monotonic, .monotonic) orelse return true;
+        return false;
     }
 
     /// UDP sockets on a wildcard address. Replies name their source address
@@ -916,143 +1067,14 @@ pub const Server = struct {
         }
     }
 
-    /// Destroys the connection when the handshake fails.
-    fn establishTls(self: *Server, stream: *transport.Stream) bool {
-        const tls_config = self.config.tracker_tcp.tls.?;
-        var retained = false;
-        defer if (!retained) self.destroyConnection(stream);
-        {
-            {
-                var active = self.active_tls_handshakes.load(.monotonic);
-                while (active < tls_config.max_concurrent_handshakes) {
-                    if (self.active_tls_handshakes.cmpxchgWeak(
-                        active,
-                        active + 1,
-                        .monotonic,
-                        .monotonic,
-                    )) |observed| {
-                        active = observed;
-                    } else break;
-                } else {
-                    _ = self.metrics.connection_rejected.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    _ = self.metrics.tls_handshake_rejected.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    return false;
-                }
-                defer _ = self.active_tls_handshakes.fetchSub(1, .monotonic);
-                stream.limitReading(tls_config.handshake_timeout_seconds, &self.handshake_queue);
-                {
-                    const tls_server = self.tracker_certificate.acquire(self.io) orelse return false;
-                    defer tls_server.release();
-                    stream.prepareTls(tls_server) catch |err| {
-                        _ = self.metrics.tls_handshake_failures.fetchAdd(
-                            1,
-                            .monotonic,
-                        );
-                        log.err(
-                            "An HTTPS connection could not be set up, and the client was turned away: {s}: {s}",
-                            .{ @errorName(err), stream.tlsError() },
-                        );
-                        _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-                        return false;
-                    };
-                }
-                stream.handshakeTls() catch |err| {
-                    _ = self.metrics.tls_handshake_failures.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    log.debug(
-                        "TLS handshake ended: {s}: {s}",
-                        .{ @errorName(err), stream.tlsError() },
-                    );
-                    _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-                    return false;
-                };
-                _ = self.metrics.tls_handshakes.fetchAdd(1, .monotonic);
-            }
-        }
-        retained = true;
-        return true;
-    }
-
-    fn httpWorkerTask(
-        self: *Server,
-        worker_index: usize,
-    ) std.Io.Cancelable!void {
-        _ = self.background_started.fetchAdd(1, .release);
-        while (true) {
-            const stream = try self.connection_queue.take(self.io, worker_index) orelse return;
-            self.processConnection(stream, worker_index);
-        }
-    }
-
-    fn processConnection(
-        self: *Server,
-        stream: *transport.Stream,
-        worker_index: usize,
-    ) void {
-        defer self.destroyConnection(stream);
-        self.handleConnection(stream, worker_index) catch |err| {
-            _ = self.metrics.http_failures.fetchAdd(1, .monotonic);
-            if (stream.tlsError().len != 0) {
-                log.debug(
-                    "HTTP connection ended: {s}: {s}",
-                    .{ @errorName(err), stream.tlsError() },
-                );
-            } else {
-                log.debug("HTTP connection ended: {s}", .{@errorName(err)});
-            }
-        };
-    }
-
-    fn destroyConnection(self: *Server, stream: *transport.Stream) void {
-        stream.close(self.io);
-        self.open_connections.leave(stream.network);
-        self.allocator.destroy(stream);
-        _ = self.active_connections.fetchSub(1, .monotonic);
-    }
-
-    fn reserveConnection(self: *Server) bool {
-        var current = self.active_connections.load(.monotonic);
-        while (current < self.config.network.max_connections) {
-            if (self.active_connections.cmpxchgWeak(
-                current,
-                current + 1,
-                .monotonic,
-                .monotonic,
-            )) |observed| {
-                current = observed;
-            } else {
-                return true;
-            }
-        }
-        return false;
-    }
-
     fn handleConnection(
         self: *Server,
         stream: *transport.Stream,
         worker_index: usize,
     ) !void {
         _ = self.metrics.http_requests.fetchAdd(1, .monotonic);
-        stream.limitReading(self.config.network.header_timeout_seconds, &self.connection_queue);
-
-        var request_buffer: [8192]u8 = undefined;
-        var request_len: usize = 0;
-        while (std.mem.find(u8, request_buffer[0..request_len], "\r\n\r\n") == null) {
-            if (request_len == request_buffer.len) return error.HeaderTooLarge;
-            const read = try stream.read(request_buffer[request_len..]);
-            if (read == 0) return error.EndOfStream;
-            request_len += read;
-        }
-        const end = std.mem.find(u8, request_buffer[0..request_len], "\r\n\r\n").? + 4;
-        if (request_len != end) return self.refuseMalformed(stream);
+        const end = (std.mem.find(u8, stream.request, "\r\n\r\n") orelse return error.EndOfStream) + 4;
+        if (stream.request.len != end) return self.refuseMalformed(stream);
         const source = address_boundary.fromSocket(stream.sourceAddress());
         if (self.rate_limiter) |limiter| {
             if (!limiter.allow(source, nowSeconds(self.io))) {
@@ -1060,7 +1082,7 @@ pub const Server = struct {
                 return self.sendTrackerHttp(stream, "429 Too Many Requests", "text/plain", "rate limited\n");
             }
         }
-        const request = http.parseHead(request_buffer[0..end]) catch return self.refuseMalformed(stream);
+        const request = http.parseHead(stream.request) catch return self.refuseMalformed(stream);
 
         switch (request) {
             .announce => |announce_request| {
@@ -1317,49 +1339,60 @@ pub const Server = struct {
     }
 
     fn handleFullScrape(self: *Server, stream: *transport.Stream) !void {
-        if (stream.exchange) |exchange| if (!exchange.large_response_allowed) {
-            _ = self.metrics.full_scrape_rejected.fetchAdd(1, .monotonic);
-            return self.sendTrackerFailure(stream, "request unavailable");
-        };
-        var future = self.io.concurrent(fullScrapeWorker, .{ self, stream }) catch
-            return self.sendTrackerFailure(stream, "request unavailable");
-        return try future.await(self.io);
-    }
-
-    fn fullScrapeWorker(self: *Server, stream: *transport.Stream) !void {
-        var active = self.active_full_scrapes.load(.monotonic);
-        while (active < self.config.tracker.full_scrape.max_concurrent) {
-            if (self.active_full_scrapes.cmpxchgWeak(
-                active,
-                active + 1,
-                .monotonic,
-                .monotonic,
-            )) |observed| {
-                active = observed;
-            } else break;
-        } else {
+        const allowed = stream.large_response_allowed and reserve(
+            u16,
+            &self.active_full_scrapes,
+            self.config.tracker.full_scrape.max_concurrent,
+        );
+        if (!allowed) {
             _ = self.metrics.full_scrape_rejected.fetchAdd(1, .monotonic);
             return self.sendTrackerFailure(stream, "request unavailable");
         }
+        if (stream.connection) |connection| {
+            // It lasts as long as its client is slow, so a thread of its own
+            // takes over the connection.
+            stream.taken_over = true;
+            if (self.full_scrape_tasks.concurrent(self.io, fullScrapeTask, .{ self, connection })) |_| return else |_| {}
+            stream.taken_over = false;
+        } else if (self.io.concurrent(fullScrapeWorker, .{ self, stream })) |started| {
+            var future = started;
+            return future.await(self.io);
+        } else |_| {}
+        _ = self.active_full_scrapes.fetchSub(1, .monotonic);
+        return self.sendTrackerFailure(stream, "request unavailable");
+    }
+
+    fn fullScrapeTask(self: *Server, connection: *Connection) std.Io.Cancelable!void {
+        defer connection.owner.close(connection);
+        connection.deadline = connection.owner.deadlineIn(connection.owner.options.write_seconds);
+        var stream: transport.Stream = .{
+            .allocator = self.allocator,
+            .request = "",
+            .source = connection.stream.source_address,
+            .response_limit = 0,
+            .advertise_http3 = connection.session != null,
+            .connection = connection,
+            .taken_over = true,
+        };
+        self.fullScrapeWorker(&stream) catch |err| self.connectionFailed(connection, err);
+    }
+
+    /// The caller has reserved its place.
+    fn fullScrapeWorker(self: *Server, stream: *transport.Stream) !void {
         defer _ = self.active_full_scrapes.fetchSub(1, .monotonic);
         _ = self.metrics.full_scrapes.fetchAdd(1, .monotonic);
-        const write_deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(self.config.network.write_timeout_seconds),
-        );
 
-        try self.writeBeforeDeadline(
-            stream,
-            write_deadline,
+        try stream.writeAll(
             "HTTP/1.1 200 OK\r\n" ++
                 "Content-Type: text/plain\r\n" ++
                 "Connection: close\r\n" ++
                 "Cache-Control: no-store\r\n",
         );
-        try self.writeBeforeDeadline(stream, write_deadline, self.tracker_alt_svc.line(stream));
-        try self.writeBeforeDeadline(stream, write_deadline, "\r\n");
+        try stream.writeAll(self.tracker_alt_svc.line(stream));
+        try stream.writeAll("\r\n");
         const prefix = "d5:filesd";
         const suffix = "ee";
-        try self.writeBeforeDeadline(stream, write_deadline, prefix);
+        try stream.writeAll(prefix);
         var bytes_sent: usize = prefix.len;
         var entries_sent: usize = 0;
         var entries: [128]store_mod.PublicScrapeEntry = undefined;
@@ -1389,9 +1422,7 @@ pub const Server = struct {
                             bytes_sent)
                         break :outer;
                     if (item.len > write_buffer.len - write_len) {
-                        try self.writeBeforeDeadline(
-                            stream,
-                            write_deadline,
+                        try stream.writeAll(
                             write_buffer[0..write_len],
                         );
                         write_len = 0;
@@ -1406,12 +1437,10 @@ pub const Server = struct {
             }
         }
         if (write_len != 0)
-            try self.writeBeforeDeadline(
-                stream,
-                write_deadline,
+            try stream.writeAll(
                 write_buffer[0..write_len],
             );
-        try self.writeBeforeDeadline(stream, write_deadline, suffix);
+        try stream.writeAll(suffix);
     }
 
     fn sendTrackerFailure(self: *Server, stream: *transport.Stream, reason: []const u8) !void {
@@ -1440,28 +1469,14 @@ pub const Server = struct {
         content_type: []const u8,
         body: []const u8,
     ) !void {
-        const write_deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(self.config.network.write_timeout_seconds),
-        );
         var header_buffer: [512]u8 = undefined;
         const header = try std.fmt.bufPrint(
             &header_buffer,
             "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n{s}\r\n",
             .{ status, content_type, body.len, self.tracker_alt_svc.line(stream) },
         );
-        try self.writeBeforeDeadline(stream, write_deadline, header);
-        try self.writeBeforeDeadline(stream, write_deadline, body);
-    }
-
-    fn writeBeforeDeadline(
-        self: *Server,
-        stream: *transport.Stream,
-        deadline: std.Io.Timestamp,
-        bytes: []const u8,
-    ) !void {
-        if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline.nanoseconds)
-            return error.SendTimeout;
-        try stream.writeAll(self.io, bytes, deadline);
+        try stream.writeAll(header);
+        try stream.writeAll(body);
     }
 
     /// Resolves socket mode, I/O backend and batch size for this host.
@@ -1495,7 +1510,6 @@ pub const Server = struct {
             .constrained = features.embedded or memory_constrained,
             .uring_unavailable = uring_unavailable,
             .prefer_uring = udp_prefer_uring,
-            .prefer_reuseport = udp_prefer_reuseport,
         });
         if (self.config.udp.io_backend == .auto and plan.io_backend != .uring and
             udp_prefer_uring and is_linux and uring_unavailable != null)
@@ -1509,13 +1523,12 @@ pub const Server = struct {
         self: *Server,
         address: std.Io.net.IpAddress,
         ipv6_only: bool,
-        reuse_port: bool,
     ) !listener.UdpSocket {
         const budget: u64 = if (comptime @import("builtin").os.tag == .linux)
             listener.udp_bind_retry_milliseconds
         else
             0;
-        const bound = listener.bindUdpRetry(self.io, address, ipv6_only, reuse_port, budget) catch |err| {
+        const bound = listener.bindUdpRetry(self.io, address, ipv6_only, budget) catch |err| {
             return err;
         };
         if (bound.waited_milliseconds >= 5)
@@ -1526,41 +1539,37 @@ pub const Server = struct {
         return bound.socket;
     }
 
-    /// One shared socket, or one SO_REUSEPORT socket per worker. An `auto`
-    /// reuseport group that cannot be formed (sandbox) falls back to shared.
+    /// With `auto`, a group of SO_REUSEPORT sockets that cannot be formed
+    /// (sandbox) falls back to one socket.
     fn bindUdpSockets(
         self: *Server,
         address: std.Io.net.IpAddress,
         ipv6_only: bool,
     ) ![]listener.UdpSocket {
         const plan = &self.udp_plan;
-        const workers: usize = @max(self.config.udp.workers, 1);
         var sockets: std.ArrayList(listener.UdpSocket) = .empty;
         errdefer {
             for (sockets.items) |socket| socket.close(self.io);
             sockets.deinit(self.allocator);
         }
-        if (plan.socket_mode == .reuseport and listener.udp_reuse_port_supported) {
-            try sockets.ensureTotalCapacity(self.allocator, workers);
-            for (0..workers) |index| {
-                const bound = if (index == 0)
-                    self.bindFirstUdpSocket(address, ipv6_only, true)
-                else
-                    listener.bindUdpReusePort(self.io, address, ipv6_only);
-                const socket = bound catch |err| {
-                    if (self.config.udp.socket_mode == .reuseport or sockets.items.len == 0) return err;
-                    log.warn("The system refused a UDP socket for each worker ({s}). The workers share one instead; the tracker works normally.", .{@errorName(err)});
+        if (plan.sockets > 1 and listener.udp_reuse_port_supported) {
+            try sockets.ensureTotalCapacity(self.allocator, plan.sockets);
+            // The first has the port alone, so that no other tracker shares it.
+            sockets.appendAssumeCapacity(try self.bindFirstUdpSocket(address, ipv6_only));
+            for (1..plan.sockets) |_| {
+                const socket = listener.joinUdpPort(self.io, sockets.items[0], address, ipv6_only) catch |err| {
+                    if (self.config.udp.socket_mode == .reuseport) return err;
+                    log.warn("The system refused more than one UDP socket ({s}). The workers share one; the tracker works normally.", .{@errorName(err)});
                     for (sockets.items) |open_socket| open_socket.close(self.io);
                     sockets.clearRetainingCapacity();
-                    plan.socket_mode = .shared;
                     break;
                 };
                 sockets.appendAssumeCapacity(socket);
             }
         }
         if (sockets.items.len == 0) {
-            plan.socket_mode = .shared;
-            try sockets.append(self.allocator, try self.bindFirstUdpSocket(address, ipv6_only, false));
+            plan.sockets = 1;
+            try sockets.append(self.allocator, try self.bindFirstUdpSocket(address, ipv6_only));
         }
         for (sockets.items, 0..) |*socket, index| {
             try socket.setBufferSizes(
@@ -1583,10 +1592,12 @@ pub const Server = struct {
     fn udpTask(
         self: *Server,
         socket: listener.UdpSocket,
+        memory: *udp_io.WorkerMemory,
         worker_index: usize,
     ) std.Io.Cancelable!void {
         _ = self.background_started.fetchAdd(1, .release);
         udp_io.runWorker(self.allocator, self.io, socket, .{
+            .memory = memory,
             .backend = switch (self.udp_plan.io_backend) {
                 .uring => .uring,
                 .mmsg => .mmsg,
@@ -2053,23 +2064,22 @@ pub const Server = struct {
         const shards_per_second = std.math.divCeil(usize, shards, expiry_rotation_seconds) catch unreachable;
         var shard: usize = 0;
         var next = std.Io.Clock.awake.now(self.io).addDuration(second);
-        var tick: usize = 0;
-        while (true) : (tick +%= 1) {
+        while (true) {
             const started = std.Io.Clock.awake.now(self.io);
             if (started.nanoseconds < next.nanoseconds) {
                 try self.io.sleep(started.durationTo(next), .awake);
             } else next = started; // Behind: continue without a pause.
             next = next.addDuration(second);
-            if (tick % prune_interval_seconds == 0) {
-                const cutoff = nowSeconds(self.io) -| rate_limit_idle_seconds;
-                for ([_]?*RateLimiter{
-                    self.rate_limiter,
-                    self.handshake_rate_limiter,
-                    self.management_rate_limiter,
-                    self.management_principal_rate_limiter,
-                }) |limiter| {
-                    if (limiter) |value| _ = value.pruneNextShard(cutoff);
-                }
+            const cutoff = nowSeconds(self.io) -| rate_limit_idle_seconds;
+            for ([_]?*RateLimiter{
+                self.rate_limiter,
+                self.handshake_rate_limiter,
+                self.management_rate_limiter,
+                self.management_principal_rate_limiter,
+            }) |limiter| {
+                if (limiter) |value| for (0..std.math.divCeil(usize, value.shards().len, prune_rotation_seconds) catch unreachable) |_| {
+                    _ = value.pruneNextShard(cutoff);
+                };
             }
             for (0..shards_per_second) |_| {
                 while (true) {
@@ -2273,208 +2283,11 @@ pub const Server = struct {
         }
     }
 
-    fn adminTask(
-        self: *Server,
-        admin_server: *listener.TcpServer,
-    ) std.Io.Cancelable!void {
-        _ = self.background_started.fetchAdd(1, .release);
-        while (!self.stopping.load(.acquire)) {
-            const stream = (admin_server.acceptTimeout(self.io, 100) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => continue,
-            }) orelse continue;
-            stream.setReceiveTimeout(self.config.network.header_timeout_seconds) catch {
-                stream.close(self.io);
-                continue;
-            };
-            stream.setSendTimeout(self.config.network.write_timeout_seconds) catch {
-                stream.close(self.io);
-                continue;
-            };
-            self.handleAdmin(stream) catch {};
-        }
-    }
-
-    fn remoteManagementHandshakeTask(
-        self: *Server,
-        management_server: *listener.TcpServer,
-        worker_index: usize,
-    ) std.Io.Cancelable!void {
-        _ = self.background_started.fetchAdd(1, .release);
-        while (!self.stopping.load(.acquire)) {
-            if (self.management_handshake_queue.tryTake(self.io, worker_index)) |stream| {
-                if (self.establishManagementTls(stream) and
-                    !self.management_connection_queue.put(self.io, stream))
-                    self.destroyManagementConnection(stream);
-                continue;
-            }
-            self.management_accept_mutex.lockUncancelable(self.io);
-            if (self.stopping.load(.acquire)) {
-                self.management_accept_mutex.unlock(self.io);
-                return;
-            }
-            const accepted = management_server.acceptTimeout(
-                self.io,
-                100,
-            ) catch |err| {
-                self.management_accept_mutex.unlock(self.io);
-                if (self.stopping.load(.acquire)) return;
-                if (err == error.Canceled) return error.Canceled;
-                continue;
-            };
-            self.management_accept_mutex.unlock(self.io);
-            const plain = accepted orelse continue;
-            const source = address_boundary.fromSocket(plain.source_address);
-            if (self.management_rate_limiter) |limiter|
-                if (!limiter.allow(source, nowSeconds(self.io))) {
-                    plain.close(self.io);
-                    _ = self.metrics.rate_limited.fetchAdd(1, .monotonic);
-                    _ = self.metrics.management_source_rate_limited.fetchAdd(
-                        1,
-                        .monotonic,
-                    );
-                    continue;
-                };
-            const network = connections.networkOf(source);
-            const free = self.open_management_connections.enter(
-                network,
-                @max(8, self.config.management.max_connections / 4),
-            );
-            if (!free or !self.reserveManagementConnection()) {
-                if (free) self.open_management_connections.leave(network);
-                plain.close(self.io);
-                _ = self.metrics.connection_rejected.fetchAdd(1, .monotonic);
-                _ = self.metrics.management_connection_rejected.fetchAdd(
-                    1,
-                    .monotonic,
-                );
-                continue;
-            }
-            const stream = self.allocator.create(transport.Stream) catch {
-                self.open_management_connections.leave(network);
-                plain.close(self.io);
-                _ = self.active_management_connections.fetchSub(1, .monotonic);
-                _ = self.metrics.management_connection_rejected.fetchAdd(
-                    1,
-                    .monotonic,
-                );
-                continue;
-            };
-            stream.* = transport.Stream.initPlain(
-                self.io,
-                plain,
-                self.config.management.write_timeout_seconds,
-            );
-            stream.network = network;
-            stream.stop_at = &self.connections_end;
-            plain.setReceiveTimeout(self.config.management.header_timeout_seconds) catch {
-                self.destroyManagementConnection(stream);
-                continue;
-            };
-            plain.setSendTimeout(self.config.management.write_timeout_seconds) catch {
-                self.destroyManagementConnection(stream);
-                continue;
-            };
-            if (!self.management_handshake_queue.put(self.io, stream))
-                self.destroyManagementConnection(stream);
-        }
-    }
-
-    /// Destroys the connection when the handshake fails.
-    fn establishManagementTls(
-        self: *Server,
-        stream: *transport.Stream,
-    ) bool {
-        const tls_config = self.config.management.tls.?;
-        stream.limitReading(tls_config.handshake_timeout_seconds, &self.management_handshake_queue);
-        var retained = false;
-        defer if (!retained) self.destroyManagementConnection(stream);
-        {
-            _ = self.active_management_tls_handshakes.fetchAdd(
-                1,
-                .monotonic,
-            );
-            defer _ = self.active_management_tls_handshakes.fetchSub(
-                1,
-                .monotonic,
-            );
-            const tls_server = self.management_certificate.acquire(self.io) orelse return false;
-            defer tls_server.release();
-            stream.enableTls(tls_server) catch {
-                _ = self.metrics.management_tls_handshake_failures.fetchAdd(
-                    1,
-                    .monotonic,
-                );
-                return false;
-            };
-            _ = self.metrics.management_tls_handshakes.fetchAdd(
-                1,
-                .monotonic,
-            );
-        }
-        retained = true;
-        return true;
-    }
-
-    fn remoteManagementWorkerTask(
-        self: *Server,
-        worker_index: usize,
-    ) std.Io.Cancelable!void {
-        _ = self.background_started.fetchAdd(1, .release);
-        while (true) {
-            const stream = try self.management_connection_queue.take(self.io, worker_index) orelse return;
-            stream.limitReading(self.config.management.header_timeout_seconds, &self.management_connection_queue);
-            self.handleManagement(stream, .remote) catch {};
-            self.destroyManagementConnection(stream);
-        }
-    }
-
-    fn destroyManagementConnection(
-        self: *Server,
-        stream: *transport.Stream,
-    ) void {
-        stream.close(self.io);
-        self.open_management_connections.leave(stream.network);
-        self.allocator.destroy(stream);
-        _ = self.active_management_connections.fetchSub(1, .monotonic);
-    }
-
-    fn reserveManagementConnection(self: *Server) bool {
-        var active = self.active_management_connections.load(.monotonic);
-        while (active < self.config.management.max_connections) {
-            if (self.active_management_connections.cmpxchgWeak(
-                active,
-                active + 1,
-                .monotonic,
-                .monotonic,
-            )) |observed| {
-                active = observed;
-            } else return true;
-        }
-        return false;
-    }
-
-    fn handleAdmin(self: *Server, plain: listener.TcpStream) !void {
-        var stream = transport.Stream.initPlain(
-            self.io,
-            plain,
-            self.config.network.write_timeout_seconds,
-        );
-        defer stream.close(self.io);
-        stream.stop_at = &self.connections_end;
-        stream.limitReading(self.config.network.header_timeout_seconds, null);
-        return self.handleManagement(&stream, .local);
-    }
-
     /// Serves one management request in-process, without any listener.
     /// The request is a complete HTTP/1.1 message; the HTTP/1.1 response
-    /// is appended to `exchange.response`. Used by the embedding host API.
-    pub fn handleManagementExchange(
-        self: *Server,
-        exchange: *transport.Exchange,
-    ) !void {
-        var stream = transport.Stream.initExchange(self.io, exchange);
-        return self.handleManagement(&stream, .local);
+    /// is appended to `stream.response`. Used by the embedding host API.
+    pub fn handleManagementRequest(self: *Server, stream: *transport.Stream) !void {
+        return self.handleManagement(stream, .local);
     }
 
     fn handleManagement(
@@ -4010,7 +3823,7 @@ pub const Server = struct {
                     self.store.swarm_count.load(.monotonic),
                     sessions,
                     logical_counts_json,
-                    self.active_connections.load(.monotonic),
+                    self.tracker_connections.open.load(.monotonic),
                     if (self.accounting != null) "true" else "false",
                     if (self.accounting) |pipeline|
                         @tagName(pipeline.state())
@@ -4124,17 +3937,15 @@ pub const Server = struct {
                     self.store.seed_count.load(.monotonic),
                     sessions,
                 ),
-                .active_connections = self.active_connections.load(.monotonic),
-                .active_tls_handshakes = self.active_tls_handshakes.load(
-                    .monotonic,
-                ),
+                .active_connections = self.tracker_connections.open.load(.monotonic),
+                .active_tls_handshakes = self.tracker_connections.handshakes.load(.monotonic),
                 .active_full_scrapes = self.active_full_scrapes.load(.monotonic),
                 .max_swarms = self.config.tracker.max_swarms,
                 .max_peers = self.config.tracker.max_peers,
                 .max_sessions = self.config.tracker.max_sessions,
                 .max_connections = self.config.network.max_connections,
                 .max_tls_handshakes = if (self.config.tracker_tcp.tls) |tls_config|
-                    tls_config.max_concurrent_handshakes
+                    tls_config.handshakes(self.config.network.max_connections)
                 else
                     0,
                 .max_peers_per_swarm = self.config.tracker.max_peers_per_swarm,
@@ -4291,21 +4102,14 @@ pub const Server = struct {
                 else
                     0,
                 .management_remote_enabled = self.config.management.remote_enabled,
-                .management_active_connections = self.active_management_connections.load(.monotonic),
-                .management_active_tls_handshakes = self.active_management_tls_handshakes.load(.monotonic),
+                .management_active_connections = self.remote_connections.open.load(.monotonic),
+                .management_active_tls_handshakes = self.remote_connections.handshakes.load(.monotonic),
                 .management_max_connections = if (self.config.management.remote_enabled)
                     self.config.management.max_connections
                 else
                     0,
                 .management_max_tls_handshakes = if (self.config.management.remote_enabled)
-                    @min(
-                        @as(
-                            usize,
-                            self.config.management.workers,
-                        ),
-                        self.config.management.tls.?
-                            .max_concurrent_handshakes,
-                    )
+                    self.config.management.tls.?.handshakes(self.config.management.max_connections)
                 else
                     0,
                 .tracker_certificate_expires_at = if (self.tracker_certificate.lifetime(self.io)) |life| life.ends else null,
@@ -6241,9 +6045,6 @@ pub const Server = struct {
         content_type: []const u8,
         body: []const u8,
     ) !void {
-        const deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(self.config.network.write_timeout_seconds),
-        );
         var header_buffer: [768]u8 = undefined;
         const header = try std.fmt.bufPrint(
             &header_buffer,
@@ -6252,8 +6053,8 @@ pub const Server = struct {
                 "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n{s}\r\n",
             .{ status, content_type, body.len, self.management_alt_svc.line(stream) },
         );
-        try stream.writeAll(self.io, header, deadline);
-        try stream.writeAll(self.io, body, deadline);
+        try stream.writeAll(header);
+        try stream.writeAll(body);
     }
 };
 

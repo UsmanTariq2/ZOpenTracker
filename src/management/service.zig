@@ -8871,8 +8871,9 @@ test "reads never wait on the writer and mutations fail within their bound" {
     try std.testing.expectEqual(@as(i64, 1), user);
     var service = testService(store);
     service.write_timeout_milliseconds = 50;
-    // Long enough that a read queued behind the evaluator is unmistakable.
-    service.background_write_timeout_milliseconds = 3000;
+    // Longer than the rest of the test, however slow the machine: the evaluator
+    // waits until the writer is free.
+    service.background_write_timeout_milliseconds = 60_000;
 
     // Stands in for another process holding the single writer slot.
     var holder = try store.write();
@@ -8906,6 +8907,8 @@ test "reads never wait on the writer and mutations fail within their bound" {
     // All of that finished while the evaluator still waited for the writer.
     try std.testing.expect(!evaluator.done.load(.acquire));
 
+    // The evaluator may get the writer first and keep it for a moment.
+    service.write_timeout_milliseconds = 60_000;
     holder.deinit();
     held = false;
     var added = try service.addUser(principal, "busy-user", @splat(0x77), "bob", false, 203);

@@ -347,8 +347,7 @@ const tls_config =
     \\      "certificate_chain_file": "tls/tracker-chain.pem",
     \\      "private_key_file": "tls/tracker-key.pem",
     \\      "minimum_version": "tls1_2",
-    \\      "handshake_timeout_seconds": 5,
-    \\      "max_concurrent_handshakes": 512
+    \\      "handshake_timeout_seconds": 5
     \\    }
     \\  },
     \\  "private": {
@@ -443,6 +442,8 @@ test "initialization creates TLS-default database and rejects reuse" {
         config,
         "\"transport\": \"tls\"",
     ) != null);
+    // Left out, so that it follows the number of connections.
+    try std.testing.expect(std.mem.find(u8, config, "max_concurrent_handshakes") == null);
     const tls_path = try std.fs.path.join(
         std.testing.allocator,
         &.{ path, "tls" },

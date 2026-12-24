@@ -184,10 +184,11 @@ const Wave = struct {
     }
 };
 
-fn runFloor(floor: Version) !void {
+fn runFloor(floor: Version, use_poll: bool) !void {
     const h = try Harness.create(h_name(floor));
     defer h.destroy();
     errdefer h.dumpLogs();
+    h.use_poll = use_poll;
     const ports = try h.freePorts(2);
     const port = ports[0];
     const admin_port = ports[1];
@@ -317,11 +318,11 @@ fn h_name(floor: Version) []const u8 {
 }
 
 test "TLS listener with a TLS 1.2 floor" {
-    try runFloor(.tls1_2);
+    try runFloor(.tls1_2, true);
 }
 
 test "TLS listener with a TLS 1.3 floor" {
-    try runFloor(.tls1_3);
+    try runFloor(.tls1_3, false);
 }
 
 fn mismatchedPair(h: *Harness, m: *t.Managed) !void {
@@ -334,6 +335,48 @@ fn mismatchedPair(h: *Harness, m: *t.Managed) !void {
     m.set("tracker_tcp.transport", "tls");
     m.set("tracker_tcp.tls", .{ .certificate_chain_file = h.path("chain.pem"), .private_key_file = h.path("key.pem") });
     m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
+}
+
+test "a handshake that is far too long is ended at once" {
+    const h = try Harness.create("tls-long-hello");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var m = try t.Managed.init(h, "tls-long-hello-admin");
+    try mismatchedPair(h, &m);
+    m.set("network.shutdown_grace_seconds", 20);
+    m.set("rate_limits.enabled", false);
+    m.set("tracker_tcp.tls.handshake_timeout_seconds", 15);
+    const p = try m.start("tls-long-hello");
+
+    // A ClientHello of 131,000 bytes, as records of 15,000. The last one is missing.
+    const record = "\x16\x03\x01\x3a\x98";
+    var bytes: [8 * (record.len + 15_000)]u8 = @splat('a');
+    for (0..8) |i| bytes[i * (record.len + 15_000) ..][0..record.len].* = record.*;
+    bytes[record.len..][0..6].* = "\x01\x01\xff\xb8\x03\x03".*;
+
+    const before = if (comptime t.is_linux) try p.memoryKib() else {};
+    var streams: [200]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    defer for (streams[0..opened]) |stream| stream.close(h.io);
+    for (&streams) |*stream| {
+        stream.* = try h.tcpConnect(.ip6, m.tracker_port, 3000);
+        opened += 1;
+        // The tracker may have closed it before the last byte.
+        var writer = stream.writer(h.io, &.{});
+        writer.interface.writeAll(&bytes) catch {};
+    }
+    if (comptime t.is_linux) {
+        const after = try p.memoryKib();
+        try t.check(after.rss < before.rss + 16 * 1024, "long handshakes took {d} KiB", .{after.rss - before.rss});
+    }
+    const started = t.nowMs(h.io);
+    for (streams) |stream| {
+        var buffer: [256]u8 = undefined;
+        var reader = stream.reader(h.io, &buffer);
+        _ = reader.interface.discardRemaining() catch {};
+    }
+    try t.check(t.nowMs(h.io) - started < 8000, "long handshakes were not ended", .{});
+    try t.check(t.startsWith(try stdRequest(h, m.tracker_port), "HTTP/1.1 404 Not Found\r\n"), "no answer after long handshakes", .{});
 }
 
 test "a key of another certificate is refused at start" {

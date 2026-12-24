@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
         "tls12",
         "Compile TLS 1.2 server support into the Mbed TLS backend (default true; false makes Mbed TLS builds TLS 1.3 only)",
     ) orelse true;
+    poll = b.option(bool, "poll", "Wait for connections with poll on Linux too, as other systems do (for tests)") orelse false;
     const profile = b.option(
         Profile,
         "profile",
@@ -348,6 +349,28 @@ pub fn build(b: *std.Build) void {
         }),
     });
     allowSystemOpenSsl(test_driver, tls_backend);
+    // The same tracker with the way of waiting that other systems use.
+    const poll_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    addStorage(b, poll_mod, target, optimize);
+    addTls(b, poll_mod, target, optimize, tls_backend);
+    addTransport(b, poll_mod, http3, tls_backend, true);
+    addFeatures(b, poll_mod, false);
+    if (target.result.os.tag == .windows)
+        addWindowsSystemLibraries(poll_mod);
+    const poll_driver = b.addExecutable(.{
+        .name = "zopentracker-poll-driver",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/driver.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zopentracker", .module = poll_mod }},
+        }),
+    });
+    allowSystemOpenSsl(poll_driver, tls_backend);
     const install_driver = b.step("install-test-driver", "Install the offline integration fixture harness");
     install_driver.dependOn(&b.addInstallArtifact(test_driver, .{}).step);
     addIntegrationSteps(b, .{
@@ -356,6 +379,8 @@ pub fn build(b: *std.Build) void {
         .http3 = http3,
         .webui = webui and profile == .standalone,
         .driver = test_driver,
+        // Elsewhere the normal one uses poll already.
+        .poll_driver = if (target.result.os.tag == .linux) poll_driver else test_driver,
         .tracker = exe,
         .loadgen = loadgen,
         .storage_fault = storage_fault_helper,
@@ -518,6 +543,8 @@ fn addWindowsSystemLibraries(module: *std.Build.Module) void {
 
 const TlsBackend = enum { mbedtls, openssl };
 
+/// `-Dpoll`, read once in build() and applied by every addHttp3 call.
+var poll = false;
 /// `-Dtls12`, read once in build() and applied by every addMbedTls call.
 var mbedtls_tls12: bool = true;
 
@@ -804,9 +831,14 @@ fn hasQuicTls(b: *std.Build) bool {
 }
 
 fn addHttp3(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_backend: TlsBackend) void {
+    addTransport(b, module, enabled, tls_backend, poll);
+}
+
+fn addTransport(b: *std.Build, module: *std.Build.Module, enabled: bool, tls_backend: TlsBackend, use_poll: bool) void {
     const opts = b.addOptions();
     opts.addOption(bool, "http3", enabled);
     opts.addOption(bool, "tls_openssl", tls_backend == .openssl);
+    opts.addOption(bool, "poll", use_poll);
     module.addOptions("transport_options", opts);
     if (!enabled) return;
     const path = "vendor/nghttp3-1.20.0/lib";
@@ -1132,6 +1164,7 @@ const IntegrationInputs = struct {
     http3: bool,
     webui: bool,
     driver: *std.Build.Step.Compile,
+    poll_driver: *std.Build.Step.Compile,
     tracker: *std.Build.Step.Compile,
     loadgen: *std.Build.Step.Compile,
     storage_fault: *std.Build.Step.Compile,
@@ -1156,6 +1189,7 @@ fn addForeignFail(b: *std.Build, step: []const u8, target: std.Build.ResolvedTar
 fn addIntegrationSteps(b: *std.Build, in: IntegrationInputs) void {
     const options = b.addOptions();
     options.addOptionPath("driver", in.driver.getEmittedBin());
+    options.addOptionPath("poll_driver", in.poll_driver.getEmittedBin());
     options.addOptionPath("tracker", in.tracker.getEmittedBin());
     options.addOptionPath("loadgen", in.loadgen.getEmittedBin());
     options.addOptionPath("storage_fault", in.storage_fault.getEmittedBin());

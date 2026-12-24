@@ -124,11 +124,9 @@ pub const UdpWorkerCounters = struct {
     refused: RefusalCounters = .initFill(.init(0)),
 };
 
-/// Worker indexes wrap at this; sharing a slot stays correct (atomics).
-pub const udp_counter_slots = 128;
-
 pub const Metrics = struct {
-    udp_workers: [udp_counter_slots]UdpWorkerCounters = @splat(.{}),
+    /// One for each UDP worker, from the owner of this.
+    udp_workers: []UdpWorkerCounters = &.{},
     http_requests: std.atomic.Value(u64) = .init(0),
     http_announces: std.atomic.Value(u64) = .init(0),
     http_scrapes: std.atomic.Value(u64) = .init(0),
@@ -162,13 +160,14 @@ pub const Metrics = struct {
     http_announce_rate: std.atomic.Value(u64) = .init(0),
     udp_announce_rate: std.atomic.Value(u64) = .init(0),
 
+    /// The indexes of the UDP workers follow each other but need not start at 0.
     pub fn udpWorker(self: *Metrics, worker_index: usize) *UdpWorkerCounters {
-        return &self.udp_workers[worker_index % udp_counter_slots];
+        return &self.udp_workers[worker_index % self.udp_workers.len];
     }
 
     pub fn refusedTotal(self: *const Metrics, refusal: Refusal) u64 {
         var total = self.http_refused.getPtrConst(refusal).load(.monotonic);
-        for (&self.udp_workers) |*worker|
+        for (self.udp_workers) |*worker|
             total +%= worker.refused.getPtrConst(refusal).load(.monotonic);
         return total;
     }
@@ -182,7 +181,7 @@ pub const Metrics = struct {
             .errors => self.udp_errors.load(.monotonic),
             .rate_limited => self.rate_limited.load(.monotonic),
         };
-        for (&self.udp_workers) |*worker| total +%= @field(worker, @tagName(field)).load(.monotonic);
+        for (self.udp_workers) |*worker| total +%= @field(worker, @tagName(field)).load(.monotonic);
         return total;
     }
 
@@ -591,7 +590,8 @@ pub const Metrics = struct {
 };
 
 test "metrics schema has bounded labels and no attacker values" {
-    var metrics: Metrics = .{};
+    var udp_workers: [2]UdpWorkerCounters = @splat(.{});
+    var metrics: Metrics = .{ .udp_workers = &udp_workers };
     _ = metrics.http_requests.fetchAdd(11, .monotonic);
     _ = metrics.http_announces.fetchAdd(12, .monotonic);
     _ = metrics.http_scrapes.fetchAdd(13, .monotonic);

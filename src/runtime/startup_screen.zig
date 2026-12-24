@@ -52,13 +52,14 @@ pub fn show(io: std.Io, config: config_mod.Config, udp: config_mod.UdpPlan, http
     if (config.management.remote_enabled)
         log.field("Remote admin", "https://{s}:{d}{s}", .{ hostName(&host_buffer, config.management.bind), config.management.port, page });
     showToken(io, config.data.database_file);
-    log.field("Details", "{s}; {d} TCP and {d} UDP workers; UDP {s}, batch {d}, {s}{s}", .{
+    log.field("Details", "{s}; {d} TCP and {d} UDP workers; UDP {s}, batch {d}, {d} socket{s}{s}", .{
         if (network.mode == .dual_stack) "IPv4 and IPv6" else "IPv6 only",
         network.tcp_workers,
         config.udp.workers,
         @tagName(udp.io_backend),
         udp.batch_size,
-        if (udp.socket_mode == .reuseport) "a socket per worker" else "one socket",
+        udp.sockets,
+        if (udp.sockets == 1) "" else "s",
         if (http3) "; HTTP/3" else "",
     });
 }

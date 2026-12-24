@@ -84,6 +84,26 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 
 ### Changed
 
+- HTTP, HTTPS and both management listeners serve many slow connections with few
+  workers. Waiting for a request, a TLS handshake or a slow reader no longer
+  holds a worker, and `network.max_connections` means what it says: the limits
+  of 0.3.2 to 768 connections, 64 per network and a quarter of the workers are
+  gone. When all places are taken, networks with many connections make room for
+  others. See the [administrator guide](docs/administrator-guide.md#network).
+- Connections that wait may hold a quarter of the memory together, at most 1 GB. Then
+  the network that holds most has to give some back.
+- `max_concurrent_handshakes` is `max_connections`, at most 4,096, if it is not set. It
+  was 512. `init` wrote that number into the settings; remove the line to get the
+  new default.
+- Up to 1,024 TCP and 1,024 UDP workers, instead of 64 each. The automatic number
+  is still 8 on machines with up to 16 CPUs, and then grows by one for every
+  four CPUs. Above 8 UDP workers, Linux uses one socket for every four, so run
+  such a tracker under a user of its own. See
+  [large machines](docs/administrator-guide.md#large-machines).
+- The tracker needs less memory for each worker.
+- The tracker raises its own limit on open files as far as the system allows,
+  and warns if `network.max_connections` does not fit. The embedded library
+  leaves the limit of its program alone.
 - **Breaking:** the database has a new format, which older versions cannot read.
   Accounting writes far less to the drive and keeps up with many more announces.
 - **Breaking:** `GET /admin/v1/accounting/sessions` lists each client of a user on a
@@ -123,6 +143,9 @@ See [the guide](docs/administrator-guide.md#going-back-to-031-or-032).
 - A stop could lose the last private announces when another program, such as a
   backup tool, kept the database locked for more than about two seconds. The tracker
   now tries for most of `shutdown_grace_seconds`, and says how many were lost.
+- IPv4 clients that reach an IPv6 tracker through NAT64 or SIIT
+  (`64:ff9b::/96`, `64:ff9b:1::/48`) no longer share one rate limit. They count by
+  their IPv4 network.
 - A client that cancels a full scrape over HTTP/3 no longer keeps others from
   getting one.
 - An HTTP/3 request that is refused for its headers is dropped at once, not

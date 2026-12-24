@@ -46,6 +46,23 @@ pub const IpAddress = union(AddressFamily) {
         };
     }
 
+    /// The address to count a client by. Behind NAT64 or SIIT, IPv4 clients
+    /// arrive from 64:ff9b::/96 or a /96 of the local-use 64:ff9b:1::/48
+    /// (RFC 6052, RFC 8215), where all of them would be one IPv6 network.
+    /// Neither prefix is routed on the internet: only the tracker's own
+    /// network or provider can deliver from it, and answers go back to its
+    /// translator. So nobody else gets past a limit with such an address.
+    pub fn forLimits(self: IpAddress) IpAddress {
+        const bytes = switch (self) {
+            .v4 => return self,
+            .v6 => |bytes| bytes,
+        };
+        const well_known = std.mem.eql(u8, bytes[0..8], &.{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0 });
+        const local_use = std.mem.eql(u8, bytes[0..6], &.{ 0, 0x64, 0xff, 0x9b, 0, 1 });
+        if (!(well_known or local_use) or !std.mem.allEqual(u8, bytes[8..12], 0)) return self;
+        return .{ .v4 = bytes[12..16].* };
+    }
+
     pub fn scope(self: IpAddress) AddressScope {
         return switch (self) {
             .v4 => |address| blk: {

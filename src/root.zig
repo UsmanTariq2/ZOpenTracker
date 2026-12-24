@@ -58,7 +58,9 @@ test {
     _ = commands;
     _ = @import("runtime/database_upgrade.zig");
     _ = @import("core/maintenance.zig");
-    _ = @import("runtime/connection_queue.zig");
+    _ = @import("core/reader_lock.zig");
+    _ = @import("runtime/connections.zig");
+    _ = @import("runtime/poller.zig");
     _ = @import("runtime/http3.zig");
     _ = @import("core/tag_index.zig");
     _ = @import("core/expiry_test.zig");

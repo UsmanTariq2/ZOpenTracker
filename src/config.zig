@@ -60,9 +60,14 @@ pub const Tls = struct {
     private_key_file: []const u8,
     minimum_version: TlsMinimumVersion = .tls1_2,
     handshake_timeout_seconds: u32 = 5,
-    max_concurrent_handshakes: usize = 512,
+    /// Null follows the number of connections.
+    max_concurrent_handshakes: ?usize = null,
     /// Use renewed certificate files without a restart or a request.
     auto_reload: bool = true,
+
+    pub fn handshakes(self: Tls, connections: usize) usize {
+        return self.max_concurrent_handshakes orelse @min(4096, connections);
+    }
 };
 
 pub const TrackerTcp = struct {
@@ -101,8 +106,8 @@ pub const Private = struct {
 
 /// How UDP workers share the tracker port (docs/udp-architecture.md).
 pub const UdpSocketMode = enum {
-    /// The measured best: `shared` today (docs/udp-architecture.md,
-    /// `UdpHost.prefer_reuseport`).
+    /// One socket for up to 8 workers, and one for every 4 if there are more
+    /// (Linux; elsewhere always one).
     auto,
     /// One socket and receive queue for all workers (every platform).
     shared,
@@ -303,7 +308,7 @@ pub const Config = struct {
             return error.InvalidShardCount;
         if (self.network.tcp_backlog == 0 or
             self.network.tcp_backlog > 65_535 or
-            self.network.tcp_workers > 64 or
+            self.network.tcp_workers > max_workers or
             self.network.max_connections == 0 or
             self.network.header_timeout_seconds == 0 or
             self.network.write_timeout_seconds == 0 or
@@ -349,8 +354,8 @@ pub const Config = struct {
             if (tls.handshake_timeout_seconds == 0 or
                 tls.handshake_timeout_seconds >
                     self.network.shutdown_grace_seconds or
-                tls.max_concurrent_handshakes == 0 or
-                tls.max_concurrent_handshakes >
+                tls.handshakes(self.network.max_connections) == 0 or
+                tls.handshakes(self.network.max_connections) >
                     self.network.max_connections)
                 return error.InvalidTlsLimit;
         } else if (self.tracker_tcp.tls != null) {
@@ -362,7 +367,7 @@ pub const Config = struct {
             return error.PrivatePlaintextRequiresAcknowledgement;
         if (self.udp.connection_slice_seconds < 10 or self.udp.connection_slice_seconds > 600)
             return error.InvalidConnectionSlice;
-        if (self.udp.workers > 64)
+        if (self.udp.workers > max_workers)
             return error.InvalidUdpWorkers;
         const linux = @import("builtin").os.tag == .linux;
         if (self.udp.receive_batch_size > 16 or
@@ -434,10 +439,10 @@ pub const Config = struct {
                 return error.InvalidManagementTlsPath;
             if (management_tls.handshake_timeout_seconds == 0 or
                 management_tls.handshake_timeout_seconds > 30 or
-                management_tls.max_concurrent_handshakes == 0 or
-                management_tls.max_concurrent_handshakes >
+                management_tls.handshakes(self.management.max_connections) == 0 or
+                management_tls.handshakes(self.management.max_connections) >
                     self.management.max_connections or
-                management_tls.max_concurrent_handshakes <
+                management_tls.handshakes(self.management.max_connections) <
                     self.management.workers)
                 return error.InvalidManagementTlsLimit;
         } else if (self.management.tls != null) {
@@ -540,7 +545,7 @@ test "local network settings are optional, checked and off by default" {
 /// The UDP data path chosen at startup from the configuration, the platform
 /// and the host (docs/udp-architecture.md).
 pub const UdpPlan = struct {
-    socket_mode: UdpSocketMode,
+    sockets: usize,
     io_backend: UdpIoBackend,
     batch_size: u8,
 };
@@ -555,22 +560,18 @@ pub const UdpHost = struct {
     /// Whether `auto` prefers io_uring over recvmmsg/sendmmsg (from the A/B
     /// in docs/udp-architecture.md).
     prefer_uring: bool,
-    /// Whether `auto` prefers per-worker SO_REUSEPORT sockets over one
-    /// shared socket (from the same A/B).
-    prefer_reuseport: bool = true,
 };
 
-/// Resolves every `auto`. `reuseport` is still subject to a successful bind
-/// of the second socket at startup.
+/// Resolves every `auto`. Several sockets are still subject to a successful
+/// bind of the second one at startup.
 pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
     const workers: usize = @max(udp.workers, 1);
-    const socket_mode: UdpSocketMode = switch (udp.socket_mode) {
-        .auto => if (host.prefer_reuseport and host.linux and workers >= 2 and
-            workers <= host.usable_cpus)
-            .reuseport
-        else
-            .shared,
-        else => |mode| mode,
+    const sockets = switch (udp.socket_mode) {
+        // Workers on one socket wait for its locks, but share the work evenly.
+        // Measured in docs/udp-architecture.md.
+        .auto => if (host.linux and workers > 8) (workers + 3) / 4 else 1,
+        .shared => 1,
+        .reuseport => workers,
     };
     const io_backend: UdpIoBackend = switch (udp.io_backend) {
         .auto => if (!host.linux or host.constrained)
@@ -589,7 +590,7 @@ pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
         4
     else
         16;
-    return .{ .socket_mode = socket_mode, .io_backend = io_backend, .batch_size = batch_size };
+    return .{ .sockets = sockets, .io_backend = io_backend, .batch_size = batch_size };
 }
 
 test "the database size limit has bounds" {
@@ -603,32 +604,41 @@ test "the database size limit has bounds" {
 test "UDP plan: automatic choices per platform" {
     const server: UdpHost = .{ .linux = true, .usable_cpus = 16, .constrained = false, .uring_unavailable = null, .prefer_uring = true };
     var udp: Udp = .{ .workers = 8 };
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .reuseport, .io_backend = .uring, .batch_size = 16 }, planUdp(udp, server));
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .uring, .batch_size = 16 }, planUdp(udp, server));
     var blocked = server;
     blocked.uring_unavailable = "seccomp";
     try std.testing.expectEqual(UdpIoBackend.mmsg, planUdp(udp, blocked).io_backend);
-    // More workers than usable CPUs: a descheduled worker's queue would drop.
+    for ([_][2]u16{ .{ 1, 1 }, .{ 8, 1 }, .{ 9, 3 }, .{ 16, 4 }, .{ 132, 33 }, .{ 1024, 256 } }) |case| {
+        const many: Udp = .{ .workers = case[0] };
+        try std.testing.expectEqual(case[1], planUdp(many, server).sockets);
+        try std.testing.expectEqual(1, planUdp(.{ .workers = case[0], .socket_mode = .shared }, server).sockets);
+        try std.testing.expectEqual(case[0], planUdp(.{ .workers = case[0], .socket_mode = .reuseport }, server).sockets);
+    }
     var small = server;
     small.usable_cpus = 2;
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .uring, .batch_size = 4 }, planUdp(udp, small));
-    udp.workers = 1;
-    try std.testing.expectEqual(UdpSocketMode.shared, planUdp(udp, server).socket_mode);
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .uring, .batch_size = 4 }, planUdp(udp, small));
     const embedded: UdpHost = .{ .linux = true, .usable_cpus = 4, .constrained = true, .uring_unavailable = null, .prefer_uring = true };
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, embedded));
-    var measured = server;
-    measured.prefer_reuseport = false;
-    try std.testing.expectEqual(UdpSocketMode.shared, planUdp(udp, measured).socket_mode);
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, embedded));
     const windows: UdpHost = .{ .linux = false, .usable_cpus = 8, .constrained = false, .uring_unavailable = "Linux-only", .prefer_uring = true };
-    udp.workers = 8;
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, windows));
+    udp.workers = 64;
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .blocking, .batch_size = 1 }, planUdp(udp, windows));
     udp.io_backend = .mmsg;
     udp.receive_batch_size = 8;
-    try std.testing.expectEqual(UdpPlan{ .socket_mode = .shared, .io_backend = .mmsg, .batch_size = 8 }, planUdp(udp, windows));
+    try std.testing.expectEqual(UdpPlan{ .sockets = 1, .io_backend = .mmsg, .batch_size = 8 }, planUdp(udp, windows));
+}
+
+/// The most TCP workers, and the most UDP workers.
+pub const max_workers = 1024;
+
+/// TCP and UDP get this many workers each. On large machines that leaves CPUs to
+/// the kernel's network code.
+fn automaticWorkers(cpu_count: usize) u16 {
+    const more = (cpu_count -| 16) / 4;
+    return @intCast(@min(@max(cpu_count, 1), 8 + more, max_workers));
 }
 
 pub fn resolveUdpWorkers(configured: u16, cpu_count: usize) u16 {
-    if (configured != 0) return configured;
-    return @intCast(@min(@max(cpu_count, 1), 8));
+    return if (configured != 0) configured else automaticWorkers(cpu_count);
 }
 
 pub fn resolveTcpWorkers(
@@ -637,7 +647,7 @@ pub fn resolveTcpWorkers(
     max_connections: usize,
 ) u16 {
     if (configured != 0) return configured;
-    return @intCast(@min(@min(@max(cpu_count, 1), 8), max_connections));
+    return @intCast(@min(automaticWorkers(cpu_count), max_connections));
 }
 
 const log = @import("logging.zig");
@@ -738,19 +748,30 @@ fn relativeTo(
     return std.fs.path.join(allocator, &.{ directory, path });
 }
 
-test "UDP worker auto mode is bounded and explicit values are preserved" {
-    try std.testing.expectEqual(@as(u16, 1), resolveUdpWorkers(0, 0));
-    try std.testing.expectEqual(@as(u16, 4), resolveUdpWorkers(0, 4));
-    try std.testing.expectEqual(@as(u16, 8), resolveUdpWorkers(0, 64));
+test "automatic worker counts follow the CPUs and explicit ones are kept" {
+    for ([_][2]usize{
+        .{ 0, 1 },     .{ 4, 4 },          .{ 8, 8 },   .{ 16, 8 },   .{ 19, 8 },
+        .{ 20, 9 },    .{ 32, 12 },        .{ 64, 20 }, .{ 128, 36 }, .{ 256, 68 },
+        .{ 512, 132 }, .{ 100_000, 1024 },
+    }) |case| {
+        try std.testing.expectEqual(case[1], resolveUdpWorkers(0, case[0]));
+        try std.testing.expectEqual(case[1], resolveTcpWorkers(0, case[0], 50_000));
+    }
+    try std.testing.expectEqual(@as(u16, 3), resolveTcpWorkers(0, 64, 3));
+    try std.testing.expectEqual(@as(u16, 32), resolveTcpWorkers(32, 2, 64));
     try std.testing.expectEqual(@as(u16, 32), resolveUdpWorkers(32, 2));
 }
 
-test "TCP worker auto mode is bounded by CPUs, eight, and connection capacity" {
-    try std.testing.expectEqual(@as(u16, 1), resolveTcpWorkers(0, 0, 50_000));
-    try std.testing.expectEqual(@as(u16, 4), resolveTcpWorkers(0, 4, 50_000));
-    try std.testing.expectEqual(@as(u16, 8), resolveTcpWorkers(0, 64, 50_000));
-    try std.testing.expectEqual(@as(u16, 3), resolveTcpWorkers(0, 64, 3));
-    try std.testing.expectEqual(@as(u16, 32), resolveTcpWorkers(32, 2, 64));
+test "up to 1,024 workers of each kind are accepted" {
+    var config = plaintextTestConfig();
+    config.network.tcp_workers = 1024;
+    config.udp.workers = 1024;
+    try config.validate();
+    config.udp.workers = 1025;
+    try std.testing.expectError(error.InvalidUdpWorkers, config.validate());
+    config.udp.workers = 0;
+    config.network.tcp_workers = 1025;
+    try std.testing.expectError(error.InvalidNetworkLimit, config.validate());
 }
 
 test "configuration rejects ambiguous dual-stack bind and unknown fields" {
@@ -978,6 +999,12 @@ test "remote management is disabled by default and strictly TLS only" {
         .max_concurrent_handshakes = 16,
     };
     try config.validate();
+
+    // Without a number, handshakes may take every connection up to 4096.
+    config.management.tls.?.max_concurrent_handshakes = null;
+    try config.validate();
+    try std.testing.expectEqual(64, config.management.tls.?.handshakes(64));
+    try std.testing.expectEqual(4096, config.management.tls.?.handshakes(50_000));
 
     config.management.bind = "::1";
     try std.testing.expectError(

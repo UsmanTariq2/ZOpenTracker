@@ -104,6 +104,7 @@ pub fn serveWith(
         config.rate_limits.max_prefixes,
     );
     defer rate_limiter.deinit();
+    try rate_limiter.reserveShards(@as(usize, config.network.tcp_workers) + config.udp.workers);
     var connect_limiter = try zt.rate_limit.ConnectLimiter.init(
         io,
         allocator,
@@ -239,7 +240,11 @@ pub fn serveWith(
     if (hooks) |h| {
         zt.runtime_shutdown.reset();
         h.attach(h.context, &server);
-    } else try zt.runtime_shutdown.install();
+    } else {
+        try zt.runtime_shutdown.install();
+        // Each connection needs one. The process of a host is not ours to change.
+        std.process.raiseFileDescriptorLimit();
+    }
     defer if (hooks) |h| h.attach(h.context, null);
     defer server.connection_tokens.deinit();
     try server.run();

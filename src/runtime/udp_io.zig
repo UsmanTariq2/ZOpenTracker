@@ -65,7 +65,36 @@ pub const Sink = struct {
     }
 };
 
+/// What one worker receives into and answers from.
+pub const WorkerMemory = if (is_linux) struct {
+    batch: listener.LinuxBatch,
+    replies: listener.LinuxSendBatch,
+
+    /// For all workers at once, before they start: hundreds of threads that
+    /// allocate at the same time wait for each other for seconds.
+    pub fn alloc(allocator: std.mem.Allocator, workers: usize) ![]WorkerMemory {
+        // Safe builds fill what `Allocator.alloc` returns. This leaves the
+        // pages untouched, and so unused, until datagrams arrive.
+        const bytes = allocator.rawAlloc(workers * @sizeOf(WorkerMemory), .of(WorkerMemory), @returnAddress()) orelse return error.OutOfMemory;
+        const all: [*]WorkerMemory = @ptrCast(@alignCast(bytes));
+        return all[0..workers];
+    }
+
+    pub fn free(allocator: std.mem.Allocator, all: []WorkerMemory) void {
+        allocator.rawFree(@ptrCast(all), .of(WorkerMemory), @returnAddress());
+    }
+} else struct {
+    pub fn alloc(allocator: std.mem.Allocator, workers: usize) ![]WorkerMemory {
+        return allocator.alloc(WorkerMemory, workers);
+    }
+
+    pub fn free(allocator: std.mem.Allocator, all: []WorkerMemory) void {
+        allocator.free(all);
+    }
+};
+
 pub const WorkerOptions = struct {
+    memory: *WorkerMemory,
     backend: Backend,
     batch_size: u8,
     worker_index: usize,
@@ -73,7 +102,7 @@ pub const WorkerOptions = struct {
     uring_buffers: u16 = 256,
 };
 
-/// Runs one worker until `handler.stopping`. Allocates its batch or ring
+/// Runs one worker until `handler.stopping`. Allocates its ring
 /// memory from `allocator` (heap, not the thread stack).
 pub fn runWorker(
     allocator: std.mem.Allocator,
@@ -85,7 +114,7 @@ pub fn runWorker(
     switch (options.backend) {
         .blocking => runBlocking(io, socket, options.worker_index, handler),
         .mmsg => if (comptime is_linux) {
-            runMmsgOrBlocking(allocator, io, socket, options, handler);
+            runMmsgOrBlocking(io, socket, options, handler);
         } else runBlocking(io, socket, options.worker_index, handler),
         .uring => if (comptime is_linux) {
             runUring(allocator, io, socket, options, handler) catch |err| {
@@ -93,20 +122,19 @@ pub fn runWorker(
                     "UDP worker {d}: io_uring stopped ({s}); continuing with recvmmsg",
                     .{ options.worker_index, @errorName(err) },
                 );
-                runMmsgOrBlocking(allocator, io, socket, options, handler);
+                runMmsgOrBlocking(io, socket, options, handler);
             };
         } else runBlocking(io, socket, options.worker_index, handler),
     }
 }
 
 fn runMmsgOrBlocking(
-    allocator: std.mem.Allocator,
     io: std.Io,
     socket: listener.UdpSocket,
     options: WorkerOptions,
     handler: Handler,
 ) void {
-    runMmsg(allocator, io, socket, options, handler) catch |err| {
+    runMmsg(io, socket, options, handler) catch |err| {
         std.log.scoped(.udp).warn(
             "UDP worker {d}: recvmmsg stopped ({s}); continuing with one datagram per call",
             .{ options.worker_index, @errorName(err) },
@@ -132,17 +160,14 @@ fn runBlocking(io: std.Io, socket: listener.UdpSocket, worker_index: usize, hand
 }
 
 fn runMmsg(
-    allocator: std.mem.Allocator,
     io: std.Io,
     socket: listener.UdpSocket,
     options: WorkerOptions,
     handler: Handler,
 ) !void {
     if (comptime !is_linux) unreachable;
-    const batch = try allocator.create(listener.LinuxBatch);
-    defer allocator.destroy(batch);
-    const replies = try allocator.create(listener.LinuxSendBatch);
-    defer allocator.destroy(replies);
+    const batch = &options.memory.batch;
+    const replies = &options.memory.replies;
     batch.init(@max(options.batch_size, 2));
     replies.init();
     var sink: Sink = .{ .socket = socket, .target = .{ .mmsg = replies } };
@@ -419,8 +444,7 @@ fn runUring(
     for (worker.free_slots, 0..) |*slot, i| slot.* = @intCast(i);
     worker.free_len = send_slots;
     worker.socket = socket;
-    worker.direct = try allocator.create(listener.LinuxSendBatch);
-    defer allocator.destroy(worker.direct);
+    worker.direct = &options.memory.replies;
     worker.direct.init();
     worker.dropped_sends = 0;
     worker.receive_template = std.mem.zeroes(linux.msghdr);
@@ -505,7 +529,10 @@ const EchoTest = struct {
     fn exhausted(_: *anyopaque, _: usize) void {}
 
     fn run(self: *EchoTest, socket: listener.UdpSocket, backend: Backend) void {
+        const memory = WorkerMemory.alloc(std.testing.allocator, 1) catch unreachable;
+        defer WorkerMemory.free(std.testing.allocator, memory);
         runWorker(std.heap.page_allocator, self.io, socket, .{
+            .memory = &memory[0],
             .backend = backend,
             .batch_size = 16,
             .worker_index = 0,
@@ -530,7 +557,7 @@ test "every backend answers bursts and releases the port on shutdown" {
         // tracker restart does.
         for (0..20) |_| {
             var server = try listener.bindUdp(io, .{ .ip6 = .loopback(port) }, true);
-            port = try listener.boundPort(server);
+            port = try listener.boundPort(server.raw());
             try server.setReceiveTimeoutMilliseconds(100);
             var client = listener.bindUdp(io, .{ .ip6 = .loopback(0) }, true) catch |err| {
                 server.close(io);
