@@ -31,6 +31,9 @@ the sum.
 | **Per peer, whole process** | **326.7 bytes** |
 | Per peer, without the idle process | 308.6 bytes |
 
+Later runs of the same commit gave 320 to 333 bytes without the idle process, depending
+on the order of the fills ([comparison](2026-12-24-published-build.md#memory)).
+
 Resident memory did not change during the renewals below. Every peer had one
 address. Peers with more than one address, and swarms with one or two peers,
 need more memory per peer.
