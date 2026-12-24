@@ -253,10 +253,11 @@ pub fn serveWith(
 fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(err) {
     log.err("Cannot use the " ++ what ++ " {s}: {s}.", .{
         path,
-        if (@as(anyerror, err) == error.LockFileIsLink)
-            "its lock file, with -lck at the end, is a link, which root does not follow. Find out who made it, then delete the link"
-        else
-            @errorName(err),
+        switch (@as(anyerror, err)) {
+            error.LockFileIsLink => "its lock file, with -lck at the end, is a link, which root does not follow. Find out who made it, then delete the link",
+            error.StorageFailure => zt.control_store.mdbx.lastErrorText(),
+            else => @errorName(err),
+        },
     });
     return err;
 }

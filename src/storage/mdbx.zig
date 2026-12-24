@@ -51,9 +51,13 @@ pub fn lastWasAddressSpace() bool {
     };
 }
 
+/// Valid until the next call in this thread.
 pub fn lastErrorText() []const u8 {
-    return std.mem.span(c.mdbx_strerror(last_code));
+    const text = std.mem.span(c.mdbx_strerror(last_code));
+    return std.fmt.bufPrint(&text_buffer, "{s} (error {d})", .{ text, last_code }) catch text;
 }
+
+threadlocal var text_buffer: [256]u8 = undefined;
 
 fn val(bytes: []const u8) c.MDBX_val {
     return .{ .iov_base = @ptrCast(@constCast(bytes.ptr)), .iov_len = bytes.len };
@@ -158,7 +162,13 @@ pub const Env = struct {
     }
 
     fn checkOpen(rc: c_int) Error!void {
-        check(rc) catch |err| return if (isHeld(builtin.os.tag, rc)) error.Busy else err;
+        check(rc) catch |err| {
+            if (isHeld(builtin.os.tag, rc)) return error.Busy;
+            // A test shows only the name of the error, which says little here.
+            if (builtin.is_test and err == error.StorageFailure)
+                std.debug.print("mdbx_env_open: {s}\n", .{lastErrorText()});
+            return err;
+        };
     }
 
     /// Another process has the file open in a way that keeps this one out. On
