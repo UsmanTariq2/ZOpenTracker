@@ -592,9 +592,8 @@ test "clients refused for lack of memory are logged" {
     const p = try m.start("tls-memory");
     const mbedtls = t.contains(try m.api().get("metrics"), "tls_backend=\"mbedtls\"");
 
-    // Leaves the tracker 1 MiB of addresses to map.
-    const size = try addressSpace(h, p);
-    try limitAddresses(p, size + 1024 * 1024);
+    // Leaves the tracker 1 MiB.
+    try limitMemory(p, try writableMemory(h, p) + 1024 * 1024);
 
     const started = t.nowMs(h.io);
     var served: usize = 0;
@@ -625,6 +624,11 @@ test "clients refused for lack of memory are logged" {
 
 test "HTTPS works again after memory was short from the first client on" {
     if (comptime !t.is_linux) return error.SkipZigTest;
+    // It depends on chance how far the first uses get.
+    for (0..3) |_| try recoverFromShortage();
+}
+
+fn recoverFromShortage() !void {
     const h = try Harness.create("tls-recovery");
     defer h.destroy();
     errdefer h.dumpLogs();
@@ -638,35 +642,58 @@ test "HTTPS works again after memory was short from the first client on" {
     m.set("tracker_tcp.transport", "tls");
     m.set("tracker_tcp.tls", .{ .certificate_chain_file = h.path("chain.pem"), .private_key_file = h.path("key.pem") });
     m.set("admin", .{ .enabled = true, .bind = "::1", .port = m.admin_port });
-    const p = try m.start("tls-recovery");
+    // Makes glibc ask for memory in small steps, and for all threads together.
+    var environment = try h.environ.createMap(h.gpa);
+    try environment.put("GLIBC_TUNABLES", "glibc.malloc.arena_max=1:glibc.malloc.top_pad=4096");
+    try h.writeJsonValue(m.config_path, m.config);
+    const p = try h.spawn("tls-recovery", &.{ h.driver, "--config", m.config_path }, .{ .environ_map = &environment });
+    m.process = p;
+    try h.waitHealthy(p, m.api());
 
+    const size = try writableMemory(h, p);
+    try limitMemory(p, size);
+    // Handshakes that have only begun use up what is left.
+    var begun: [40]std.Io.net.Stream = undefined;
+    for (&begun) |*stream| {
+        stream.* = try h.tcpConnect(.ip6, m.tracker_port, 2000);
+        var writer = stream.writer(h.io, &.{});
+        writer.interface.writeAll("\x16") catch {};
+    }
     // Each step gets a little further before memory runs out, so that every
     // first use of something fails once.
-    const size = try addressSpace(h, p);
-    for (0..80) |step| {
-        try limitAddresses(p, size + step * 32 * 1024);
-        for (0..2) |_| _ = stdRequest(h, m.tracker_port) catch {};
-        try t.check(!p.exited(), "the tracker ended with {d} KiB left", .{step * 32});
+    var refused: usize = 0;
+    for (0..300) |step| {
+        try limitMemory(p, size + step * 4096);
+        const answer = stdRequest(h, m.tracker_port) catch "";
+        if (answer.len == 0) refused += 1;
+        try t.check(!p.exited(), "the tracker ended with {d} KiB left", .{step * 4});
     }
-    try limitAddresses(p, std.math.maxInt(u64));
+    for (begun) |stream| stream.close(h.io);
+    // Mbed TLS uses the memory of the tracker, which grows in larger steps.
+    const mbedtls = t.contains(try m.api().get("metrics"), "tls_backend=\"mbedtls\"");
+    try t.check(mbedtls or refused > 5, "only {d} clients were refused", .{refused});
+    try limitMemory(p, std.math.maxInt(u64));
     for (0..40) |_| {
         const answer = try stdRequest(h, m.tracker_port);
         try t.check(t.startsWith(answer, "HTTP/1.1 404"), "not served: {s}", .{answer});
     }
+    try t.apiShutdown(m.api(), p, 14_000);
 }
 
-fn limitAddresses(p: *t.Process, bytes: u64) !void {
+/// Limits what `writableMemory` counts. A limit on addresses would not do: libc
+/// reserves many of them for each thread long before it uses them.
+fn limitMemory(p: *t.Process, bytes: u64) !void {
     const limit: std.os.linux.rlimit = .{ .cur = bytes, .max = std.math.maxInt(u64) };
-    const result = std.os.linux.prlimit(p.os_id, .AS, &limit, null);
+    const result = std.os.linux.prlimit(p.os_id, .DATA, &limit, null);
     try t.check(std.os.linux.errno(result) == .SUCCESS, "no limit could be set", .{});
 }
 
-/// Bytes of addresses that `p` has mapped.
-fn addressSpace(h: *Harness, p: *t.Process) !u64 {
-    const file = try std.Io.Dir.cwd().openFile(h.io, h.fmt("/proc/{d}/statm", .{p.os_id}), .{});
+/// Bytes that `p` could write to without asking for more memory.
+fn writableMemory(h: *Harness, p: *t.Process) !u64 {
+    const file = try std.Io.Dir.cwd().openFile(h.io, h.fmt("/proc/{d}/status", .{p.os_id}), .{});
     defer file.close(h.io);
-    var buffer: [256]u8 = undefined;
-    const amount = try file.readStreaming(h.io, &.{&buffer});
-    var fields = std.mem.tokenizeScalar(u8, buffer[0..amount], ' ');
-    return try std.fmt.parseInt(u64, fields.next().?, 10) * std.heap.pageSize();
+    var buffer: [4096]u8 = undefined;
+    const status = buffer[0..try file.readStreaming(h.io, &.{&buffer})];
+    var fields = std.mem.tokenizeAny(u8, status[std.mem.find(u8, status, "VmData:").? + 7 ..], " \t");
+    return try std.fmt.parseInt(u64, fields.next().?, 10) * 1024;
 }
