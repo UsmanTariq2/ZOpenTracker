@@ -105,9 +105,9 @@ new connection gets the place of another one that waits:
 2. of the oldest one of the network with the most connections. A network is an
    IPv4 `/24` or an IPv6 `/48`. Loopback, private, link-local and unique local
    addresses and `100.64.0.0/10` count one by one. IPv4 clients behind NAT64
-   or SIIT (`64:ff9b::/96` and `64:ff9b:1::/48`) count by their IPv4 address,
-   here and in the rate limits. A translator with a prefix of its own is not
-   recognized: all its clients share a network.
+   or SIIT (`64:ff9b::/96` and `64:ff9b:1::/48`) count by their IPv4 `/24`
+   like others, here and in the rate limits. A translator with a prefix of its
+   own is not recognized: all its clients share a network.
 
 If no network has more than the one of the new connection, each keeps its
 place for three seconds, or one second for a TLS handshake. Until then the new
