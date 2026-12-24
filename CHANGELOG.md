@@ -12,6 +12,8 @@ release version.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 **The first start converts the database**, which takes seconds for small sites and
 minutes for very large ones. It needs free space, says how much and how long, and
 keeps the old file as `zopentracker.db.format1`. See
@@ -557,7 +559,8 @@ covers the rest.
 
 - Public BEP 41 UDP announces using the canonical `/announce` URLData.
 
-[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/UsmanTariq2/ZOpenTracker/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/UsmanTariq2/ZOpenTracker/releases/tag/v0.3.0
