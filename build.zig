@@ -576,6 +576,7 @@ fn addOpenSslTls(
         \\#include <openssl/encoder.h>
         \\#include <openssl/err.h>
         \\#include <openssl/evp.h>
+        \\#include <openssl/kdf.h>
         \\#include <openssl/opensslv.h>
         \\#include <openssl/pem.h>
         \\#include <openssl/quic.h>

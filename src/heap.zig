@@ -48,34 +48,40 @@ const state_free: u8 = 0xff;
 const poison: u8 = 0xaa;
 
 /// Slabs that were mapped alone, because there was no room for a chunk, and the
-/// state of their blocks. Shared by all heaps; only grows.
-const lone = struct {
+/// state of their blocks. Only grows.
+const Lone = struct {
     const max = 64;
-    var count: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0);
-    var slabs: [max]usize = undefined;
-    var states: [max][slab_len >> min_class]u8 = @splat(@splat(0));
+    count: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    mutex: std.Io.Mutex = .init,
+    slabs: [max]usize = @splat(0),
+    states: [max][slab_len >> min_class]u8 = @splat(@splat(0)),
 
     /// False if there is no room for another. Whoever gets a block of the slab
     /// also sees it here.
-    fn add(slab: usize) bool {
-        const index = count.load(.monotonic);
+    fn add(self: *Lone, slab: usize) bool {
+        self.mutex.lockUncancelable(waiting());
+        defer self.mutex.unlock(waiting());
+        const index = self.count.load(.monotonic);
         if (index == max) return false;
-        slabs[index] = slab;
-        count.store(index + 1, .release);
+        self.slabs[index] = slab;
+        self.count.store(index + 1, .release);
         return true;
     }
 
-    fn stateOf(block: usize) ?*u8 {
-        const known = count.load(.acquire);
+    fn stateOf(self: *Lone, block: usize) ?*u8 {
+        const known = self.count.load(.acquire);
         if (known == 0) {
             @branchHint(.likely);
             return null;
         }
         const slab = block & ~(slab_len - 1);
-        const index = std.mem.findScalar(usize, slabs[0..known], slab) orelse return null;
-        return &states[index][(block - slab) >> min_class];
+        const index = std.mem.findScalar(usize, self.slabs[0..known], slab) orelse return null;
+        return &self.states[index][(block - slab) >> min_class];
     }
 };
+
+/// Shared by all heaps, because a block does not tell which one it is from.
+var lone: Lone = .{};
 
 fn stateOf(block: usize) *u8 {
     if (lone.stateOf(block)) |state| return state;
@@ -271,9 +277,34 @@ const Heap = struct {
             if (len > heap.largest_map or heap.maps_left.load(.monotonic) == 0) return null;
             _ = heap.maps_left.fetchSub(1, .monotonic);
         }
+        if (builtin.os.tag == .windows and alignment.toByteUnits() > windows_granularity) return mapAlignedWindows(len, alignment);
         return PageAllocator.map(len, alignment);
     }
 };
+
+/// Windows aligns whatever it maps to this.
+const windows_granularity = 64 * 1024;
+
+/// `PageAllocator` uses placeholders for this, in ways that Microsoft does not
+/// document as valid. This finds a place that is large enough, frees it, and
+/// maps the aligned part. Another thread may take the place in between.
+fn mapAlignedWindows(len: usize, alignment: Alignment) ?[*]u8 {
+    const windows = std.os.windows;
+    const ntdll = windows.ntdll;
+    const process = windows.GetCurrentProcess();
+    for (0..100) |_| {
+        var base: ?*anyopaque = null;
+        var size: windows.SIZE_T = math.add(usize, len, alignment.toByteUnits() - windows_granularity) catch return null;
+        if (ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &size, .{ .RESERVE = true }, .{ .NOACCESS = true }) != .SUCCESS) return null;
+        const start = alignment.forward(@intFromPtr(base));
+        size = 0;
+        _ = ntdll.NtFreeVirtualMemory(process, @ptrCast(&base), &size, .{ .RELEASE = true });
+        base = @ptrFromInt(start);
+        size = len;
+        if (ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &size, .{ .RESERVE = true, .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS) return @ptrCast(base);
+    }
+    return null;
+}
 
 /// What is wrong with a block that comes back in `state`, if anything.
 fn fault(block: usize, class: usize, state: u8) ?[]const u8 {
@@ -631,6 +662,22 @@ test "a failed mapping is an error and leaves the heap usable" {
     for (blocks[0..count]) |block| a.free(block);
 }
 
+test "small blocks can take much more than the single slabs hold" {
+    var heap: Heap = .{ .slot_count = .init(2) };
+    const a: Allocator = .{ .ptr = &heap, .vtable = &vtable };
+    const single = lone.count.load(.monotonic);
+    // Four times as much, so chunks have to work.
+    const blocks = try std.testing.allocator.alloc(*[1024]u8, 4 * Lone.max * slab_len / 1024);
+    defer std.testing.allocator.free(blocks);
+    for (blocks, 0..) |*block, i| {
+        block.* = try a.create([1024]u8);
+        block.*.* = @splat(@truncate(i));
+    }
+    for (blocks, 0..) |block, i| try std.testing.expect(std.mem.allEqual(u8, block, @truncate(i)));
+    for (blocks) |block| a.destroy(block);
+    try std.testing.expectEqual(single, lone.count.load(.monotonic));
+}
+
 test "slabs are mapped alone when there is no room for a chunk" {
     var heap: Heap = .{ .slot_count = .init(2), .largest_map = slab_len, .maps_left = .init(3) };
     const a: Allocator = .{ .ptr = &heap, .vtable = &vtable };
@@ -652,6 +699,27 @@ test "slabs are mapped alone when there is no room for a chunk" {
     const more = try a.alloc(u8, 4096);
     a.free(more);
     for (blocks) |block| a.free(block);
+}
+
+test "several heaps can add slabs to the shared list at once" {
+    const Adder = struct {
+        fn run(list: *Lone, gate: *std.atomic.Value(bool), first: usize) void {
+            while (!gate.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..Lone.max / 4) |i| _ = list.add((first + i) * slab_len);
+        }
+    };
+    const list = try std.testing.allocator.create(Lone);
+    defer std.testing.allocator.destroy(list);
+    for (0..200) |_| {
+        list.* = .{};
+        var gate: std.atomic.Value(bool) = .init(false);
+        var threads: [4]std.Thread = undefined;
+        for (&threads, 0..) |*thread, i| thread.* = try .spawn(.{}, Adder.run, .{ list, &gate, 1 + i * Lone.max / 4 });
+        gate.store(true, .release);
+        for (threads) |thread| thread.join();
+        for (1..Lone.max + 1) |i| try std.testing.expect(list.stateOf(i * slab_len + 32) != null);
+        try std.testing.expect(!list.add((Lone.max + 1) * slab_len));
+    }
 }
 
 test "mistakes with a block are noticed" {

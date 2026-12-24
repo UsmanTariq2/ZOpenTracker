@@ -23,6 +23,12 @@ pub fn useOwnMemory() error{TooLate}!void {
     if (!c.zot_tls_use_memory(heap.allocator, heap.c.calloc, heap.c.free)) return error.TooLate;
 }
 
+/// For a thread that will use TLS, called while there is enough memory. OpenSSL
+/// crashes if a thread runs out of memory before it has done anything else.
+pub fn prepareThread() void {
+    if (comptime is_openssl) _ = c.prepareThread();
+}
+
 var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);
 
 pub const MinimumVersion = enum(c_int) {
@@ -35,6 +41,8 @@ pub const Error = error{
     SessionFailed,
     HandshakeFailed,
     OutOfMemory,
+    /// Something went wrong inside the library, and not because of the client.
+    LibraryFailed,
     ReadFailed,
     WriteFailed,
     /// Repeat the call when the connection can be read, or written.
@@ -186,8 +194,7 @@ pub const Session = struct {
         error_buffer: *[error_buffer_length]u8,
     ) Error!void {
         const result = c.zot_tls_handshake(self.handle, error_buffer, error_buffer.len);
-        if (result == c.zot_tls_no_memory) return error.OutOfMemory;
-        try checkWants(result);
+        try check(result);
         if (result != 0) return error.HandshakeFailed;
     }
 
@@ -203,7 +210,7 @@ pub const Session = struct {
             error_buffer,
             error_buffer.len,
         );
-        try checkWants(amount);
+        try check(amount);
         if (amount < 0) return error.ReadFailed;
         return @intCast(amount);
     }
@@ -222,12 +229,14 @@ pub const Session = struct {
             error_buffer,
             error_buffer.len,
         );
-        try checkWants(amount);
+        try check(amount);
         if (amount <= 0) return error.WriteFailed;
         return @intCast(amount);
     }
 
-    fn checkWants(result: isize) Error!void {
+    fn check(result: isize) Error!void {
+        if (result == c.zot_tls_no_memory) return error.OutOfMemory;
+        if (result == c.zot_tls_internal) return error.LibraryFailed;
         if (result == c.ZOT_TLS_WANT_READ) return error.WantRead;
         if (result == c.ZOT_TLS_WANT_WRITE) return error.WantWrite;
     }
