@@ -2532,19 +2532,7 @@ pub const Server = struct {
                 name: []const u8,
                 issue_http_passkey: bool = false,
             };
-            const parsed = std.json.parseFromSlice(
-                AddUserBody,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(AddUserBody, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2618,19 +2606,7 @@ pub const Server = struct {
                 /// One that the user already has, from another tracker.
                 passkey: ?[]const u8 = null,
             };
-            const parsed = std.json.parseFromSlice(
-                IssueBody,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(IssueBody, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2723,19 +2699,7 @@ pub const Server = struct {
                 channel: management_service.CredentialChannel,
                 grace_seconds: u64,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2796,19 +2760,7 @@ pub const Server = struct {
                 credential_id: u64,
                 expires_in_seconds: u64,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2865,19 +2817,7 @@ pub const Server = struct {
                     "idempotency_key_required",
                 );
             const Body = struct { credential_id: u64 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2930,19 +2870,7 @@ pub const Server = struct {
                 user: []const u8,
                 state: management_service.ManagedUserState,
             };
-            const parsed = std.json.parseFromSlice(
-                StateBody,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(StateBody, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -3019,19 +2947,7 @@ pub const Server = struct {
                 "/admin/v1/groups",
             )) group: {
                 const Body = struct { name: []const u8 };
-                const parsed = std.json.parseFromSlice(
-                    Body,
-                    self.allocator,
-                    request.body,
-                    .{
-                        .ignore_unknown_fields = false,
-                        .duplicate_field_behavior = .@"error",
-                    },
-                ) catch return self.sendManagementError(
-                    stream,
-                    "400 Bad Request",
-                    "invalid_json",
-                );
+                const parsed = try self.parseBody(Body, stream, request.body) orelse return;
                 defer parsed.deinit();
                 break :group service.addGroup(
                     principal,
@@ -3067,19 +2983,7 @@ pub const Server = struct {
                     group: []const u8,
                     action: management_service.MembershipAction,
                 };
-                const parsed = std.json.parseFromSlice(
-                    Body,
-                    self.allocator,
-                    request.body,
-                    .{
-                        .ignore_unknown_fields = false,
-                        .duplicate_field_behavior = .@"error",
-                    },
-                ) catch return self.sendManagementError(
-                    stream,
-                    "400 Bad Request",
-                    "invalid_json",
-                );
+                const parsed = try self.parseBody(Body, stream, request.body) orelse return;
                 defer parsed.deinit();
                 break :membership service.setUserGroup(
                     principal,
@@ -3143,19 +3047,7 @@ pub const Server = struct {
                     "idempotency_key_required",
                 );
             const Body = struct { name: []const u8 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var request_digest: [32]u8 = undefined;
             var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -4196,19 +4088,7 @@ pub const Server = struct {
                 reason: []const u8,
                 expires_in_seconds: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             break :add_ban service.addBan(
                 principal,
@@ -4229,19 +4109,7 @@ pub const Server = struct {
             "/admin/v1/ban-remove",
         )) remove_ban: {
             const Body = struct { ban_id: u64 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             break :remove_ban service.removeBan(
                 principal,
@@ -4265,19 +4133,7 @@ pub const Server = struct {
                 reason: []const u8,
                 expires_in_seconds: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             break :add_rule service.addClientRule(
                 principal,
@@ -4295,19 +4151,7 @@ pub const Server = struct {
             );
         } else remove_rule: {
             const Body = struct { rule_id: u64 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             break :remove_rule service.removeClientRule(
                 principal,
@@ -4337,16 +4181,8 @@ pub const Server = struct {
                 "428 Precondition Required",
                 "idempotency_key_required",
             );
-        if (!std.mem.eql(
-            u8,
-            std.mem.trim(u8, request.body, " \t\r\n"),
-            "{}",
-        ))
-            return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+        if (!std.mem.eql(u8, std.mem.trim(u8, request.body, " \t\r\n"), "{}"))
+            return self.refuseBody(stream, request.body, &.{}, error.UnknownField, request.body.len);
         const action: management_service.ServiceAction =
             if (std.mem.eql(
                 u8,
@@ -4431,19 +4267,7 @@ pub const Server = struct {
                 size_bytes: u64,
                 access: management_service.TorrentAccess,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.addTorrent(
                 principal,
@@ -4462,19 +4286,7 @@ pub const Server = struct {
                 info_hash: []const u8,
                 access: management_service.TorrentAccess,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.setTorrentAccess(
                 principal,
@@ -4489,19 +4301,7 @@ pub const Server = struct {
         }
         if (std.mem.eql(u8, request.path, "/admin/v1/torrent-remove")) {
             const Body = struct { identifier: []const u8 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.removeTorrent(
                 principal,
@@ -4519,19 +4319,7 @@ pub const Server = struct {
                 group: []const u8,
                 action: management_service.MembershipAction,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.setTorrentGroup(
                 principal,
@@ -4558,19 +4346,7 @@ pub const Server = struct {
                 deadline_seconds: u64,
                 allowed_active_violations: u32,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.setTorrentSeedPolicy(
                 principal,
@@ -4593,19 +4369,7 @@ pub const Server = struct {
             upload_bp: u32,
             download_bp: u32,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setTorrentMultipliers(
             principal,
@@ -4647,19 +4411,7 @@ pub const Server = struct {
             download_charge_delta: i64 = 0,
             reason: []const u8,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.adjustUserAccounting(
             principal,
@@ -4735,19 +4487,7 @@ pub const Server = struct {
             restriction_seconds: ?u64 = null,
             seed_only_recovery: bool = true,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setRatioPolicy(
             principal,
@@ -4822,19 +4562,7 @@ pub const Server = struct {
             request_burst: ?u32 = null,
             minimum_announce_interval_seconds: ?u32 = null,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = switch (parsed.value.action) {
             .clear => service.clearPrincipalLimits(
@@ -4963,19 +4691,7 @@ pub const Server = struct {
             maximum_sources_per_credential: u32,
             retention_seconds: u32,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setAnomalyPolicy(
             principal,
@@ -5033,19 +4749,7 @@ pub const Server = struct {
         request_hasher.update(request.body);
         request_hasher.final(&request_digest);
         const Body = management_service.HeuristicResponsePolicy;
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setHeuristicPolicy(
             principal,
@@ -5100,19 +4804,7 @@ pub const Server = struct {
             points: u32,
             contribution_cap: u32,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setAnomalyKindPolicy(
             principal,
@@ -5174,19 +4866,7 @@ pub const Server = struct {
             action: management_service.AnomalyAction,
             reason: []const u8,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.transitionAnomaly(
             principal,
@@ -5253,19 +4933,7 @@ pub const Server = struct {
             id: i64,
             reason: []const u8,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.restoreHeldCredit(
             principal,
@@ -5333,19 +5001,7 @@ pub const Server = struct {
             action: management_service.ObligationAction,
             reason: []const u8,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.mutateObligation(
             principal,
@@ -5411,19 +5067,7 @@ pub const Server = struct {
             upload_credit_bytes: ?i64 = null,
             reason: []const u8,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = switch (parsed.value.action) {
             .grant => if (parsed.value.micropoints <= 0 or
@@ -5535,19 +5179,7 @@ pub const Server = struct {
             automatic_redemption_micropoints: ?i64 = null,
             automatic_upload_credit_bytes: ?i64 = null,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setBonusPolicy(
             principal,
@@ -5608,19 +5240,7 @@ pub const Server = struct {
                 name: []const u8,
                 expires_in_seconds: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.addAdmin(
                 principal,
@@ -5643,19 +5263,7 @@ pub const Server = struct {
                 label: ?[]const u8 = null,
                 expires_in_seconds: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.issueAdminToken(
                 principal,
@@ -5675,19 +5283,7 @@ pub const Server = struct {
             "/admin/v1/admin-token-revoke",
         )) {
             const Body = struct { token_id: u64 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.revokeAdminToken(
                 principal,
@@ -5705,19 +5301,7 @@ pub const Server = struct {
             "/admin/v1/admin-token-rotate",
         )) {
             const Body = struct { token_id: u64 };
-            const parsed = std.json.parseFromSlice(
-                Body,
-                self.allocator,
-                request.body,
-                .{
-                    .ignore_unknown_fields = false,
-                    .duplicate_field_behavior = .@"error",
-                },
-            ) catch return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+            const parsed = try self.parseBody(Body, stream, request.body) orelse return;
             defer parsed.deinit();
             var response = service.rotateAdminToken(
                 principal,
@@ -5733,19 +5317,7 @@ pub const Server = struct {
             name: []const u8,
             state: management_service.ManagedAdminState,
         };
-        const parsed = std.json.parseFromSlice(
-            Body,
-            self.allocator,
-            request.body,
-            .{
-                .ignore_unknown_fields = false,
-                .duplicate_field_behavior = .@"error",
-            },
-        ) catch return self.sendManagementError(
-            stream,
-            "400 Bad Request",
-            "invalid_json",
-        );
+        const parsed = try self.parseBody(Body, stream, request.body) orelse return;
         defer parsed.deinit();
         var response = service.setAdminState(
             principal,
@@ -5778,12 +5350,8 @@ pub const Server = struct {
                 "428 Precondition Required",
                 "idempotency_key_required",
             );
-        if (!std.mem.eql(u8, request.body, "{}"))
-            return self.sendManagementError(
-                stream,
-                "400 Bad Request",
-                "invalid_json",
-            );
+        if (!std.mem.eql(u8, std.mem.trim(u8, request.body, " \t\r\n"), "{}"))
+            return self.refuseBody(stream, request.body, &.{}, error.UnknownField, request.body.len);
         var request_digest: [32]u8 = undefined;
         var request_hasher = std.crypto.hash.sha2.Sha256.init(.{});
         request_hasher.update("POST\x00");
@@ -6049,6 +5617,28 @@ pub const Server = struct {
             .{code},
         );
         return self.sendHttp(stream, status, "application/json", body);
+    }
+
+    /// The body of a request. Answers the request and returns null if it does not fit.
+    fn parseBody(self: *Server, comptime Body: type, stream: *transport.Stream, body: []const u8) !?std.json.Parsed(Body) {
+        var scanner: std.json.Scanner = .initCompleteInput(self.allocator, body);
+        defer scanner.deinit();
+        return std.json.parseFromTokenSource(Body, self.allocator, &scanner, .{
+            .ignore_unknown_fields = false,
+            .duplicate_field_behavior = .@"error",
+        }) catch |err| {
+            try self.refuseBody(stream, body, comptime management_protocol.requiredFields(Body), err, scanner.cursor);
+            return null;
+        };
+    }
+
+    // Not a part of the function above, which exists once for each body.
+    noinline fn refuseBody(self: *Server, stream: *transport.Stream, body: []const u8, required: []const []const u8, err: anyerror, offset: usize) !void {
+        const problem = management_protocol.bodyProblem(self.allocator, body, required, err, offset);
+        const field = problem.field orelse return self.sendManagementError(stream, "400 Bad Request", problem.code);
+        var buffer: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{{\"ok\":false,\"error\":{{\"code\":\"{s}\",\"field\":\"{s}\"}}}}", .{ problem.code, field });
+        try self.sendHttp(stream, "400 Bad Request", "application/json", text);
     }
 
     fn publishControlState(self: *Server) !void {

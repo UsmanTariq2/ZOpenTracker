@@ -64,8 +64,7 @@ Check these points before you update:
 - **Long absence:** a client that was away while the tracker ran for more than 30 days
   starts from its new counters. Its record is kept as long as it has an open or missed
   obligation.
-- **Points** that are given automatically make one entry per user and day in the bonus
-  history.
+- **Points** that are given automatically make one record per user and day.
 - **HTTP/3:** a request with more than 16 KiB of headers ends without an answer instead
   of a `413`. Its connection stays open.
 
@@ -84,6 +83,9 @@ For programs that use the API:
 - **Breaking:** `GET /admin/v1/accounting/sessions` lists each client of a user on a
   torrent once, also if it announces with several keys. `announce_keys` says how many
   of them are known, at most nine. `anomaly_score` is gone.
+- **Breaking:** `invalid_json` now only means that the body is not JSON. A field that is
+  missing, unknown, there twice or of the wrong type has an error code of its own, and
+  `field` says which one it is. See [the list](docs/web-api.md#writing-through-the-same-api).
 - `GET /admin/v1/accounting/reconcile` no longer refuses announces while it runs, so it
   never answers `409` or `503` because of them. It compares the totals of each user
   with the sum of their torrents. An error that is in both cannot be found.
@@ -129,6 +131,9 @@ For programs that use the API:
 
 ### Changed
 
+- The console shows dates and times with their time zone, ratios as numbers, points
+  instead of micropoints, and "No limit" instead of 4294967295. Hold the pointer over a
+  value to see the exact one. Groups of settings are tables, not JSON.
 - Private accounting keeps up with many more announces and writes far less to the
   drive. See [the measurements](docs/storage.md#measurements).
 - HTTP, HTTPS and both management listeners serve many slow connections with few

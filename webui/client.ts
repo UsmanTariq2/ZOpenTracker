@@ -81,9 +81,9 @@ export function session(token: string, expired: () => void, send: typeof fetch =
     const text = await response.text();
     active.throwIfAborted();
     if (!response.ok) {
-      let code: unknown;
-      try { code = object(parse(text).error).code; } catch { /* use the HTTP status */ }
-      throw new Error(typeof code === "string" ? pretty(code) : "Request failed (" + response.status + ")");
+      let code: unknown, field: unknown;
+      try { ({code, field} = object(parse(text).error)); } catch { /* use the HTTP status */ }
+      throw new Error(typeof code === "string" ? pretty(code) + (field ? ": " + field : "") : "Request failed (" + response.status + ")");
     }
     return text;
   }

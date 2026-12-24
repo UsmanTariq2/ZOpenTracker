@@ -179,6 +179,98 @@ pub fn bearerToken(header: ?[]const u8) ?[]const u8 {
     return token;
 }
 
+/// Why a body does not fit, for the answer.
+pub const BodyProblem = struct { code: []const u8, field: ?[]const u8 = null };
+
+/// The fields of `Body` that have no default.
+pub fn requiredFields(comptime Body: type) []const []const u8 {
+    comptime var names: []const []const u8 = &.{};
+    const info = @typeInfo(Body).@"struct";
+    inline for (info.field_names, info.field_attrs) |name, attributes| {
+        if (attributes.default_value_ptr == null) names = names ++ .{name};
+    }
+    return names;
+}
+
+/// Explains `err`, with which reading `body` ended after `offset` bytes. All of
+/// it must be JSON before a single field is to blame.
+pub fn bodyProblem(allocator: std.mem.Allocator, body: []const u8, required: []const []const u8, err: anyerror, offset: usize) BodyProblem {
+    const invalid: BodyProblem = .{ .code = "invalid_json" };
+    var scanner: std.json.Scanner = .initCompleteInput(allocator, body);
+    defer scanner.deinit();
+    if ((scanner.next() catch return invalid) != .object_begin) {
+        while ((scanner.next() catch return invalid) != .end_of_document) {}
+        return .{ .code = "object_required" };
+    }
+    var field: ?[]const u8 = null;
+    var seen: u64 = 0;
+    while (true) {
+        const token = scanner.next() catch return invalid;
+        if (token == .end_of_document) break;
+        if (scanner.stackHeight() != 1 or !scanner.string_is_object_key) continue;
+        // Names with escapes come in parts, and none of ours has any.
+        const name = if (token == .string) token.string else "";
+        for (required, 0..) |wanted, i| if (std.mem.eql(u8, name, wanted)) {
+            seen |= @as(u64, 1) << @intCast(i);
+        };
+        if (scanner.cursor <= offset) field = name;
+    }
+    if (err == error.MissingField) for (required, 0..) |name, i| {
+        if (seen >> @intCast(i) & 1 == 0) return .{ .code = "missing_field", .field = name };
+    };
+    // Only what looks like a name goes back, never a passkey in the wrong place.
+    if (field) |name| {
+        if (name.len == 0 or name.len > 40) field = null;
+        for (name) |byte| if (byte != '_' and !std.ascii.isAlphabetic(byte)) {
+            field = null;
+        };
+    }
+    return .{ .field = field, .code = switch (err) {
+        error.UnknownField => "unknown_field",
+        error.DuplicateField => "duplicate_field",
+        else => "invalid_field",
+    } };
+}
+
+test "a body that does not fit is explained by the name of the field" {
+    const Body = struct { name: []const u8, count: u32, kind: enum { a, b } = .a, more: ?struct { x: u8 } = null };
+    const key = "0123456789abcdef0123456789abcdef";
+    const Case = struct { []const u8, []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ "{\"nam\":\"x\",\"count\":1}", "unknown_field", "nam" },
+        .{ "{\"name\":\"x\"}", "missing_field", "count" },
+        .{ "{}", "missing_field", "name" },
+        .{ "{\"more\":{\"x\":1},\"count\":1}", "missing_field", "name" },
+        .{ "{\"name\":\"x\",\"name\":\"y\",\"count\":1}", "duplicate_field", "name" },
+        .{ "{\"name\":\"x\",\"count\":\"many\",\"kind\":\"b\"}", "invalid_field", "count" },
+        .{ "{\"name\":null,\"count\":1}", "invalid_field", "name" },
+        .{ "{\"name\":\"x\",\"count\":4294967296}", "invalid_field", "count" },
+        .{ "{\"kind\":\"c\", \"name\":\"x\",\"count\":1}", "invalid_field", "kind" },
+        // Not repeated.
+        .{ "{\"" ++ key ++ "\":\"name\",\"count\":1}", "unknown_field", null },
+        .{ "{\"na\\u006de\":\"x\",\"cou\\\"nt\":1}", "unknown_field", null },
+        .{ "[1]", "object_required", null },
+        .{ "\"" ++ key ++ "\"", "object_required", null },
+        .{ "", "invalid_json", null },
+        .{ "{\"nam\":\"x\"", "invalid_json", null },
+        .{ "{\"nam\":\"x\",}", "invalid_json", null },
+        .{ "{\"name\":\"x\",\"count\":1} x", "invalid_json", null },
+    }) |case| {
+        var scanner: std.json.Scanner = .initCompleteInput(std.testing.allocator, case[0]);
+        defer scanner.deinit();
+        const parsed = std.json.parseFromTokenSource(Body, std.testing.allocator, &scanner, .{ .duplicate_field_behavior = .@"error" });
+        if (parsed) |value| {
+            value.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            const problem = bodyProblem(std.testing.allocator, case[0], comptime requiredFields(Body), err, scanner.cursor);
+            errdefer std.debug.print("{s}: {t}\n", .{ case[0], err });
+            try std.testing.expectEqualStrings(case[1], problem.code);
+            try std.testing.expectEqualDeep(case[2], problem.field);
+        }
+    }
+}
+
 test "bounded request parser accepts canonical JSON and bearer headers" {
     const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

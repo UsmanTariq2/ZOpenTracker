@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import type { Result, Session } from "./client.ts";
 import { commands, detailLinks, message, operation, resources, type Command, type Route } from "./schema.ts";
 import { Editor } from "./editor.tsx";
-import { fields, Inspector, Overview, Table, type Selection } from "./views.tsx";
+import { Fields, Inspector, Overview, Table, type Selection } from "./views.tsx";
 
 export function Resource({route, client}: {route: Route; client: Session}) {
   const [stack, setStack] = useState([""]);
@@ -32,7 +32,7 @@ export function Resource({route, client}: {route: Route; client: Session}) {
       data.kind === "text" ? <div class="panel"><pre>{data.text}</pre></div> :
       data.kind === "overview" ? <Overview data={data.data}/> :
       data.kind === "page" ? <Table rows={data.rows} links={detailLinks(route)} select={inspect}/> :
-      <Table rows={fields(data.data)}/>}
+      <Fields data={data.data}/>}
     </div>
     {(stack.length > 1 || next) && <div class="row" id="pages">
       <button disabled={stack.length === 1} onClick={() => setStack(stack.slice(0,-1))}>Previous</button>
