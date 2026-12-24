@@ -37,9 +37,12 @@ contains:
 | `zopentracker.json` | Static runtime configuration (format version 2) | Required |
 | `zopentracker.db` | Durable control and accounting state | Required |
 | `zopentracker.db.p00` to `.p63` | Accounts of a [split database](#split-a-very-large-database) | Required, all of them |
-| `accounting-history.key` | Stable protected accounting-history identity | Required |
+| `accounting-history.key` | Secret key for the fingerprints of clients and addresses in the accounts. Without it, they are all new to the tracker | Required and secret |
 | `tls/tracker-chain.pem` | Tracker certificate chain | Required or reproducible |
 | `tls/tracker-key.pem` | Tracker private key | Required and secret |
+| The file named by `udp.connection_secret_file`, if set | Secret for UDP connection IDs | Optional, secret |
+| `initial-admin.token`, `reset-admin.token` | An administrator token to save elsewhere | None. Delete it once you have the token |
+| `zopentracker.db-lck` and others ending in `-lck` | Locks, without data | None. Created again |
 
 If remote management uses different certificate paths, include those files as
 well.
