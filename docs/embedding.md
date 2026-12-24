@@ -89,6 +89,10 @@ Contract:
   it while `run` is active; it returns `error.ServiceNotRunning` otherwise.
   Requests and routes are those of the [management API](web-api.md).
   Responses are owned by the supplied allocator and are zeroed on `deinit`.
+- Without settings of its own, UDP is made for small machines here: one packet per
+  system call, and at most 5,000 replies to connects per second. A busy tracker
+  needs [`udp.io_backend`](administrator-guide.md#udp) and
+  `udp.connect_replies_per_second`.
 - Shutdown is process-wide: run at most one service per process.
 
 ### C hosts

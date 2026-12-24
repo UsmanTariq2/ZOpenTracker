@@ -257,7 +257,7 @@ Private operation requires accounting. Private plaintext needs both
 | `io_backend` | `"auto"` | `"auto"`, `"uring"`, `"mmsg"` (Linux) or `"blocking"` |
 | `receive_batch_size` | `0` | Datagrams per `recvmmsg`/`sendmmsg`; `0` is automatic, 1–16 (above 1 Linux only) |
 | `connect_limit_per_prefix` | `0` | Connects per second per /24 or /64; `0` uses `rate_limits.burst` |
-| `connect_replies_per_second` | `0` | Global connect-reply ceiling; `0` is 100,000 |
+| `connect_replies_per_second` | `0` | Connect replies per second for all clients together; `0` is 100,000, or 5,000 in the embedded library |
 | `receive_buffer_bytes` | `4194304` | Requested kernel receive buffer |
 | `send_buffer_bytes` | `4194304` | Requested kernel send buffer |
 
