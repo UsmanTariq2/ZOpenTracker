@@ -162,6 +162,8 @@ pub fn serveWith(
                 .{@divFloor(end - wall_now, 3600)},
             );
     }
+    if (config.accounting.enabled and try missesKey(io, config.accounting.history_key_file, &control_store, &partitions))
+        log.warn("The accounting key {s} is missing, so the tracker makes a new one. The accounts were kept with the old key: every client in them now counts as a new one. If you have a backup of the key, stop the tracker and put it back.", .{config.accounting.history_key_file});
     var accounting_pipeline: ?zt.accounting_pipeline.Pipeline =
         if (config.accounting.enabled)
             try zt.accounting_pipeline.Pipeline.init(
@@ -251,6 +253,27 @@ pub fn serveWith(
     defer if (hooks) |h| h.attach(h.context, null);
     defer server.connection_tokens.deinit();
     try server.run();
+}
+
+/// The key is not there, but clients that it stands for are.
+fn missesKey(
+    io: std.Io,
+    path: []const u8,
+    store: *zt.control_store.ControlStore,
+    partitions: *zt.control_store.partitions.Set,
+) !bool {
+    if (std.Io.Dir.cwd().access(io, path, .{})) |_| return false else |err| if (err != error.FileNotFound) return false;
+    if (try hasClients(store)) return true;
+    for (partitions.files) |*file| if (try hasClients(file)) return true;
+    return false;
+}
+
+fn hasClients(store: *zt.control_store.ControlStore) !bool {
+    var tx = try store.read();
+    defer tx.deinit();
+    var clients = try zt.control_store.model.Clients.scan(&tx, .{}, .{});
+    defer clients.deinit();
+    return try clients.nextEntry() != null;
 }
 
 fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(err) {

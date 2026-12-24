@@ -140,6 +140,7 @@ For programs that use the API:
   token. A repeated warning appears once a minute with a count.
 - A start without the right to write, or without a settings file, names the folder or
   file and says what to do.
+- A start with accounts in the database but without the accounting key logs a warning.
 - `accounting.seed_grace_seconds` follows `tracker.announce_interval_seconds` when that
   is shorter than 120 seconds, unless you set it. Before, the tracker refused to start.
 - The tracker needs less memory for each worker.

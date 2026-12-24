@@ -219,6 +219,7 @@ test "commands: database split, and everything works with all of its files" {
     }
     try announce(site, passkeys[69], 2, 0, 1000);
     try announce(site, passkeys[69], 0, 300, 1000);
+    try t.expectNotContains(running.log(), "accounting key");
     try expect(try command(h, &.{ "database", "split" }), 1, &.{ "The tracker is running", "Nothing was changed" });
     try site.stop(running);
     try t.check(!h.exists(h.fmt("{s}.p00", .{database})), "a refused split made files", .{});
@@ -315,7 +316,9 @@ test "commands: database split, and everything works with all of its files" {
         try h.copyFile(h.path(h.fmt("copy.db{s}", .{end})), h.fmt("{s}{s}", .{ database, end }));
     }
     try expect(try command(h, &.{"check"}), 0, &.{"in 65 files"});
+    try h.deleteFile(h.path("tracker-data/accounting-history.key"));
     running = try site.start();
+    try t.expectContains(running.log(), "accounting-history.key is missing");
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
     try site.stop(running);
 }
