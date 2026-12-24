@@ -227,6 +227,8 @@ That shows the code compiles; no run of the aarch64 binary is recorded here.
   host examples for the target and scans them for WebUI bytes; the hosts
   only run natively), and the binary size table with a 5% regression
   threshold against [`.github/size-baseline.tsv`](../.github/size-baseline.tsv).
+  That file lists only what this job builds. The size of the native `standard`
+  builds is shown but not compared, and nothing reports that of the macOS builds.
 
 ### `nightly.yml`
 
@@ -342,8 +344,8 @@ zig build integration integration-tls integration-http3 storage-fault overload \
 zig build test-embedded -Dtarget=aarch64-windows-gnu -Dtls-backend=mbedtls -Dhttp3=false
 
 # The whole PR cross matrix and its size table
-for tv in x86_64-linux-musl:minimal x86_64-linux-gnu:embedded \
-          aarch64-linux-musl:minimal aarch64-linux-gnu:embedded \
+for tv in x86_64-linux-musl:standard x86_64-linux-musl:minimal x86_64-linux-gnu:embedded \
+          aarch64-linux-musl:standard aarch64-linux-musl:minimal aarch64-linux-gnu:embedded \
           riscv64-linux-musl:standard riscv64-linux-musl:minimal riscv64-linux-gnu:embedded \
           x86_64-windows-gnu:standard x86_64-windows-gnu:minimal x86_64-windows-gnu:embedded \
           aarch64-windows-gnu:standard aarch64-windows-gnu:minimal aarch64-windows-gnu:embedded; do
