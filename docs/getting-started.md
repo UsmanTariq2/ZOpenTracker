@@ -30,20 +30,20 @@ keep its data. On Linux:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf zopentracker-0.3.2-x86_64-linux-musl-standard.tar.gz
+tar xzf zopentracker-0.4.0-x86_64-linux-musl-standard.tar.gz
 mkdir tracker && cd tracker
-../zopentracker-0.3.2-x86_64-linux-musl-standard/bin/zopentracker
+../zopentracker-0.4.0-x86_64-linux-musl-standard/bin/zopentracker
 ```
 
 The check must print `OK` after the file name. On Windows, in PowerShell,
 compare the hash with the line for your file in `SHA256SUMS`:
 
 ```powershell
-Get-FileHash zopentracker-0.3.2-x86_64-windows-gnu-standard.zip -Algorithm SHA256
-Expand-Archive zopentracker-0.3.2-x86_64-windows-gnu-standard.zip -DestinationPath .
+Get-FileHash zopentracker-0.4.0-x86_64-windows-gnu-standard.zip -Algorithm SHA256
+Expand-Archive zopentracker-0.4.0-x86_64-windows-gnu-standard.zip -DestinationPath .
 mkdir tracker
 cd tracker
-..\zopentracker-0.3.2-x86_64-windows-gnu-standard\bin\zopentracker.exe
+..\zopentracker-0.4.0-x86_64-windows-gnu-standard\bin\zopentracker.exe
 ```
 
 The archive also contains an example configuration,
