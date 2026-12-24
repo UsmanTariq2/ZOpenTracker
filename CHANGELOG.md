@@ -102,7 +102,7 @@ For programs that use the API:
     files, so that accounting can write to several at a time. Most sites never need
     it, and it cannot be undone. The tracker must be stopped. See
     [the guide](docs/administrator-guide.md#split-a-very-large-database).
-  - `--help` and `--version`.
+  - `--help`, also after a command, and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
     write to its folder, and is shown what to run instead.
 - Local networks: an optional `local_network` block for trackers on a company or home

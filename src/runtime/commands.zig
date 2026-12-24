@@ -34,6 +34,11 @@ pub const Parsed = union(enum) {
 pub fn parse(args: []const [:0]const u8, buffer: []u8) Parsed {
     if (args.len == 0) return .{ .command = .serve };
     const name = args[0];
+    const known = for ([_][]const u8{ "check", "backup", "reset-admin", "database" }) |command| {
+        if (is(name, command)) break true;
+    } else false;
+    // Also behind other words, as in `database split --help`.
+    if (known) for (args[1..]) |arg| if (is(arg, "--help") or is(arg, "-h")) return .{ .command = .help };
     const operand: ?[]const u8 = if (args.len == 2 and args[1].len != 0 and args[1][0] != '-') args[1] else null;
     if (is(name, "backup")) return if (operand) |path|
         .{ .command = .{ .backup = path } }
@@ -75,8 +80,10 @@ pub const help =
     \\  zopentracker backup FILE       Copy the database to a new file and check it.
     \\  zopentracker reset-admin NAME  Give an administrator a new token, in a file.
     \\                                 Stop the tracker first.
-    \\  zopentracker database split    Divide the database of a very large site into 64
-    \\                                 files. It stays so. Stop the tracker first.
+    \\  zopentracker database split    Divide the database of a very large site into 65
+    \\                                 files. The only way back is the old file, which
+    \\                                 is kept, without anything that happened since.
+    \\                                 Stop the tracker first.
     \\  zopentracker --version         Show the version.
     \\  zopentracker --help            Show this text.
     \\
@@ -807,12 +814,14 @@ test "command lines" {
     try std.testing.expect(parse(&.{"check"}, &buffer).command == .check);
     try std.testing.expect(parse(&.{ "database", "split" }, &buffer).command == .database_split);
     try std.testing.expect(parse(&.{"--help"}, &buffer).command == .help);
+    for ([_][]const [:0]const u8{ &.{ "backup", "--help" }, &.{ "database", "--help" }, &.{ "database", "split", "-h" }, &.{ "check", "--help" } }) |args|
+        try std.testing.expect(parse(args, &buffer).command == .help);
     try std.testing.expect(parse(&.{"--version"}, &buffer).command == .version);
     try std.testing.expectEqualStrings("a b.db", parse(&.{ "backup", "a b.db" }, &buffer).command.backup);
     try std.testing.expectEqualStrings("admin", parse(&.{ "reset-admin", "admin" }, &buffer).command.reset_admin);
     for ([_][]const [:0]const u8{
         &.{"init"},               &.{""},            &.{ "check", "x" },             &.{"backup"},                     &.{ "backup", "" },
-        &.{ "backup", "a", "b" }, &.{"reset-admin"}, &.{ "reset-admin", "--force" }, &.{ "backup", "--help" },         &.{ "--version", "check" },
+        &.{ "backup", "a", "b" }, &.{"reset-admin"}, &.{ "reset-admin", "--force" }, &.{ "backup", "--force" },        &.{ "--version", "check" },
         &.{"serve"},              &.{"database"},    &.{ "database", "join" },       &.{ "database", "split", "now" },
     }) |args| try std.testing.expect(parse(args, &buffer) == .invalid);
 }
