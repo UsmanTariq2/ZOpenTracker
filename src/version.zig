@@ -30,8 +30,9 @@ pub const zig: []const u8 = builtin.zig_version_string;
 /// field). Independent of the release version: a change that makes older
 /// files invalid bumps it and is a breaking release.
 pub const config_format: u16 = 2;
-/// On-disk format of the control store. Opening an older store migrates it
-/// forward; a newer store is refused, so there is no downgrade.
+/// On-disk format of the control store. Opening refuses an older and a newer
+/// store. The tracker converts an older one at the start, into a new file, and
+/// keeps the old file (storage/upgrade.zig).
 pub const storage_format: u32 = @import("storage/store.zig").current_format;
 
 test "version string is consistent with its parsed parts" {
