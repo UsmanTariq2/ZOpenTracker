@@ -125,6 +125,24 @@ fn listenError(what: []const u8, bind: []const u8, port: u16, err: anytype) @Typ
     return err;
 }
 
+/// How a stop divides `shutdown_grace_seconds`, in milliseconds.
+const StopTimes = struct {
+    grace: i64,
+    /// Clients that are slow must not take the time that saving credit needs.
+    connections: i64,
+
+    fn init(grace_seconds: u32, accounting: bool) StopTimes {
+        const grace = @as(i64, grace_seconds) * 1000;
+        return .{ .grace = grace, .connections = if (accounting) @divTrunc(grace * 3, 4) else grace };
+    }
+
+    /// How long accounting that cannot be saved is tried again.
+    fn forSaving(self: StopTimes, elapsed: i64) u32 {
+        const least = @min(2000, @divTrunc(self.grace, 5));
+        return std.math.lossyCast(u32, @max(@divTrunc(self.grace * 9, 10) - elapsed, least));
+    }
+};
+
 pub const Server = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -466,23 +484,19 @@ pub const Server = struct {
         }
 
         log.gap(); // Ctrl+C leaves "^C" on the line.
-        log.screen("Stopping. Open connections get up to {d} seconds to finish.", .{self.config.network.shutdown_grace_seconds});
+        const stopped_at = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const stop_times: StopTimes = .init(self.config.network.shutdown_grace_seconds, self.accounting != null);
+        log.screen("Stopping. Open connections get up to {d} seconds to finish.", .{std.math.divCeil(i64, stop_times.connections, 1000) catch unreachable});
         self.ready.store(false, .release);
         // The workers finish what clients asked for, or end it at the deadline.
-        const drain_deadline = std.Io.Clock.awake.now(self.io).addDuration(
-            .fromSeconds(self.config.network.shutdown_grace_seconds),
-        );
-        self.connections_end.store(drain_deadline.toMilliseconds(), .monotonic);
+        self.connections_end.store(stopped_at + stop_times.connections, .monotonic);
         self.background_tasks.cancel(self.io);
         self.reachability_tasks.cancel(self.io);
         try self.reachability_tasks.await(self.io);
         try self.connection_tasks.await(self.io);
         try self.full_scrape_tasks.await(self.io);
         if (self.accounting) |pipeline| {
-            // Credit is worth most of the time, and some even after slow clients.
-            const grace = @as(i64, self.config.network.shutdown_grace_seconds) * 1000;
-            const left = drain_deadline.toMilliseconds() - std.Io.Clock.awake.now(self.io).toMilliseconds() - @divTrunc(grace, 10);
-            pipeline.requestStopWithin(std.math.lossyCast(u32, @max(left, 2000)));
+            pipeline.requestStopWithin(stop_times.forSaving(std.Io.Clock.awake.now(self.io).toMilliseconds() - stopped_at));
             try self.accounting_tasks.await(self.io);
             if (pipeline.state() == .failed)
                 return error.AccountingDrainFailed;
@@ -6085,6 +6099,20 @@ const WriterContention = struct {
         return true;
     }
 };
+
+test "slow clients leave time to save credit within the grace period" {
+    for ([_]u32{ 1, 3, 8, 20, 3600 }) |seconds| {
+        const grace = @as(i64, seconds) * 1000;
+        const times: StopTimes = .init(seconds, true);
+        try std.testing.expectEqual(@divTrunc(grace * 9, 10), times.forSaving(0));
+        const least = times.forSaving(times.connections);
+        try std.testing.expect(least >= @divTrunc(grace * 3, 20));
+        try std.testing.expect(times.connections + least < grace);
+        // Even when the connections took longer than they should.
+        try std.testing.expect(times.forSaving(grace * 2) >= @min(2000, @divTrunc(grace, 5)));
+        try std.testing.expectEqual(grace, StopTimes.init(seconds, false).connections);
+    }
+}
 
 test "writer contention is reported once per start and clear" {
     var contention: WriterContention = .{};

@@ -57,9 +57,10 @@ two loses the evidence of that batch, never credit.
 
 **At a stop**, the accounts of all files come first and evidence second. If something
 is locked or cannot be written, the tracker tries again until 90 % of
-`network.shutdown_grace_seconds` is over, and for at least two seconds. A partition
-that fails until then loses its own last announces and costs the others nothing. A
-main file that fails until then costs only evidence. The log says how much was lost.
+`network.shutdown_grace_seconds` is over. Clients that are slow to finish get at most
+three quarters of it, so that some time is always left for this. A partition that
+fails until then loses its own last announces and costs the others nothing. A main
+file that fails until then costs only evidence. The log says how much was lost.
 
 ## Changes by administrators
 

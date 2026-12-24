@@ -88,7 +88,7 @@ Must be `2`. Runtime configuration version 1 is not accepted.
 | `max_connections` | `50000` | Bounded simultaneous tracker TCP connections |
 | `header_timeout_seconds` | `10` | Complete-request-header deadline |
 | `write_timeout_seconds` | `10` | Response write deadline |
-| `shutdown_grace_seconds` | `20` | Maximum graceful drain interval. Private accounting that cannot be saved at a stop is tried again for 90 % of it |
+| `shutdown_grace_seconds` | `20` | Maximum graceful drain interval. With private accounting, open connections get three quarters of it, and accounting that cannot be saved is tried again until 90 % of it is over |
 
 A connection occupies a worker only while there is something to do for it.
 Clients that are slow to send a request, to finish a TLS handshake or to take
@@ -951,7 +951,7 @@ Ctrl+C and Ctrl+Break in a Windows console request the same lifecycle.
 
 Closing the console window, logging off and shutting Windows down also start it,
 but Windows ends the process after about five seconds, finished or not. The
-tracker waits for open connections first, up to
+tracker waits for open connections first, up to three quarters of
 `network.shutdown_grace_seconds` (20), and saves the last accounting after
 that. To stop a private tracker on Windows, use the request above or Ctrl+C. If
 it must survive a closed window, set `shutdown_grace_seconds` to 3, and with it
