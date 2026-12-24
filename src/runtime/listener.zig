@@ -530,7 +530,7 @@ pub const TcpServer = struct {
     /// The next connection, or `error.WouldBlock`.
     pub fn accept(self: *TcpServer) !TcpStream {
         var stream: TcpStream = switch (self.handle) {
-            .standard => |server| blk: {
+            .standard => |server| if (comptime !native_windows) blk: {
                 var source: std.posix.sockaddr.in6 = undefined;
                 var length: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in6);
                 const listening = server.socket.handle;
@@ -564,7 +564,7 @@ pub const TcpServer = struct {
                     .source_address = address,
                     .handle = .{ .standard = .{ .socket = .{ .handle = fd, .address = address } } },
                 };
-            },
+            } else unreachable,
             .windows => |listening| if (comptime native_windows) blk: {
                 var source: WinSock.Address6 = undefined;
                 var source_len: c_int = @sizeOf(WinSock.Address6);
