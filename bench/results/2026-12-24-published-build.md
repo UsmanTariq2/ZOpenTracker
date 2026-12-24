@@ -33,7 +33,8 @@ tracker share all cores, so the clients limit that row.
 
 The tracker as it starts, with `auto_register_public` on, filled as in the
 [earlier test](2026-12-15-memory-per-peer.md): 1,015,544 peers in 100,297 swarms, one
-address each. The idle figures are those of a new installation with 8 TCP and 8 UDP
+address each. The small swarms were filled first. Each figure is from a single run, so
+a few bytes may be noise. The idle figures are those of a new installation with 8 TCP and 8 UDP
 workers, 6 seconds after its start.
 
 | Build | Idle | With 1 million peers | Per peer, whole process | Per peer, without the idle process |
@@ -41,9 +42,27 @@ workers, 6 seconds after its start.
 | `linux-musl-standard` (static, Mbed TLS) | 19 MB | 368 MB | 362 bytes | 343 bytes |
 | `x86_64-linux-gnu`, Mbed TLS | 22 MB | 370 MB | 365 bytes | 343 bytes |
 | Native Linux build with OpenSSL 4 and HTTP/3 | 27 MB | 376 MB | 370 bytes | 343 bytes |
-| `zig build release-fast`, for comparison | – | 355 MB | 349 bytes | 323 bytes |
+| `zig build release-fast`, for comparison | 26 MB | 355 MB | 349 bytes | 323 bytes |
 
-On 15 December, `release-fast` needed 327 bytes per peer for the whole process.
+The idle process is a fixed cost. To estimate a larger population, multiply the last
+column and add the idle memory once.
+
+**Compared with older versions,** the memory for each peer has not grown. Three
+`release-fast` builds, filled in the same way, one run each, in bytes per peer:
+
+| Commit | Filled first | Without the idle process | Whole process |
+| --- | --- | ---: | ---: |
+| 1b2daf5 (15 December) | Small swarms | 332.8 | 351.0 |
+| v0.3.2 | Small swarms | 324.1 | 342.7 |
+| 775342d | Small swarms | 323.2 | 349.1 |
+| 1b2daf5 (15 December) | Large swarms | 320.3 | 338.5 |
+| 775342d | Large swarms | 313.4 | 339.2 |
+
+- The order of filling alone changes the result by 7 to 13 bytes.
+- The idle process grew from 18.9 MB in v0.3.2 to 26.2 MB. With 1 million peers, that
+  is about 7 bytes for each.
+- The [test of 15 December](2026-12-15-memory-per-peer.md) gave 309 bytes without the
+  idle process and 327 with it, at commit 1b2daf5. That could not be reproduced.
 
 With those million peers in memory, 8 workers (OpenSSL build) answered 2.02 million
 renewals per second: the median of five runs with 8 million announces each, between

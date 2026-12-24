@@ -29,7 +29,7 @@ It is made for:
 | --- | --- |
 | **Estimated capacity** | 20 million peers on one server in about 7.4 GB of RAM, or 1 million users with 20 torrents each. Large public trackers need [one setting raised](#how-many-users-can-it-handle) |
 | **UDP speed** | 2.09 million announces per second with 8 workers on an 8-core desktop, over loopback, without peer lists in the replies |
-| **Memory** | Up to 370 bytes per peer, measured with 1 million peers in 100,000 swarms |
+| **Memory** | Up to 370 bytes per peer, measured with 1 million peers in 100,000 swarms, idle memory included |
 
 [Quick start](#quick-start) ·
 [How the numbers were obtained](#performance) ·
@@ -231,9 +231,10 @@ is an estimated 35 Mbit/s of outgoing traffic.
 
 Before you plan for that scale:
 
-- **RAM:** 7.4 GB is the tracker alone. Leave room for growth, connections and
-  the operating system; 16 GB is a sensible starting point. Memory per peer
-  rises when most swarms have only one or two peers.
+- **RAM:** 7.4 GB is the tracker alone, and a cautious figure: the 370 bytes include
+  the memory of the idle tracker, which does not grow with the peers. Leave room
+  for growth, connections and the operating system; 16 GB is a sensible starting
+  point. Memory per peer rises when most swarms have only one or two peers.
 - **Many networks:** the rate limiter is on by default. It remembers at most
   100,000 source networks (IPv4 /24 or IPv6 /64) and gives new ones
   a shared, coarser limit when it is full. A large public tracker should raise
