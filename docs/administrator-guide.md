@@ -1028,11 +1028,11 @@ targets. Large limits increase the possible memory footprint. Monitor actual
 peer/session counts and leave headroom for hash-table growth, connection
 buffers, TLS state, control generations, accounting queues, and the OS.
 
-Planning figures (the first is measured, the others are calculated):
+Planning figures, measured on a Ryzen 7 9700X where nothing else is said:
 
-- **Memory:** 327 bytes of resident memory per peer, with 1 million peers in
-  100,000 swarms ([result](../bench/results/2026-12-15-memory-per-peer.md)).
-  The default `max_peers` of 20,000,000 therefore needs an estimated 6.5 GB.
+- **Memory:** up to 370 bytes of resident memory per peer, with 1 million peers in
+  100,000 swarms ([result](../bench/results/2026-12-24-published-build.md)).
+  The default `max_peers` of 20,000,000 therefore needs an estimated 7.4 GB.
 - **Memory of a private tracker:** 0.5 GB plus 1.25 GB for each million sessions.
   A session is one client on one torrent. Of each 1.25 GB, about 0.35 GB is the peers and
   0.9 GB the database file, which is fastest when it fits in memory.
