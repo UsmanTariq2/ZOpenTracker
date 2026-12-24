@@ -175,7 +175,28 @@ TLS fields:
 | `max_concurrent_handshakes` | `max_connections`, at most 4096 | TLS handshakes at a time |
 | `auto_reload` | `true` | Use changed certificate files without a restart |
 
-`management.tls` has the same fields. TLS failure never falls back to plaintext. Plaintext must be explicit.
+`management.tls` has the same fields. There, `max_concurrent_handshakes` follows
+`management.max_connections` if it is not set, and cannot be less than
+`management.workers`. TLS failure never falls back to plaintext. Plaintext must be
+explicit.
+
+### `http3`
+
+HTTP/3 needs a [build that has it](transport.md#summary) and
+`tracker_tcp.transport` set to `tls`. Otherwise this block does nothing.
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Serve HTTP/3 next to HTTPS |
+| `port` | see below | UDP port, different from `tracker_udp_port` |
+| `max_connections` | `64` | Connections at a time, 1–256, for each listener |
+| `idle_timeout_seconds` | `30` | Closes a connection that has had no request for this long, 1–600 |
+| `alt_svc_max_age_seconds` | `86400` | How long clients may remember that HTTP/3 is available. `0` does not advertise it |
+| `management` | `true` | Also serve remote management over HTTP/3, on UDP `management.port` |
+
+Without `port`, it is `tracker_tcp_port` if UDP uses another port, and otherwise the
+next one: 6970 by default. Open it for UDP in the firewall.
+[Transport](transport.md#configuration) has the details.
 
 ### `tracker`
 
