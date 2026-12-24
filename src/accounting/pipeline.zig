@@ -649,6 +649,13 @@ pub const Pipeline = struct {
         }
     }
 
+    /// Many locked files, one after the other, must not make a stop much longer.
+    fn limitWait(self: *Pipeline, store: *storage.Store) void {
+        const left = self.stop_deadline.load(.acquire) - std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const limit = &store.busy_timeout.?.milliseconds;
+        limit.* = std.math.lossyCast(u32, std.math.clamp(left, 0, limit.*));
+    }
+
     fn hasMore(self: *Pipeline, lane: *const Lane) bool {
         for (lane.shards) |*shard| switch (shard.phase.load(.acquire)) {
             .idle => {},
@@ -668,6 +675,7 @@ pub const Pipeline = struct {
         for (lane.shards) |*shard| {
             if (shard.write_gave_up.load(.acquire) or shard.phase.load(.acquire) != .ready) continue;
             shard.phase.store(.writing, .monotonic);
+            if (stopping) self.limitWait(&shard.store);
             if (self.commit(shard)) {
                 worked = true;
             } else |err| {
@@ -1590,6 +1598,34 @@ test "at a stop, a file that cannot be written does not cost the others anything
             40 => 2,
             else => 1,
         }), try StopSite.clientsIn(file));
+}
+
+test "at a stop, many locked files do not add up" {
+    const io = std.testing.io;
+    var site: StopSite = undefined;
+    try site.init();
+    defer site.directory.cleanup();
+    var pipeline = try site.pipelineWith(300);
+    defer pipeline.deinit();
+    for (pipeline.shards) |*shard| shard.store.busy_timeout.?.milliseconds = 5_000;
+    var held: [64]storage.Tx = undefined;
+    var count: usize = 0;
+    defer for (held[0..count]) |*tx| tx.deinit();
+    for (pipeline.partitions.files, &held) |*file, *tx| {
+        tx.* = try file.write();
+        count += 1;
+    }
+    for (1..StopSite.users + 1) |user| try StopSite.publish(&pipeline, user, 1);
+    pipeline.requestStop();
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+    try tasks.await(io);
+    try std.testing.expectEqual(State.failed, pipeline.state());
+    try std.testing.expectEqual(StopSite.users, pipeline.lost_at_stop);
+    // One wait after the other takes more than a minute.
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 20_000);
 }
 
 test "at a stop, a main file that cannot be written costs evidence and no credit" {
