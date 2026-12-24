@@ -1028,7 +1028,8 @@ targets. Large limits increase the possible memory footprint. Monitor actual
 peer/session counts and leave headroom for hash-table growth, connection
 buffers, TLS state, control generations, accounting queues, and the OS.
 
-Planning figures, measured on a Ryzen 7 9700X where nothing else is said:
+Planning figures. Those with a link to a result are measured, on a Ryzen 7 9700X; the
+others are calculated from them:
 
 - **Memory:** up to 370 bytes of resident memory per peer, with 1 million peers in
   100,000 swarms ([result](../bench/results/2026-12-24-published-build.md)).
@@ -1088,15 +1089,16 @@ the CPU affinity and the cgroup quota leave. TCP and UDP get this many each:
 You can set up to 1,024 of each. The TCP workers cannot be more than
 `network.max_connections`.
 
-Measured with the standard Linux build on a machine with 8 cores and 16 threads:
+Measured with builds for Linux on a machine with 8 cores and 16 threads:
 
-- Memory of the tracker itself after the start, without any peers:
+- Memory of the tracker itself after the start, without any peers, with the
+  `linux-musl-standard` download. A build with OpenSSL needs about 8 MB more:
 
   | TCP + UDP workers | `accounting.enabled` is `true` (default) | `false` |
   |---|---:|---:|
-  | 8 + 8 | 17 MB | 3 MB |
-  | 512 + 512 | 49 MB | 36 MB |
-  | 1,024 + 1,024 | 82 MB | 68 MB |
+  | 8 + 8 | 19 MB | 5 MB |
+  | 512 + 512 | 36 MB | 22 MB |
+  | 1,024 + 1,024 | 53 MB | 39 MB |
 
 - 1,024 + 1,024 workers started 60 times without an error, in 0.1 seconds, the
   slowest in 0.3. Idle, they used 7 percent of one CPU.
