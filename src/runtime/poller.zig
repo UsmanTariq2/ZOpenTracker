@@ -177,8 +177,12 @@ pub const Poll = struct {
             }
             return self.ready != null;
         };
+        // Nudged while nobody was polling.
+        const timeout = for (self.watches.items) |watch| {
+            if (watch.nudged) break 0;
+        } else timeout_milliseconds;
         self.mutex.unlock(io);
-        const count = listener.poll(self.descriptors.items, timeout_milliseconds) catch failed: {
+        const count = listener.poll(self.descriptors.items, timeout) catch failed: {
             for (self.descriptors.items) |*descriptor| descriptor.revents = 0;
             break :failed 0;
         };
@@ -278,6 +282,9 @@ test "poll hands over a watch that is nudged before or after it is armed" {
             try std.testing.expectEqual(null, poller.wait(io, allocator, 1));
             poller.nudge(io, &watch);
         }
-        try std.testing.expectEqual(&watch, poller.wait(io, allocator, 1).?);
+        // At once, not after the time.
+        const start = std.Io.Clock.awake.now(io).toMilliseconds();
+        try std.testing.expectEqual(&watch, poller.wait(io, allocator, 10_000).?);
+        try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - start < 5_000);
     }
 }
