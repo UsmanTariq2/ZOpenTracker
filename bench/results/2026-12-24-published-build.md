@@ -68,6 +68,19 @@ With those million peers in memory, 8 workers (OpenSSL build) answered 2.02 mill
 renewals per second: the median of five runs with 8 million announces each, between
 1.98 and 2.06 million. These clients asked for no peers either.
 
+## TLS connections
+
+Resident memory for each of 1,000 connections over loopback, one run each, with the
+default settings except for longer timeouts and no rate limits. The client's first
+message had 1.5 KB:
+
+| The client | OpenSSL 4 build | `linux-musl-standard` |
+| --- | ---: | ---: |
+| Has connected and sent nothing | 1.1 KB | 1.1 KB |
+| Has sent half of its first message | 52 KB | 49 KB |
+| Has sent it and does not go on | 58 KB | 50 KB |
+| Has finished the handshake and sent no request | 31 KB | 50 KB |
+
 ## Size
 
 Stripped, in bytes:

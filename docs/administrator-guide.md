@@ -122,11 +122,12 @@ attack before it reaches the tracker.
 
 Up to about 5,000 networks at a time are counted almost always apart. With more, some
 share one count, and their slow clients can lose their places to each other: at
-10,000 networks about one in eight.
+10,000 networks an estimated 4 to 8 percent.
 
 The same rules apply to `max_concurrent_handshakes` and to
 remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
-first, not `max_connections`. A handshake needs about 50 KB of memory. One in which
+first, not `max_connections`. A handshake needs 50 to 60 KB of memory
+([result](../bench/results/2026-12-24-published-build.md#tls-connections)). One in which
 the client sends more than 32 KB is ended; honest ones need about 2 KB.
 
 Waiting tracker connections together may hold a quarter of the memory that the system or
@@ -141,8 +142,8 @@ away from it. The same is true of many clients behind one public address, as wit
 the NAT of a provider or a company: they share one place in the count.
 
 HTTP/3 has a limit of its own, `http3.max_connections`, which also bounds the memory
-of its handshakes. 256 clients, the most it can be, that stopped halfway through a
-handshake of 64 KB took 30 MB.
+of its handshakes: about 30 MB for 256 clients, the most it can be, in a test during
+development.
 
 `zopentracker_connection_rejected_total` counts every connection closed for lack of
 room or memory.
@@ -151,8 +152,8 @@ Every connection is an open file. At start, ZOpenTracker raises its own limit as
 far as the system allows. If that is not enough for `max_connections`, it says
 so in the log and accepts fewer. The systemd unit in `deploy/` sets
 `LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus what it has sent
-of its request, up to 16 KB. TLS adds 30 to 50 KB, or up to 90 KB during the
-handshake. The system needs memory of its own for each connection.
+of its request, up to 16 KB. TLS adds 30 to 50 KB, or 50 to 60 KB during the
+handshake, and at most 90 KB if the client sends an unusually large one. The system needs memory of its own for each connection.
 
 On Linux, the number of waiting connections has no effect on speed. Windows and
 macOS look at all of them for each event, so there the tracker gets slower with
