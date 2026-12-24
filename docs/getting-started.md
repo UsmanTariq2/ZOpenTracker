@@ -160,7 +160,8 @@ The configuration is validated at every start. Unknown fields, duplicate
 fields, invalid limits, unsafe management binding, missing TLS settings, and
 contradictory security settings stop startup before any listener opens. The log
 names the field and its line, for example `tracker-data/zopentracker.json line
-12: "admin.port" is not accepted`. Edit the file only while the tracker is stopped.
+12: "admin.port" is not accepted`. The tracker reads the file only when it starts, so
+restart it after a change. `zopentracker check` tests the file before that.
 
 ## 5. Start the tracker
 
@@ -432,8 +433,10 @@ key; send the result only to its owner through a confidential channel.
 
 `Ctrl+C`, SIGINT, and SIGTERM also request bounded graceful shutdown.
 
-To back up the tracker, stop it gracefully and copy the whole
-`tracker-data/` directory, including the key files, to protected storage.
+To back up the database, also while the tracker runs, use
+`zopentracker backup FILE`. It lists the settings and key files to copy with it. Never
+copy `zopentracker.db` itself while the tracker runs. The administrator guide shows
+[backups every night and how to restore one](administrator-guide.md#back-up).
 
 ## 11. Remote administration
 
