@@ -53,7 +53,8 @@ var allocator = std.heap.c_allocator;
 /// initialised already, unless `own` is in use since before.
 pub fn zot_tls_use_memory(own: std.mem.Allocator, calloc: *const Calloc, free: *const Free) bool {
     if (allocator.vtable == own.vtable) return true;
-    // Only PSA tells whether it is in use. This call allocates nothing.
+    // Only PSA tells whether it is in use. Before that, this call frees all it
+    // allocates, so nothing of the old allocator is left.
     var byte: u8 = 0;
     if (c.psa_generate_random(&byte, 1) != c.PSA_ERROR_BAD_STATE) return false;
     allocator = own;
