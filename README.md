@@ -12,10 +12,11 @@ handled in batches. You manage users, torrents and rules from a browser
 console or a JSON API.
 
 **Lightweight** means there is little to install and run. The tracker is one
-program of about 3 MB, console included, or 1.9 MB when built for size. Users, torrents and accounting live in a local file, so you
-don't need a database server. Idle, it uses 19 to 27 MB of memory with default
-settings on Linux, depending on the build. One of the downloads for Linux is
-fully static and has no system dependencies.
+program of about 3 MB, console included, or 1.9 MB when built for size. Users,
+torrents and accounting live in a local file, so you don't need a database
+server. Idle, it uses 19 to 27 MB of memory with default settings on Linux,
+depending on the build. One of the downloads for Linux is fully static and has no
+system dependencies.
 
 It is made for:
 
@@ -235,8 +236,8 @@ Before you plan for that scale:
   rises when most swarms have only one or two peers.
 - **Many networks:** the rate limiter is on by default. It remembers at most
   100,000 source networks (IPv4 /24 or IPv6 /64) and gives new ones
-  a shared, coarser limit when it is full. A large public tracker should raise `rate_limits.max_prefixes` to
-  reach these numbers. Idle networks are dropped after 10 minutes, plus a few
+  a shared, coarser limit when it is full. A large public tracker should raise
+  `rate_limits.max_prefixes` to reach these numbers. Idle networks are dropped after 10 minutes, plus a few
   minutes for the clean-up, however large the table is.
 - **Above 20 million:** raise `max_peers` and `max_sessions`, and `max_swarms`
   (default 2 million) if needed, and test first. Clean-up keeps up by itself:

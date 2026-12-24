@@ -571,9 +571,8 @@ A new private torrent has no group. Add one with `torrent-groups`
 ([section 7](#7-users-passkeys-and-groups)), or nobody can use it.
 
 Changing access publishes policy atomically and evicts incompatible live
-state. `POST /admin/v1/torrent-remove {"identifier":"<hash>"}` is a soft administrative removal: it disables the
-durable torrent and removes it from active publication without deleting its
-historical accounting.
+state. `POST /admin/v1/torrent-remove {"identifier":"<hash>"}` disables the torrent
+and stops publishing it. Its accounting is kept.
 
 ## 9. Accounting and enforcement
 
@@ -583,7 +582,7 @@ monotonic client counters into:
 - raw and credited upload;
 - raw and charged download;
 - seed time;
-- session history;
+- the last counters of each client on each torrent;
 - completed downloads/snatches;
 - per-user, per-torrent, and user/torrent totals.
 
@@ -625,8 +624,8 @@ An error that is in both numbers cannot be found.
   can still count. The bonus history has one entry per user and day for them.
 
 **What is deleted.** The record of a client goes when the tracker has run for 30 days
-since its last announce, but never while it has an open or missed obligation. If it returns later, it starts
-from its new counters. This time is fixed. Totals, completions, adjustments and
+since its last announce, but never while it has an open or missed obligation. If it
+returns later, it starts from its new counters. This time is fixed. Totals, completions, adjustments and
 held credits are never deleted.
 
 ## 10. Access and abuse policy
@@ -787,8 +786,9 @@ runuser -u zopentracker -- zopentracker backup /mnt/backup/zopentracker/2026-12-
 This also works while the tracker runs. The copy holds the database as it was at
 one moment, is checked before it gets its name, and is readable by its owner only.
 An existing file is never replaced. The folder can be on a network drive; the
-database itself cannot. As root, choose a folder where only root can write. While a large database is copied, its file can
-grow, because changes made meanwhile need new space.
+database itself cannot. As root, choose a folder where only root can write. While a
+large database is copied, its file can grow, because changes made meanwhile need new
+space.
 
 The backup holds the database only. The command lists the files to copy with it:
 the settings, the accounting key, the certificates with their keys and, if you use
@@ -922,8 +922,8 @@ systemctl start zopentracker
 
 If you don't know the name, enter any: the command lists the administrators that
 exist, and changes nothing. If it cannot tell whether the new token was saved,
-it says so and keeps the file: try that token before you delete it. While the tracker, or anything else, has the database
-open, it refuses to work.
+it says so and keeps the file: try that token before you delete it. While the
+tracker, or anything else, has the database open, it refuses to work.
 
 ### Going back to 0.3.1 or 0.3.2
 
