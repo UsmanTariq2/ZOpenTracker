@@ -320,7 +320,7 @@ By hand, with real software:
 Not tested: Windows (the interface reading and the warning when `mdns` is set),
 macOS clients, Transmission (read, not run).
 
-Speed, against fcddd27 (alternating runs, `-Doptimize=fast`; another run of the
+Speed, against the version before this feature (alternating runs, `-Doptimize=fast`; another run of the
 same build differs by 1 to 2 percent):
 
 | Case | Result |
