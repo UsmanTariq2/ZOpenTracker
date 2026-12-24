@@ -25,8 +25,9 @@ pub fn useOwnMemory() error{TooLate}!void {
 
 /// For a thread that will use TLS, called while there is enough memory. OpenSSL
 /// crashes if a thread runs out of memory before it has done anything else.
-pub fn prepareThread() void {
-    if (comptime is_openssl) _ = c.prepareThread();
+/// False if there was not enough. Sessions try again by themselves.
+pub fn prepareThread() bool {
+    return if (comptime is_openssl) c.prepareThread() else true;
 }
 
 var tls12_fallback_logged: std.atomic.Value(bool) = .init(false);
