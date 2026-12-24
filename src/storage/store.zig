@@ -606,6 +606,11 @@ pub const TestStore = struct {
         self.* = undefined;
     }
 
+    /// See `mdbx.Env.stopSyncing`.
+    pub fn stopSyncing(self: *TestStore) !void {
+        try self.store.shared.env.stopSyncing();
+    }
+
     pub fn sibling(self: *const TestStore, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
         return self.directory.path(allocator, name);
     }

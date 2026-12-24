@@ -252,6 +252,12 @@ pub const Env = struct {
         try check(c.mdbx_env_sync_ex(self.handle, true, true));
     }
 
+    /// For tests that commit thousands of times and check only the records.
+    pub fn stopSyncing(self: *Env) !void {
+        if (!builtin.is_test) @compileError("only for tests");
+        try check(c.mdbx_env_set_flags(self.handle, c.MDBX_SAFE_NOSYNC, true));
+    }
+
     pub fn begin(self: *Env, read_only: bool) !Txn {
         var raw: ?*c.MDBX_txn = null;
         try check(c.mdbx_txn_begin_ex(
