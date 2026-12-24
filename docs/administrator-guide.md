@@ -957,7 +957,9 @@ that were stopped meanwhile is lost.
    - `auto_reload`, in `tracker_tcp.tls` and in `management.tls`;
    - `maximum_size_gib` in `data`.
 
-   A `commit_interval_milliseconds` above 5000 must be lowered to 5000.
+   Lower a `commit_interval_milliseconds` above 5000 to 5000, and more than 64
+   `workers` or `tcp_workers` to 64. If `max_connections` is below 512, set
+   `max_concurrent_handshakes` to no more than that.
 4. Start the older version.
 
 If you update again later, the old database is converted anew. What is in
