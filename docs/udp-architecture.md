@@ -55,10 +55,10 @@ The rules are in `config.planUdp`, with tests for each platform.
   `SO_REUSEPORT` socket for every 4 (see [measurements](#more-than-8-workers)).
   `shared` always uses one, `reuseport` one per worker. Four workers on a socket
   seldom wait for each other. They still even out the load, and a datagram does
-  not wait because one worker lost its CPU. First the tracker opens the port
-  without `SO_REUSEPORT` and closes it again, which fails if another tracker has
-  it. If a socket of the group is refused later, `auto` closes the group, logs a
-  warning and falls back to one socket. Explicit `reuseport` fails startup instead.
+  not wait because one worker lost its CPU. The first socket is bound without
+  `SO_REUSEPORT`, which fails if another tracker has the port, and gets the option
+  afterwards. If a later socket is refused, `auto` closes the group, logs a warning
+  and falls back to one socket. Explicit `reuseport` fails startup instead.
 - **Worker count.** If TCP plus UDP workers exceed the usable CPUs, the
   server logs it at startup: as a warning when a count was configured, as
   information when both are automatic.

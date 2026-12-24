@@ -91,9 +91,10 @@ pub const Connection = struct {
     ended: ?enum { displaced, late } = null,
 
     /// Kilobytes beyond what every connection has. A TLS session was measured,
-    /// with both libraries.
+    /// with both libraries. After the handshake, OpenSSL needs up to 48 for part
+    /// of a 16 KB record, and Mbed TLS always 37.
     fn holds(self: *const Connection) u32 {
-        const session: usize = if (self.session == null) 0 else if (self.phase == .handshake) 56 + (self.received + 1023) / 1024 else 36;
+        const session: usize = if (self.session == null) 0 else if (self.phase == .handshake) 56 + (self.received + 1023) / 1024 else 48;
         return @intCast(session + (self.input.capacity + self.output.capacity) / 1024);
     }
 
