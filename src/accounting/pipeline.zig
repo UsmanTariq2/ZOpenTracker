@@ -695,7 +695,8 @@ pub const Pipeline = struct {
         };
         if (lane.first) self.reportCleanupLoss(lane, stopping);
         if (!worked) self.maintain(lane, stopping);
-        if (lane.first) self.reportRejections(stopping);
+        // A stop does it in the end, when the main file is most likely free.
+        if (lane.first and !stopping) self.reportRejections(false);
         return worked;
     }
 
@@ -711,7 +712,7 @@ pub const Pipeline = struct {
     /// For the log, in the thread that had the error.
     fn reasonOf(err: anyerror) []const u8 {
         return switch (err) {
-            error.DatabaseBusy => "another program kept the database locked",
+            error.DatabaseBusy => "the database stayed locked",
             error.StorageFailure, error.Corrupted => storage.mdbx.lastErrorText(),
             error.MapFull => "the database has reached data.maximum_size_gib",
             else => @errorName(err),
@@ -1452,6 +1453,33 @@ test "the advice to split comes only after many slow saves of everything" {
     // It was said, and is not said again.
     pipeline.adviseIfSlow(0);
     try std.testing.expect(pipeline.slow_in_a_row > Pipeline.slow_batches);
+}
+
+test "a stop notes rejected announces after a wait for the main file" {
+    const io = std.testing.io;
+    var site: StopSite = undefined;
+    try site.init();
+    defer site.directory.cleanup();
+    var pipeline = try site.pipelineWith(30_000);
+    defer pipeline.deinit();
+    var place = (try pipeline.reserve(1)).?;
+    var item = fixture(place.observation_id);
+    item.torrent_id = 999;
+    place.publish(item);
+    try StopSite.publish(&pipeline, 2, 1);
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    {
+        var held = try pipeline.store.write();
+        defer held.deinit();
+        pipeline.requestStop();
+        try tasks.concurrent(io, Pipeline.run, .{&pipeline});
+        while (pipeline.commit_failure_total.load(.acquire) < 3 and pipeline.state() != .failed) try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try tasks.await(io);
+    var tx = try pipeline.store.read();
+    defer tx.deinit();
+    try std.testing.expectEqual(1, try storage.model.Audit.count(&tx));
 }
 
 /// A split site with a user for every file, for tests of its stop.
