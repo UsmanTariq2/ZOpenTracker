@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { prepare, session } from "./client.ts";
+import { label, show } from "./format.ts";
 import { detailLinks, resources, serialize, type Route } from "./schema.ts";
 
 const reply = (data: unknown) => session("test", () => {}, async () => Response.json(data));
@@ -102,4 +103,40 @@ test("announce URLs are optional, and must be text", async () => {
     assert.equal((await reply({...status, ...extra}).read("status")).kind, "overview");
   for (const announce_urls of [null, "x", [1]])
     await assert.rejects(reply({...status, announce_urls}).read("status"), /Unexpected/);
+});
+
+test("values are shown in units for people, with the exact value beside them", () => {
+  const text = (name: string, value: unknown) => show(name, value)?.text;
+  assert.match(text("created_at", 1798117619)!, /2026.*[A-Z]/);
+  assert.equal(show("created_at", 1798117619)!.exact, "1798117619 = 2026-12-24T13:06:59.000Z");
+  assert.equal(text("updated_at", 0), "—");
+  assert.equal(text("expires_at", null), "—");
+  assert.equal(text("expires_at", "9223372036854775807"), "9223372036854775807");
+
+  assert.equal(text("ratio", {unlimited: false, numerator: 5, denominator: 4}), "1.25");
+  assert.equal(text("ratio", {unlimited: false, numerator: 9999, denominator: 10000}), "0.999");
+  assert.equal(text("ratio", {unlimited: true, numerator: 75, denominator: 0}), "unlimited");
+  assert.equal(text("minimum_ratio_bp", 12500), "1.25");
+
+  assert.deepEqual(show("current_micropoints", 2500000), {text: "2.5", exact: "2500000 micropoints"});
+  assert.equal(text("adjusted_micropoints", -1), "-0.000001");
+  assert.equal(text("balance_cap_micropoints", "9007199254740993"), "9007199254.740993");
+  assert.equal(text("points", 30), "30");
+  assert.equal(label("micropoints_per_seed_hour"), "points per seed hour");
+
+  assert.equal(text("max_sessions", 4294967295), "No limit");
+  assert.equal(text("maximum_hit_and_runs", 4294967295), "No limit");
+  assert.equal(text("maximum_upload_bytes_per_second", 4294967295), "4294967295");
+  assert.equal(text("credited_uploaded", 4294967295), "4294967295");
+
+  assert.equal(text("admin", {id: 1, name: "root"}), "root (#1)");
+  assert.equal(text("groups", [{id: 1, name: "a"}, {id: 2, name: "b"}]), "a (#1), b (#2)");
+  assert.equal(text("evidence", {}), "—");
+  assert.equal(show("detail", {source: "command"}), null);
+});
+
+test("a refused request names the field", async () => {
+  const client = session("test", () => {}, async () =>
+    Response.json({ok: false, error: {code: "missing_field", field: "name"}}, {status: 400}));
+  await assert.rejects(client.identify(), /^Error: missing field: name$/);
 });

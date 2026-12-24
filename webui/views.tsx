@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { OverviewData, Row, Session } from "./client.ts";
-import { message, pretty, type Detail } from "./schema.ts";
+import { label, nested, show } from "./format.ts";
+import { message, type Detail } from "./schema.ts";
+
+function Value({name, value}: {name: string; value: unknown}) {
+  const shown = show(name, value);
+  if (shown) return <span title={shown.exact}>{shown.text}</span>;
+  if (Array.isArray(value)) return <>{value.map((item, i) => <Value key={i} name={name} value={item}/>)}</>;
+  return <dl>{Object.entries(value as object).map(([field, item]) =>
+    <div key={field}><dt>{label(field)}</dt><dd><Value name={field} value={item}/></dd></div>)}</dl>;
+}
 
 export type Selection = {link: Detail; id: unknown};
 export function Table({rows, links = [], select}: {
@@ -10,20 +19,27 @@ export function Table({rows, links = [], select}: {
   const columns = [...new Set(rows.flatMap(row => Object.keys(row)))];
   return <div class="panel"><table>
     <thead><tr>{links.length > 0 && <th scope="col">Inspect</th>}
-      {columns.map(column => <th key={column} scope="col">{pretty(column)}</th>)}</tr></thead>
+      {columns.map(column => <th key={column} scope="col">{label(column)}</th>)}</tr></thead>
     <tbody>{rows.map((row, i) => <tr key={i}>
       {links.length > 0 && <td>{links.map(link =>
         <button key={link.path} onClick={() => select?.({link, id: row.id})}>{link.label}</button>)}</td>}
-      {columns.map(column => {
-        const value = row[column];
-        return <td key={column}>{value == null ? "—" : typeof value === "object"
-          ? JSON.stringify(value) : String(value)}</td>;
-      })}</tr>)}</tbody>
+      {columns.map(column => <td key={column}><Value name={column} value={row[column]}/></td>)}</tr>)}</tbody>
   </table></div>;
 }
 
-export const fields = (data: object) => Object.entries(data).filter(([key]) => key !== "ok")
-  .map(([field, value]) => ({field: pretty(field), value}));
+// Plain values share one table. A value with fields of its own gets a section.
+export function Fields({data}: {data: object}) {
+  const entries = Object.entries(data).filter(([key]) => key !== "ok");
+  const plain = entries.filter(([key, value]) => show(key, value));
+  return <>
+    {plain.length > 0 && <div class="panel"><table class="fields"><tbody>{plain.map(([key, value]) =>
+      <tr key={key}><td>{label(key)}</td><td><Value name={key} value={value}/></td></tr>)}</tbody></table></div>}
+    {entries.filter(([key, value]) => !show(key, value)).map(([key, value]) => <section key={key}>
+      <h3>{label(key)}</h3>
+      {Array.isArray(value) && value.every(nested) ? <Table rows={value as Row[]}/> : <Fields data={value}/>}
+    </section>)}
+  </>;
+}
 
 export function Overview({data}: {data: OverviewData}) {
   const {ready, version, swarms, peers, seeds, leechers, accounting,
@@ -37,8 +53,8 @@ export function Overview({data}: {data: OverviewData}) {
     {urls && <div class="details"><section><h2>Announce URLs</h2>
       {urls.length ? urls.map(url => <p key={url}><code>{url}</code></p>)
         : <p>No address that other machines can use.</p>}</section></div>}
-    <div class="details"><section><h2>Tracker</h2><Table rows={fields(details)}/></section>
-      <section><h2>Accounting</h2><Table rows={fields(accounting)}/></section></div>
+    <div class="details"><section><h2>Tracker</h2><Fields data={details}/></section>
+      <section><h2>Accounting</h2><Fields data={accounting}/></section></div>
   </>;
 }
 
@@ -61,11 +77,6 @@ export function Inspector({selection, client, close}: {
     <div class="row"><h2 id="detail-title">{link.label} · #{String(id)}</h2>
       <button onClick={close}>Close</button></div>
     {error ? <p role="alert">{error}</p> : !data ? <p>Loading…</p> :
-      fields(data).map(({field, value}) => <section key={field}>
-        <h3>{field}</h3>
-        {value && typeof value === "object" && !Array.isArray(value)
-          ? <Table rows={fields(value)}/>
-          : <p>{JSON.stringify(value)}</p>}
-      </section>)}
+      <Fields data={data}/>}
   </dialog>;
 }

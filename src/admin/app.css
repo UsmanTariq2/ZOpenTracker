@@ -63,6 +63,11 @@ nav small:not(:first-child), nav > div:not(:first-child) small { margin-top: 1re
 td button { padding: .25rem .45rem; font-size: .8rem }
 td button + button { margin-left: .3rem }
 dialog.inspector { width: min(94%, 740px) }
-.inspector h3 { margin: 1.1rem 0 .35rem; text-transform: capitalize }
-.inspector .panel { margin-top: 0 }
-.inspector td { white-space: normal; overflow-wrap: anywhere; vertical-align: top }
+h3 { margin: 1.1rem 0 .35rem; font-size: 1.05rem }
+h3::first-letter { text-transform: uppercase }
+h3 + .panel { margin-top: 0 }
+dl, dd { margin: 0 }
+dl div { display: flex; gap: .5rem }
+dt { color: #506170 }
+.inspector td, .fields td { white-space: normal; overflow-wrap: anywhere; vertical-align: top }
+.fields td:first-child { width: 45%; overflow-wrap: break-word }
