@@ -175,7 +175,7 @@ pub fn serveWith(
                     .commit_interval_milliseconds = config.accounting.commit_interval_milliseconds,
                     .database_busy_timeout_milliseconds = config.accounting.database_busy_timeout_milliseconds,
                     .announce_interval_seconds = config.tracker.announce_interval_seconds,
-                    .seed_grace_seconds = config.accounting.seed_grace_seconds,
+                    .seed_grace_seconds = config.seedGrace(),
                     .wal_checkpoint_bytes = config.accounting.wal_checkpoint_bytes,
                     .wal_checkpoint_interval_seconds = config.accounting.wal_checkpoint_interval_seconds,
                 },

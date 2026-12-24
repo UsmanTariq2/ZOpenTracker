@@ -228,7 +228,8 @@ next one: 6970 by default. Open it for UDP in the firewall.
 | `auto_register_public` | `true` | Allow unknown public hashes to create swarms. With private torrents, set it to `false`: otherwise a public announce for one is refused while any other hash is accepted, which shows that the torrent exists |
 
 `shards` must be a power of two from 4 through 65536.
-`peer_timeout_seconds` cannot be shorter than the announce interval.
+`peer_timeout_seconds` cannot be shorter than the announce interval, and
+`accounting.seed_grace_seconds` cannot be longer.
 
 `full_scrape` is disabled by default:
 
@@ -343,7 +344,7 @@ only while the table is full.
 | `maximum_batch` | `4096` | How many announces are taken from the queues at once, up to 4096 |
 | `commit_interval_milliseconds` | `5000` | How often announces are saved, up to 300000. A crash or power cut loses that much. Stops and completions are saved within about a second |
 | `database_busy_timeout_milliseconds` | `100` | How long one try to save waits while something else writes to the database, up to 1000. After ten tries in a row, private announces are refused until one succeeds |
-| `seed_grace_seconds` | `120` | How much later than the announce interval a client may announce and still get its seeding time in full. At most the announce interval |
+| `seed_grace_seconds` | automatic | How much later than the announce interval a client may announce and still get its seeding time in full. Without it, 120 or `tracker.announce_interval_seconds`, whichever is less. It cannot be more than that interval |
 | `wal_checkpoint_bytes` | `67108864` | Kept for older settings files. Every save is synced to the drive already |
 | `wal_checkpoint_interval_seconds` | `60` | The same |
 

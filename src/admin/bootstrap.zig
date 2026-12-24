@@ -323,7 +323,6 @@ const tls_config =
     \\    "maximum_batch": 4096,
     \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
-    \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,
     \\    "wal_checkpoint_interval_seconds": 60
     \\  },
@@ -372,7 +371,6 @@ const plaintext_config =
     \\    "maximum_batch": 4096,
     \\    "commit_interval_milliseconds": 5000,
     \\    "database_busy_timeout_milliseconds": 100,
-    \\    "seed_grace_seconds": 120,
     \\    "wal_checkpoint_bytes": 67108864,
     \\    "wal_checkpoint_interval_seconds": 60
     \\  },

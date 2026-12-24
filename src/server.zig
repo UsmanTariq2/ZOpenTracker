@@ -2240,7 +2240,7 @@ pub const Server = struct {
                         .{
                             .complete_until = stored_until,
                             .longest_interval = @as(i64, self.config.tracker.announce_interval_seconds) +
-                                @as(i64, @intCast(self.config.accounting.seed_grace_seconds)),
+                                @as(i64, self.config.seedGrace()),
                         },
                     ) catch |err| {
                         _ = self.retryEvaluation(&contention, "Updating bonus points", err);
