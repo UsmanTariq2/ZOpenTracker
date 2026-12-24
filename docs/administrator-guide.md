@@ -129,7 +129,12 @@ oldest connection that holds any is closed.
 A proxy that passes TCP on stands for all its clients, because the tracker sees
 only the address of the proxy. In a flood, its slow or half-finished requests are
 the first to be closed. Let the proxy collect whole requests, or keep the flood
-away from it.
+away from it. The same is true of many clients behind one public address, as with
+the NAT of a provider or a company: they share one place in the count.
+
+HTTP/3 has a limit of its own, `http3.max_connections`, which also bounds the memory
+of its handshakes. 256 clients, the most it can be, that stopped halfway through a
+handshake of 64 KB took 30 MB.
 
 `zopentracker_connection_rejected_total` counts every connection closed for lack of
 room or memory.
@@ -828,6 +833,9 @@ shows the progress and the time left every 5 seconds.
   damaged, nothing is converted: restore your backup.
 - Clients that are seeding lose the seeding time between their last announce
   before the stop and the first one after it, as at every restart.
+- Settings that `init` wrote contain `"max_concurrent_handshakes": 512`, and that
+  number stays in force. Remove the line to get the new default, which withstands
+  attacks from more networks.
 
 ### When no administrator can sign in
 
