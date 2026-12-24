@@ -13,14 +13,20 @@ const enough_bytes = 1 << 30;
 /// A folder that exists, without a slash at the end. Null if there is no
 /// memory for files, or the drive is asked for.
 pub fn preferred(allocator: std.mem.Allocator, environ: std.process.Environ) !?[]const u8 {
-    if (try variable(allocator, environ, setting)) |path|
-        return if (std.mem.eql(u8, path, "drive")) null else path;
+    const wanted = try variable(allocator, environ, setting);
+    defer if (wanted) |path| allocator.free(path);
+    const temporary = try variable(allocator, environ, "TMPDIR");
+    defer if (temporary) |path| allocator.free(path);
+    return if (choose(wanted, temporary)) |path| try allocator.dupe(u8, path) else null;
+}
+
+fn choose(wanted: ?[]const u8, temporary: ?[]const u8) ?[]const u8 {
+    if (wanted) |path| return if (std.mem.eql(u8, path, "drive")) null else path;
     if (builtin.os.tag != .linux) return null;
-    if (try variable(allocator, environ, "TMPDIR")) |path| {
+    for ([_]?[]const u8{ temporary, "/tmp", "/dev/shm" }) |candidate| {
+        const path = candidate orelse continue;
         if (inMemory(path)) return path;
-        allocator.free(path);
     }
-    for ([_][:0]const u8{ "/tmp", "/dev/shm" }) |path| if (inMemory(path)) return try allocator.dupe(u8, path);
     return null;
 }
 
@@ -108,4 +114,9 @@ test "the setting decides where tests put their files" {
     const wanted = try preferred(allocator, std.testing.environ);
     defer if (wanted) |path| allocator.free(path);
     try std.testing.expect(std.mem.startsWith(u8, tmp.name(), wanted orelse ".zig-cache/tmp"));
+
+    try std.testing.expectEqual(null, choose("drive", "/tmp"));
+    try std.testing.expectEqualStrings("some/folder", choose("some/folder", "/tmp").?);
+    // Without a setting it depends on the machine, but is never a drive.
+    if (choose(null, ".")) |path| try std.testing.expect(inMemory(path));
 }
