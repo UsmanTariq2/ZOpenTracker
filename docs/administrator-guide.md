@@ -849,7 +849,17 @@ error.
 
 ### Upgrade
 
-1. Make a backup as above with the version that is still installed, and copy the
+1. Stop the tracker and copy the whole folder `tracker-data/`. 0.3.x has no
+   `zopentracker backup`, and its database can only be copied while it is stopped:
+
+   ```sh
+   systemctl stop zopentracker
+   cd /var/lib/zopentracker
+   install -d -m 700 /mnt/backup/zopentracker
+   cp -a tracker-data /mnt/backup/zopentracker/before-upgrade
+   ```
+
+   From 0.4 on, you can instead make a [backup](#back-up) while it runs, and copy the
    other files.
 2. Replace the program, and run `zopentracker check` with the new one, as the
    user that runs the tracker. If the database must be converted, it says how much
@@ -903,8 +913,9 @@ systemctl start zopentracker
   starts with the old database, or completes the last step itself.
 - The old database stays as `zopentracker.db.unsplit`. Delete it when the tracker
   runs well.
-- **It cannot be undone**, except with that old file, without anything that
-  happened since.
+- **The only way back is that old file**, without anything that happened since. Stop the
+  tracker, move `zopentracker.db` and `zopentracker.db.p00` to `.p63` to another folder,
+  rename `zopentracker.db.unsplit` to `zopentracker.db`, and start again.
 - Afterwards the tracker starts only with all 65 files and names one that is missing.
 - A tracker with a database from 0.3.x converts it at its first start. Split it after that.
 

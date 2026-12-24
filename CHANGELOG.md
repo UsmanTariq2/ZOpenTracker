@@ -100,7 +100,7 @@ For programs that use the API:
     other works, and ends the older ones. The tracker must be stopped.
   - `zopentracker database split` divides the database of a very large site into 65
     files, so that accounting can write to several at a time. Most sites never need
-    it, and it cannot be undone. The tracker must be stopped. See
+    it, and the only way back is the old file. The tracker must be stopped. See
     [the guide](docs/administrator-guide.md#split-a-very-large-database).
   - `--help`, also after a command, and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
@@ -143,6 +143,7 @@ For programs that use the API:
 - A start with accounts in the database but without the accounting key logs a warning.
 - `accounting.seed_grace_seconds` follows `tracker.announce_interval_seconds` when that
   is shorter than 120 seconds, unless you set it. Before, the tracker refused to start.
+- A TLS file that is missing or cannot be read is named as the certificate or the key.
 - The tracker needs less memory for each worker.
 - The tracker raises its own limit on open files as far as the system allows,
   and warns if `network.max_connections` does not fit. The embedded library
