@@ -117,6 +117,10 @@ UDP does not need these places and goes on. More `max_connections` help if the
 memory allows it. Otherwise only a firewall or your provider can stop such an
 attack before it reaches the tracker.
 
+Up to about 5,000 networks at a time are counted almost always apart. With more, some
+share one count, and their slow clients can lose their places to each other: at
+10,000 networks about one in eight.
+
 The same rules apply to `max_concurrent_handshakes` and to
 remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
 first, not `max_connections`. A handshake needs about 50 KB of memory. One in which
