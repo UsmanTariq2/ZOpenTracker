@@ -496,6 +496,7 @@ pub const Server = struct {
         try self.reachability_tasks.await(self.io);
         try self.connection_tasks.await(self.io);
         try self.full_scrape_tasks.await(self.io);
+        for ([_]*ConnectionGroup{ &tracker_group, &management_group }) |group| for (group.listeners) |*item| item.reportRest();
         if (self.accounting) |pipeline| {
             pipeline.requestStopWithin(stop_times.forSaving(std.Io.Clock.awake.now(self.io).toMilliseconds() - stopped_at));
             try self.accounting_tasks.await(self.io);
@@ -633,7 +634,7 @@ pub const Server = struct {
     }
 
     fn http3Task(self: *Server, state: *Http3Listener) std.Io.Cancelable!void {
-        tls.prepareThread();
+        _ = tls.prepareThread();
         _ = self.background_started.fetchAdd(1, .release);
         defer self.destroyHttp3(state);
         const slot = switch (state.kind) {
@@ -643,6 +644,10 @@ pub const Server = struct {
         var generation = slot.generation.load(.acquire);
         var retry_at: u64 = 0;
         while (!self.stopping.load(.acquire)) {
+            if (!tls.prepareThread()) {
+                try self.io.sleep(.fromMilliseconds(50), .awake);
+                continue;
+            }
             state.engine.poll(50) catch |err| {
                 // Runtime fallback: stop advertising h3; HTTPS keeps serving.
                 log.err("HTTP/3 for {s} stopped working: {s}. Clients use HTTPS over TCP instead. Restart ZOpenTracker to turn HTTP/3 on again.", .{ state.kind.name(), @errorName(err) });
@@ -751,7 +756,7 @@ pub const Server = struct {
         group: *ConnectionGroup,
         worker_index: usize,
     ) std.Io.Cancelable!void {
-        tls.prepareThread();
+        _ = tls.prepareThread();
         _ = self.background_started.fetchAdd(1, .release);
         while (true) {
             const stopping = self.stopping.load(.acquire);
@@ -2132,7 +2137,7 @@ pub const Server = struct {
 
     /// Picks up renewed certificates, and warns before one expires.
     fn certificateTask(self: *Server) std.Io.Cancelable!void {
-        tls.prepareThread();
+        _ = tls.prepareThread();
         _ = self.background_started.fetchAdd(1, .release);
         var tick: u32 = 0;
         while (true) : (tick = (tick + 1) % certificate_check_seconds) {

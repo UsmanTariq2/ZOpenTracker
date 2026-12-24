@@ -301,7 +301,11 @@ fn mapAlignedWindows(len: usize, alignment: Alignment) ?[*]u8 {
         _ = ntdll.NtFreeVirtualMemory(process, @ptrCast(&base), &size, .{ .RELEASE = true });
         base = @ptrFromInt(start);
         size = len;
-        if (ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &size, .{ .RESERVE = true, .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS) return @ptrCast(base);
+        switch (ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &size, .{ .RESERVE = true, .COMMIT = true }, .{ .READWRITE = true })) {
+            .SUCCESS => return @ptrCast(base),
+            .CONFLICTING_ADDRESSES => {}, // Another thread was faster.
+            else => return null,
+        }
     }
     return null;
 }

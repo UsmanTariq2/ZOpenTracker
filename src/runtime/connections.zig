@@ -352,8 +352,9 @@ pub const Listener = struct {
         return connection;
     }
 
-    /// Reports a client that was not served for lack of memory. There can be
-    /// thousands a second.
+    /// Reports a client that was not served for lack of memory, or because of a
+    /// fault inside the TLS library, which mostly has the same cause. There can
+    /// be thousands a second.
     pub fn turnedAway(self: *Listener, err: anyerror, detail: []const u8) void {
         const count = self.counters.turned_away.note(self.now()) orelse return;
         self.reportTurnedAway(@errorName(err), detail, count);
@@ -371,6 +372,12 @@ pub const Listener = struct {
             detail,
             count,
         });
+    }
+
+    /// Reports those since the last line at once. For the end of the server.
+    pub fn reportRest(self: *Listener) void {
+        const count = self.counters.turned_away.count.swap(0, .monotonic);
+        if (count != 0) self.reportTurnedAway("as reported before", "", count);
     }
 
     /// Makes one waiting connection leave, to get its file back.
