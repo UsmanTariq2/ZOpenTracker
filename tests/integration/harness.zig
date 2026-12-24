@@ -929,12 +929,6 @@ pub const Harness = struct {
         };
     }
 
-    /// For what this system does not allow, with the output that shows it.
-    pub fn skip(what: []const u8, output: []const u8) error{SkipZigTest} {
-        std.debug.print("skipping: {s}: {s}\n", .{ what, std.mem.trim(u8, output, " \n") });
-        return error.SkipZigTest;
-    }
-
     /// Skips the test, with the reason, unless `argv` succeeds. It does exactly
     /// what the test needs from this system, and nothing with the tracker, so
     /// every failure after it is a real one. `what` is what is missing then.
