@@ -65,10 +65,10 @@ fixture because the temporary deployment has no anomalies. All other views
 exercise the live server. The HTTP test compares the three assets over TLS
 and checks authenticated access separately.
 
-On 23 December 2026 `bun run build` under Bun 1.5.0 produced the
-27,376-byte asset twice, byte for byte the same. Its SHA-256 is
-`255ae185f30fe599bcd8aabc3acc23e926dc13fe2218f616fa223802578aace7`.
-The nine client tests and the Brave browser run passed.
+On 24 December 2026 `bun run build` under Bun 1.5.0 produced the
+29,423-byte asset twice, byte for byte the same. Its SHA-256 is
+`33e21935318cddaf42d83fda3ec5cbc712d5e9f266321e53c68d631282c63ece`.
+The eleven client tests and the Brave browser run passed.
 Recheck after any source, lockfile or compiler change.
 
 The browser entry point is [main.tsx](../webui/main.tsx). Maintain executable
@@ -246,6 +246,13 @@ This is a subset of the management API.
 | Operations | Health, readiness, reload, TLS reload and shutdown | Status shows readiness. The dashboard does not issue lifecycle commands. Separate disruption warnings and confirmation are needed before exposing shutdown. |
 | Compatibility | Strict request parser and hand-written JSON responses | There is no generated cross-language request/response schema. Validate wire data before rendering and test route parity against the actual server. |
 
+The API sends times as Unix seconds, points as micropoints (1000000 is one point),
+ratios and multipliers as basis points (10000 is 1), and `4294967295` for a limit
+that is not set. The console shows a date and time in the time zone of the browser,
+points, plain numbers and "No limit" instead. Hold the pointer over a value to see
+what the API sent. No form of the console takes points. In the API, they are always
+micropoints.
+
 The API protects operator resources at one administrative privilege level.
 Hiding a button never narrows a token's authority. Large integer counters
 are preserved as decimal text using the JSON reviver's original source.
@@ -262,6 +269,7 @@ only safe integer IDs. Cursor strings remain opaque throughout.
 | [main.tsx](../webui/main.tsx) | Owns login, logout, expiry, page exit and route selection. |
 | [resource.tsx](../webui/resource.tsx) | Owns the cursor stack, cancellation of stale reads and refresh after a mutation. |
 | [views.tsx](../webui/views.tsx) | Renders status cards, tables and detail dialogs. Detail reads are cancelled when their dialog closes. |
+| [format.ts](../webui/format.ts) | Turns the values of the API into units for people, by the name of their field. Add new kinds of values here. |
 | [editor.tsx](../webui/editor.tsx) | Confirms changes and retains one pending request for retry. Closing the editor discards one-time results. |
 
 The client treats decoded data as untrusted. It verifies the success flag,
