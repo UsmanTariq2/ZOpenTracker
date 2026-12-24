@@ -16,6 +16,27 @@ const Goal = union(enum) {
     offset: u64,
 };
 
+/// The settings in `path` could not be read.
+pub fn describeUnreadable(io: std.Io, allocator: std.mem.Allocator, path: []const u8, err: anyerror) ![]const u8 {
+    const folder = std.fs.path.dirname(path) orelse ".";
+    return switch (err) {
+        error.FileNotFound => if (isEmpty(io, folder))
+            std.fmt.allocPrint(allocator, "The folder {s} is empty, so there are no settings. Delete it, and the next start creates a new one. If your data was in it, put that back from your backup instead.", .{folder})
+        else
+            std.fmt.allocPrint(allocator, "The settings file {s} does not exist. Put it back from your backup.", .{path}),
+        error.AccessDenied, error.PermissionDenied => std.fmt.allocPrint(allocator, "Cannot read the settings file {s}: permission denied. Start the tracker as the user that owns the file.", .{path}),
+        error.StreamTooLong => std.fmt.allocPrint(allocator, "The settings file {s} is larger than 1 MB, so it is something else.", .{path}),
+        else => std.fmt.allocPrint(allocator, "Cannot read the settings file {s}: {s}.", .{ path, @errorName(err) }),
+    };
+}
+
+fn isEmpty(io: std.Io, path: []const u8) bool {
+    var folder = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
+    defer folder.close(io);
+    var entries = folder.iterate();
+    return (entries.next(io) catch return false) == null;
+}
+
 /// `bytes` could not be parsed; the parser stopped at `offset`.
 pub fn describeParse(
     allocator: std.mem.Allocator,
@@ -74,6 +95,14 @@ pub fn describeInvalid(
     config: Config,
     err: anyerror,
 ) ![]const u8 {
+    if (err == error.SeedGraceTooLong) {
+        const place = try find(allocator, bytes, .{ .field = "accounting.seed_grace_seconds" });
+        return std.fmt.allocPrint(
+            allocator,
+            "{s} line {d}: \"accounting.seed_grace_seconds\" is {d}, but it cannot be more than \"tracker.announce_interval_seconds\", which is {d}. Lower it, or remove it to let it follow the interval.",
+            .{ path, if (place) |found| found.line else 1, config.seedGrace(), config.tracker.announce_interval_seconds },
+        );
+    }
     const hint = rule(err);
     const field = culprit(config, err) orelse
         return std.fmt.allocPrint(allocator, "{s}: {s}. {s}.", .{ path, @errorName(err), hint });
@@ -295,6 +324,7 @@ test "configuration errors name the field and its line" {
         .{ tls ++ "}},\n\"http3\": {\n\"max_connections\": 0}}", "line 7: \"http3.max_connections\" is not accepted (InvalidHttp3Config)" },
         // Fields that do not fit together, also with a value left out.
         .{ plain ++ "\"tracker\": {\n\"peer_timeout_seconds\": 60}}", "line 5: \"tracker.peer_timeout_seconds\" is not accepted (PeerTimeoutTooShort)" },
+        .{ plain ++ "\"tracker\": {\"announce_interval_seconds\": 60},\n\"accounting\": {\n\"seed_grace_seconds\": 120}}", "line 6: \"accounting.seed_grace_seconds\" is 120, but it cannot be more than \"tracker.announce_interval_seconds\", which is 60" },
         .{ plain ++ "\"network\": {\n\"tracker_tcp_port\": 7000},\n\"admin\": {\n\"port\": 7000}}", "\" is not accepted (InvalidAdminPort)" },
         .{ plain ++ "\"private\": {\n\"enabled\": true}}", "line 5: \"private.enabled\" is not accepted (PrivatePlaintext" },
         .{ "{\"version\": 2,\n\"tracker_tcp\": {}}", "line 2: \"tracker_tcp.transport\" is not accepted (MissingTlsConfiguration)" },

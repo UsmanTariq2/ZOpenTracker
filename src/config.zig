@@ -185,7 +185,8 @@ pub const Accounting = struct {
     maximum_batch: usize = 4096,
     commit_interval_milliseconds: u32 = 5000,
     database_busy_timeout_milliseconds: u32 = 100,
-    seed_grace_seconds: u32 = 120,
+    /// Null: 120, or the announce interval if that is shorter.
+    seed_grace_seconds: ?u32 = null,
     wal_checkpoint_bytes: u64 = 64 * 1024 * 1024,
     wal_checkpoint_interval_seconds: u32 = 60,
 };
@@ -277,6 +278,10 @@ pub const Config = struct {
 
     pub fn tcpTransport(self: Config) TcpTransport {
         return self.tracker_tcp.transport;
+    }
+
+    pub fn seedGrace(self: Config) u32 {
+        return self.accounting.seed_grace_seconds orelse @min(120, self.tracker.announce_interval_seconds);
     }
 
     pub fn validate(self: Config) !void {
@@ -466,10 +471,10 @@ pub const Config = struct {
             self.accounting.wal_checkpoint_bytes < 1024 * 1024 or
             self.accounting.wal_checkpoint_bytes > 1024 * 1024 * 1024 or
             self.accounting.wal_checkpoint_interval_seconds == 0 or
-            self.accounting.wal_checkpoint_interval_seconds > 3600 or
-            self.accounting.seed_grace_seconds >
-                self.tracker.announce_interval_seconds)
+            self.accounting.wal_checkpoint_interval_seconds > 3600)
             return error.InvalidAccountingLimit;
+        if (self.seedGrace() > self.tracker.announce_interval_seconds)
+            return error.SeedGraceTooLong;
         if (self.private.enabled and
             !self.accounting.enabled)
             return error.PrivateAccountingRequired;
@@ -593,6 +598,16 @@ pub fn planUdp(udp: Udp, host: UdpHost) UdpPlan {
     return .{ .sockets = sockets, .io_backend = io_backend, .batch_size = batch_size };
 }
 
+test "the seeding grace follows a short announce interval" {
+    var config: Config = .{ .version = 2, .tracker_tcp = .{ .transport = .plaintext } };
+    try std.testing.expectEqual(120, config.seedGrace());
+    config.tracker.announce_interval_seconds = 60;
+    try config.validate();
+    try std.testing.expectEqual(60, config.seedGrace());
+    config.accounting.seed_grace_seconds = 61;
+    try std.testing.expectError(error.SeedGraceTooLong, config.validate());
+}
+
 test "the database size limit has bounds" {
     var config: Config = .{ .version = 2 };
     for ([_]u32{ 0, 63, 8193 }) |gib| {
@@ -662,7 +677,7 @@ fn plaintextTestConfig() Config {
 
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| {
-        log.err("Cannot read the configuration file {s}: {s}.", .{ path, @errorName(err) });
+        log.err("{s}", .{try startup_error.describeUnreadable(io, allocator, path, err)});
         return err;
     };
     defer allocator.free(bytes);

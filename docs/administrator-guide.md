@@ -47,6 +47,12 @@ contains:
 If remote management uses different certificate paths, include those files as
 well.
 
+Only one tracker can use a database. While it runs it holds a lock on
+`zopentracker.db.running-lck`, and a second one refuses to start, also from another
+container that shares the folder. The system releases the lock when the process ends,
+even after a crash, so there is nothing to clean up. Do not delete the file while a
+tracker runs. Several trackers on one machine each need a folder and ports of their own.
+
 Run ZOpenTracker under a dedicated unprivileged operating-system account. That
 account needs:
 
@@ -222,7 +228,8 @@ next one: 6970 by default. Open it for UDP in the firewall.
 | `auto_register_public` | `true` | Allow unknown public hashes to create swarms. With private torrents, set it to `false`: otherwise a public announce for one is refused while any other hash is accepted, which shows that the torrent exists |
 
 `shards` must be a power of two from 4 through 65536.
-`peer_timeout_seconds` cannot be shorter than the announce interval.
+`peer_timeout_seconds` cannot be shorter than the announce interval, and
+`accounting.seed_grace_seconds` cannot be longer.
 
 `full_scrape` is disabled by default:
 
@@ -337,7 +344,7 @@ only while the table is full.
 | `maximum_batch` | `4096` | How many announces are taken from the queues at once, up to 4096 |
 | `commit_interval_milliseconds` | `5000` | How often announces are saved, up to 300000. A crash or power cut loses that much. Stops and completions are saved within about a second |
 | `database_busy_timeout_milliseconds` | `100` | How long one try to save waits while something else writes to the database, up to 1000. After ten tries in a row, private announces are refused until one succeeds |
-| `seed_grace_seconds` | `120` | How much later than the announce interval a client may announce and still get its seeding time in full. At most the announce interval |
+| `seed_grace_seconds` | automatic | How much later than the announce interval a client may announce and still get its seeding time in full. Without it, 120 or `tracker.announce_interval_seconds`, whichever is less. It cannot be more than that interval |
 | `wal_checkpoint_bytes` | `67108864` | Kept for older settings files. Every save is synced to the drive already |
 | `wal_checkpoint_interval_seconds` | `60` | The same |
 
@@ -836,12 +843,23 @@ runuser -u zopentracker -- zopentracker check && systemctl restart zopentracker
 ```
 
 An expired certificate counts as a problem, one that expires soon is only a
-warning. Whether the ports are free is not checked. The messages go to standard
+warning. A file that the tracker could not write to, or one that is in the way of the
+[conversion](#upgrade), is a problem too. Whether the ports are free is not checked. The messages go to standard
 error.
 
 ### Upgrade
 
-1. Make a backup as above with the version that is still installed, and copy the
+1. Stop the tracker and copy the whole folder `tracker-data/`. 0.3.x has no
+   `zopentracker backup`, and its database can only be copied while it is stopped:
+
+   ```sh
+   systemctl stop zopentracker
+   cd /var/lib/zopentracker
+   install -d -m 700 /mnt/backup/zopentracker
+   cp -a tracker-data /mnt/backup/zopentracker/before-upgrade
+   ```
+
+   From 0.4 on, you can instead make a [backup](#back-up) while it runs, and copy the
    other files.
 2. Replace the program, and run `zopentracker check` with the new one, as the
    user that runs the tracker. If the database must be converted, it says how much
@@ -895,8 +913,9 @@ systemctl start zopentracker
   starts with the old database, or completes the last step itself.
 - The old database stays as `zopentracker.db.unsplit`. Delete it when the tracker
   runs well.
-- **It cannot be undone**, except with that old file, without anything that
-  happened since.
+- **The only way back is that old file**, without anything that happened since. Stop the
+  tracker, move `zopentracker.db` and `zopentracker.db.p00` to `.p63` to another folder,
+  rename `zopentracker.db.unsplit` to `zopentracker.db`, and start again.
 - Afterwards the tracker starts only with all 65 files and names one that is missing.
 - A tracker with a database from 0.3.x converts it at its first start. Split it after that.
 
@@ -1138,7 +1157,8 @@ an explicit architectural decision.
 
 1. Read the logged startup error: configuration, schema and TLS validation
    all run before any listener opens.
-2. Confirm configured ports are free.
+2. Confirm that no other tracker runs in the same folder and that the configured
+   ports are free.
 3. Confirm the bind address exists and dual-stack uses `::`.
 4. Check filesystem access to `tracker-data/`, the history key, and TLS key.
 5. If a file such as `zopentracker.db.p05` is named as missing, older or newer: the

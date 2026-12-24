@@ -372,6 +372,7 @@ A client shows why the tracker refused it:
 | --- | --- |
 | `unregistered torrent` | The torrent is not registered |
 | `not permitted` | The user and the torrent share no group, or a ban applies |
+| `leeching disabled` | The user has to improve the ratio or seed what is owed first. Seeding still works |
 | `try again later` | Accounting cannot record the announce at the moment |
 | `request unavailable` | The passkey is wrong, revoked or expired, the user is disabled, or a limit was reached |
 

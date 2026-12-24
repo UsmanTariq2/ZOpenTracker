@@ -2,6 +2,7 @@
 const std = @import("std");
 const zt = @import("../root.zig");
 const database_split = @import("database_split.zig");
+const run_lock = @import("run_lock.zig");
 const embedded = @import("features").embedded;
 const log = zt.logging;
 
@@ -70,6 +71,8 @@ pub fn serveWith(
 
     var tokens = try loadConnectionTokens(io, allocator, config);
     defer tokens.deinit();
+    const running = try run_lock.acquire(io, allocator, config.data.database_file);
+    defer if (running) |file| file.close(io);
     try database_split.finish(io, allocator, config.data.database_file);
     try @import("database_upgrade.zig").run(io, allocator, config.data.database_file);
     var control_store = zt.control_store.ControlStore.openWithLimit(
@@ -159,6 +162,8 @@ pub fn serveWith(
                 .{@divFloor(end - wall_now, 3600)},
             );
     }
+    if (config.accounting.enabled and try missesKey(io, config.accounting.history_key_file, &control_store, &partitions))
+        log.warn("The accounting key {s} is missing, so the tracker makes a new one. The accounts were kept with the old key: every client in them now counts as a new one. If you have a backup of the key, stop the tracker and put it back.", .{config.accounting.history_key_file});
     var accounting_pipeline: ?zt.accounting_pipeline.Pipeline =
         if (config.accounting.enabled)
             try zt.accounting_pipeline.Pipeline.init(
@@ -172,7 +177,7 @@ pub fn serveWith(
                     .commit_interval_milliseconds = config.accounting.commit_interval_milliseconds,
                     .database_busy_timeout_milliseconds = config.accounting.database_busy_timeout_milliseconds,
                     .announce_interval_seconds = config.tracker.announce_interval_seconds,
-                    .seed_grace_seconds = config.accounting.seed_grace_seconds,
+                    .seed_grace_seconds = config.seedGrace(),
                     .wal_checkpoint_bytes = config.accounting.wal_checkpoint_bytes,
                     .wal_checkpoint_interval_seconds = config.accounting.wal_checkpoint_interval_seconds,
                 },
@@ -250,13 +255,34 @@ pub fn serveWith(
     try server.run();
 }
 
+/// The key is not there, but clients that it stands for are.
+fn missesKey(
+    io: std.Io,
+    path: []const u8,
+    store: *zt.control_store.ControlStore,
+    partitions: *zt.control_store.partitions.Set,
+) !bool {
+    if (std.Io.Dir.cwd().access(io, path, .{})) |_| return false else |err| if (err != error.FileNotFound) return false;
+    if (try hasClients(store)) return true;
+    for (partitions.files) |*file| if (try hasClients(file)) return true;
+    return false;
+}
+
+fn hasClients(store: *zt.control_store.ControlStore) !bool {
+    var tx = try store.read();
+    defer tx.deinit();
+    var clients = try zt.control_store.model.Clients.scan(&tx, .{}, .{});
+    defer clients.deinit();
+    return try clients.nextEntry() != null;
+}
+
 fn fileError(comptime what: []const u8, path: []const u8, err: anytype) @TypeOf(err) {
     log.err("Cannot use the " ++ what ++ " {s}: {s}.", .{
         path,
         switch (@as(anyerror, err)) {
             error.LockFileIsLink => "its lock file, with -lck at the end, is a link, which root does not follow. Find out who made it, then delete the link",
-            error.StorageFailure => zt.control_store.mdbx.lastErrorText(),
-            else => @errorName(err),
+            error.Busy => "a command such as zopentracker reset-admin or database split uses it. Start the tracker when that is done",
+            else => @import("commands.zig").reasonFor(err),
         },
     });
     return err;

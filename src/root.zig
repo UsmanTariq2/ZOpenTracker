@@ -58,6 +58,7 @@ test {
     _ = embedded;
     _ = commands;
     _ = @import("runtime/database_upgrade.zig");
+    _ = @import("runtime/run_lock.zig");
     _ = @import("core/maintenance.zig");
     _ = heap;
     _ = @import("core/reader_lock.zig");

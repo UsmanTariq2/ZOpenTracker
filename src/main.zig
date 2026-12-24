@@ -40,7 +40,6 @@ pub fn main(init: std.process.Init) u8 {
     if (!serving) return command(init, parsed, args);
     run(init) catch |err| {
         switch (err) {
-            error.InvalidDataDirectory => zt.logging.err("tracker-data must be a directory, but something else has that name here. Rename or move it.", .{}),
             error.UnknownSetup => zt.logging.err("The environment variable ZOPENTRACKER_SETUP can only be \"lan\". Correct it or leave it out.", .{}),
             else => {},
         }
@@ -83,7 +82,11 @@ fn run(init: std.process.Init) !void {
         if (!std.mem.eql(u8, setup, "lan")) return error.UnknownSetup;
         break :blk true;
     } else false;
-    if (try zt.bootstrap.ensureLocal(init.io, std.heap.smp_allocator, lan)) {
+    const first = zt.bootstrap.ensureLocal(init.io, std.heap.smp_allocator, lan) catch |err| {
+        zt.commands.explainFirstStart(init.io, init.arena.allocator(), err);
+        return err;
+    };
+    if (first) {
         // The start-up screen names the token's file itself.
         const created = if (lan) "settings for the local network and an administrator token" else "settings, a test certificate and an administrator token";
         zt.logging.screen("First start: created tracker-data with {s}.", .{created});

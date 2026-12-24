@@ -165,6 +165,15 @@ test "commands: a database of 0.3.2 is converted at the start, and is still ther
     const refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
     try t.check(refused.waitFor(20_000) != null, "the tracker started", .{});
     try t.expectContains(refused.log(), "that file exists already. It is never replaced");
+    // `check` knows, and leaves everything as it is.
+    try expect(try command(h, &.{"check"}), 1, &.{ "that file exists already", "Problems were found" });
+    try h.copyFile(kept, h.path("old.db"));
+    try h.deleteFile(kept);
+    _ = try h.bootstrap(h.path("other"), "admin");
+    try h.copyFile(h.path("other/zopentracker.db"), h.path(Site.database ++ ".upgrade"));
+    try expect(try command(h, &.{"check"}), 1, &.{ "another database has it", "Problems were found" });
+    try t.check(std.mem.eql(u8, old, try h.readFile(h.path(Site.database))) and h.exists(h.path(Site.database ++ ".upgrade")), "check changed files", .{});
+    try h.copyFile(h.path("old.db"), kept);
     try t.check(std.mem.eql(u8, old, try h.readFile(kept)) and std.mem.eql(u8, old, try h.readFile(h.path(Site.database))), "a file was changed", .{});
 }
 
@@ -210,6 +219,7 @@ test "commands: database split, and everything works with all of its files" {
     }
     try announce(site, passkeys[69], 2, 0, 1000);
     try announce(site, passkeys[69], 0, 300, 1000);
+    try t.expectNotContains(running.log(), "accounting key");
     try expect(try command(h, &.{ "database", "split" }), 1, &.{ "The tracker is running", "Nothing was changed" });
     try site.stop(running);
     try t.check(!h.exists(h.fmt("{s}.p00", .{database})), "a refused split made files", .{});
@@ -306,7 +316,9 @@ test "commands: database split, and everything works with all of its files" {
         try h.copyFile(h.path(h.fmt("copy.db{s}", .{end})), h.fmt("{s}{s}", .{ database, end }));
     }
     try expect(try command(h, &.{"check"}), 0, &.{"in 65 files"});
+    try h.deleteFile(h.path("tracker-data/accounting-history.key"));
     running = try site.start();
+    try t.expectContains(running.log(), "accounting-history.key is missing");
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
     try site.stop(running);
 }
@@ -316,6 +328,8 @@ test "commands: help, version and wrong command lines" {
     defer h.destroy();
     errdefer h.dumpLogs();
     try expect(try command(h, &.{"--help"}), 0, &.{ "zopentracker backup FILE", "zopentracker reset-admin NAME", "zopentracker check", "zopentracker database split" });
+    for ([_][]const u8{ "backup", "database" }) |name|
+        try expect(try command(h, &.{ name, "--help" }), 0, &.{ "zopentracker backup FILE", "into 65" });
     try expect(try command(h, &.{"--version"}), 0, &.{"zopentracker 0."});
     try expect(try command(h, &.{"serve"}), 2, &.{ "There is no command serve", "--help" });
     try expect(try command(h, &.{"backup"}), 2, &.{"needs the name of one new file"});
@@ -354,6 +368,9 @@ test "commands: check finds problems, changes nothing and needs no port" {
     try expect(try command(h, &.{"check"}), 0, &.{"Certificate    good until 20"});
     try h.writeFile(key, "not a key");
     try expect(try command(h, &.{"check"}), 1, &.{ "key.pem cannot be used", "Problems were found" });
+    try h.deleteFile(key);
+    try expect(try command(h, &.{"check"}), 1, &.{"key.pem cannot be used: the key file does not exist"});
+    try h.writeFile(key, "not a key");
     try h.writeFile(h.path("tracker-data/accounting-history.key"), "short");
     // Every problem at once.
     try expect(try command(h, &.{"check"}), 1, &.{ "key.pem cannot be used", "accounting-history.key is damaged" });
@@ -758,6 +775,7 @@ test "commands: a tracker in another PID namespace counts as running" {
     const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
     try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 1, &.{ "The tracker is running", "Nothing was changed" });
     _ = try site.api.get("health");
+    try refuseStart(h, h.root, &.{"A tracker is already running in the folder"});
     running.forceKill();
 }
 
@@ -833,4 +851,96 @@ test "commands: a failed write while the database opens is an error, not a crash
         failures += 1;
     } else return t.fail("every reset failed", .{});
     try t.check(failures > 0, "no write failed", .{});
+}
+
+test "commands: a second tracker with the same database does not start" {
+    const h = try Harness.create("second");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    var site = try Site.init(h);
+    const running = try site.start();
+    // Everything but the database is its own.
+    const ports = try h.freePorts(2);
+    h.setJson(&site.config, "network.tracker_tcp_port", ports[0]);
+    h.setJson(&site.config, "network.tracker_udp_port", ports[0]);
+    h.setJson(&site.config, "admin.port", ports[1]);
+    try h.writeJsonValue(h.path(Site.config_file), site.config);
+    const refused = try h.spawn("refused", &.{h.tracker}, .{ .cwd = h.root });
+    try t.check(refused.waitFor(20_000) != null, "a second tracker started", .{});
+    try t.expectContains(refused.log(), "A tracker is already running in the folder");
+    try t.expectContains(refused.log(), h.root);
+    try expect(try command(h, &.{"check"}), 0, &.{"The tracker can start"});
+    try expect(try command(h, &.{ "backup", "b.db" }), 0, &.{});
+
+    // A crash leaves nothing that is in the way.
+    running.forceKill();
+    site.api.port = ports[1];
+    const after = try site.start();
+    after.forceKill();
+
+    // Of two at the same moment, one runs.
+    const both = [_]*t.Process{
+        try h.spawn("one", &.{h.tracker}, .{ .cwd = h.root }),
+        try h.spawn("two", &.{h.tracker}, .{ .cwd = h.root }),
+    };
+    for (0..600) |_| {
+        if (both[0].exited() or both[1].exited()) break;
+        t.sleepMs(h.io, 50);
+    }
+    const winner = both[@intFromBool(both[0].exited())];
+    try h.waitHealthy(winner, site.api);
+    const loser = both[@intFromBool(!both[0].exited())];
+    try t.check(!winner.exited() and loser.exited(), "both or none run", .{});
+    try t.expectContains(loser.log(), "A tracker is already running");
+    try site.stop(winner);
+}
+
+/// Starts the tracker in `folder`, which it must refuse with these texts.
+fn refuseStart(h: *Harness, folder: []const u8, texts: []const []const u8) !void {
+    const p = try h.spawn("refused", &.{h.tracker}, .{ .cwd = folder });
+    const term = p.waitFor(20_000) orelse return t.fail("the tracker started", .{});
+    try t.check(!term.success(), "the tracker ended well", .{});
+    for (texts) |text| try t.expectContains(p.log(), text);
+}
+
+test "commands: a start without its folder or settings names them" {
+    const h = try Harness.create("no-folder");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const unfinished = try h.mkdir("unfinished");
+    _ = try h.mkdir("unfinished/.tracker-data.initializing");
+    try refuseStart(h, unfinished, &.{ unfinished, ".tracker-data.initializing", "delete that folder" });
+    const empty = try h.mkdir("empty");
+    const data = try h.mkdir("empty/tracker-data");
+    try refuseStart(h, empty, &.{"The folder tracker-data is empty"});
+    try h.writeFile(h.fmt("{s}/zopentracker.db", .{data}), "");
+    try refuseStart(h, empty, &.{"tracker-data/zopentracker.json does not exist"});
+    // Permissions stop neither root nor, in this way, Windows.
+    if (is_windows or (t.is_linux and std.os.linux.geteuid() == 0)) return;
+    const locked = try h.mkdir("locked");
+    try std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o500), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(h.io, locked, .fromMode(0o700), .{}) catch {};
+    try refuseStart(h, locked, &.{ "Cannot create the folder tracker-data in", locked, "permission denied" });
+}
+
+test "commands: check finds files that the tracker cannot write to" {
+    const h = try Harness.create("read-only");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    if (is_windows or (t.is_linux and std.os.linux.geteuid() == 0)) return error.SkipZigTest;
+    const site = try Site.init(h);
+    try site.stop(try site.start());
+    const cwd = std.Io.Dir.cwd();
+    const database = h.path(Site.database);
+    try cwd.setFilePermissions(h.io, database, .fromMode(0o400), .{});
+    try expect(try command(h, &.{"check"}), 1, &.{ "must write to tracker-data/zopentracker.db, but cannot", "Problems were found" });
+    try refuseStart(h, h.root, &.{"zopentracker.db: permission denied"});
+    try cwd.setFilePermissions(h.io, database, .fromMode(0o600), .{});
+    // The lock files are there, so the folder matters only without them.
+    const folder = h.path("tracker-data");
+    try h.deleteFile(h.fmt("{s}.running-lck", .{database}));
+    try cwd.setFilePermissions(h.io, folder, .fromMode(0o500), .{});
+    defer cwd.setFilePermissions(h.io, folder, .fromMode(0o700), .{}) catch {};
+    try expect(try command(h, &.{"check"}), 1, &.{"must create files in the folder tracker-data"});
+    try refuseStart(h, h.root, &.{"permission denied"});
 }

@@ -90,6 +90,7 @@ For programs that use the API:
 
 ### Added
 
+- A second tracker with the same database refuses to start and names the folder.
 - Commands for the program itself. Without arguments it still runs the tracker.
   - `zopentracker check` checks the settings, certificates and database, also while
     the tracker runs. The exit status is 0 if all is well and 1 if not.
@@ -99,9 +100,9 @@ For programs that use the API:
     other works, and ends the older ones. The tracker must be stopped.
   - `zopentracker database split` divides the database of a very large site into 65
     files, so that accounting can write to several at a time. Most sites never need
-    it, and it cannot be undone. The tracker must be stopped. See
+    it, and the only way back is the old file. The tracker must be stopped. See
     [the guide](docs/administrator-guide.md#split-a-very-large-database).
-  - `--help` and `--version`.
+  - `--help`, also after a command, and `--version`.
   - On Linux, root is refused if the data belongs to another user, or others can
     write to its folder, and is shown what to run instead.
 - Local networks: an optional `local_network` block for trackers on a company or home
@@ -137,6 +138,12 @@ For programs that use the API:
 - The terminal output is new. The start shows the announce URLs, who can reach the
   tracker, the admin console and, until you delete it, the file with the first admin
   token. A repeated warning appears once a minute with a count.
+- A start without the right to write, or without a settings file, names the folder or
+  file and says what to do.
+- A start with accounts in the database but without the accounting key logs a warning.
+- `accounting.seed_grace_seconds` follows `tracker.announce_interval_seconds` when that
+  is shorter than 120 seconds, unless you set it. Before, the tracker refused to start.
+- A TLS file that is missing or cannot be read is named as the certificate or the key.
 - The tracker needs less memory for each worker.
 - The tracker raises its own limit on open files as far as the system allows,
   and warns if `network.max_connections` does not fit. The embedded library
