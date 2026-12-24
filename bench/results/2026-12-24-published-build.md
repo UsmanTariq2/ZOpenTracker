@@ -70,8 +70,8 @@ renewals per second: the median of five runs with 8 million announces each, betw
 
 ## TLS connections
 
-Resident memory for each of 1,000 connections over loopback, one run each, with the
-default settings except for longer timeouts and no rate limits. The client's first
+At commit 1a43898: resident memory for each of 1,000 connections over loopback, one run
+each, with the default settings except for longer timeouts and no rate limits. The client's first
 message had 1.5 KB:
 
 | The client | OpenSSL 4 build | `linux-musl-standard` |

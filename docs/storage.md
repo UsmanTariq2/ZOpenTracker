@@ -110,8 +110,9 @@ Binary size, stripped, `-Doptimize=small -Dtls-backend=mbedtls
 Accounting throughput of the published build, median of five runs. Every session
 announces once per commit, so no two announces share a write, and every commit is
 synced. Ryzen 7 9700X, WD Blue SN5000 NVMe drive, btrfs with zstd compression, with
-other work on the drive at the same time. [Storage in several files](storage-partitions.md#what-it-is-good-for)
-has the ranges, and the results after a split:
+other work on the drive at the same time. The page about the
+[split](storage-partitions.md#what-it-is-good-for) has the ranges, and the results
+after it:
 
 | Workload | Announces/s |
 | --- | ---: |
@@ -124,9 +125,9 @@ has the ranges, and the results after a split:
 - The benchmark covers the queue, reducer, database writes and the final drain.
   It excludes networking and TLS.
 
-**Memory,** with a build for speed. Sessions that announce every 30 minutes, for 40 seconds, with the
-memory of the process limited (Linux cgroup, no swap) once all sessions exist. The
-last column is the median time of a commit, as the upper bound of its bucket:
+**Memory,** with a build for speed. Sessions that announce every 30 minutes, for 40
+seconds, with the memory of the process limited (Linux cgroup, no swap) once all
+sessions exist. The last column is the median time of a commit, as the upper bound of its bucket:
 
 | Sessions | Announces/s | Limit | File | Result | Commit |
 | ---: | ---: | ---: | ---: | --- | ---: |

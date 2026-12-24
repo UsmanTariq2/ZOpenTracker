@@ -153,7 +153,8 @@ far as the system allows. If that is not enough for `max_connections`, it says
 so in the log and accepts fewer. The systemd unit in `deploy/` sets
 `LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus what it has sent
 of its request, up to 16 KB. TLS adds 30 to 50 KB, or 50 to 60 KB during the
-handshake, and at most 90 KB if the client sends an unusually large one. The system needs memory of its own for each connection.
+handshake, and at most 90 KB if the client sends an unusually large one. The system
+needs memory of its own for each connection.
 
 On Linux, the number of waiting connections has no effect on speed. Windows and
 macOS look at all of them for each event, so there the tracker gets slower with
