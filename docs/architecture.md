@@ -92,17 +92,15 @@ some of their requests take long. A full scrape can take as long as its client
 wants, up to the write timeout, so it moves to a thread of its own.
 
 Linux uses epoll. Elsewhere one of the waiting workers calls `poll` or
-`WSAPoll` for all, which looks at every waiting socket each time. With 16
-threads and 10,000 waiting connections, epoll served 285,000 connections a
-second in a bare test and poll 21,000. `-Dpoll` builds a Linux tracker with
+`WSAPoll` for all, which looks at every waiting socket each time, so it gets
+slower the more connections wait. `-Dpoll` builds a Linux tracker with
 poll. The integration suites run a part of their tests with it, so that
 path is tested on Linux too.
 
-All tracker workers wait on one epoll and accept from one socket. One epoll passes
-on about 2.4 million events per second with 16 threads, however many wait, so it
-is the first limit to expect for HTTP on very large machines. In a bare test, 16
-workers with two epolls and two `SO_REUSEPORT` sockets accepted 30 percent more
-connections. The tracker does not do that: the places and the limits per network
+All tracker workers wait on one epoll and accept from one socket. That epoll is the
+first limit to expect for HTTP on very large machines. Two epolls with two
+`SO_REUSEPORT` sockets would accept more connections, but the tracker does not do
+that: the places and the limits per network
 would have to be divided, and any program of the same user could join the port.
 
 ## Transport and encryption

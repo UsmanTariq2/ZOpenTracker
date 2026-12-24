@@ -122,11 +122,12 @@ attack before it reaches the tracker.
 
 Up to about 5,000 networks at a time are counted almost always apart. With more, some
 share one count, and their slow clients can lose their places to each other: at
-10,000 networks about one in eight.
+10,000 networks an estimated 4 to 8 percent.
 
 The same rules apply to `max_concurrent_handshakes` and to
 remote management. With HTTPS, such an attack meets `max_concurrent_handshakes`
-first, not `max_connections`. A handshake needs about 50 KB of memory. One in which
+first, not `max_connections`. A handshake needs 50 to 60 KB of memory
+([result](../bench/results/2026-12-24-published-build.md#tls-connections)). One in which
 the client sends more than 32 KB is ended; honest ones need about 2 KB.
 
 Waiting tracker connections together may hold a quarter of the memory that the system or
@@ -141,8 +142,8 @@ away from it. The same is true of many clients behind one public address, as wit
 the NAT of a provider or a company: they share one place in the count.
 
 HTTP/3 has a limit of its own, `http3.max_connections`, which also bounds the memory
-of its handshakes. 256 clients, the most it can be, that stopped halfway through a
-handshake of 64 KB took 30 MB.
+of its handshakes: about 30 MB for 256 clients, the most it can be, in a test during
+development.
 
 `zopentracker_connection_rejected_total` counts every connection closed for lack of
 room or memory.
@@ -151,8 +152,9 @@ Every connection is an open file. At start, ZOpenTracker raises its own limit as
 far as the system allows. If that is not enough for `max_connections`, it says
 so in the log and accepts fewer. The systemd unit in `deploy/` sets
 `LimitNOFILE=65536`. A connection that waits needs about 1 KB, plus what it has sent
-of its request, up to 16 KB. TLS adds 30 to 50 KB, or up to 90 KB during the
-handshake. The system needs memory of its own for each connection.
+of its request, up to 16 KB. TLS adds 30 to 50 KB, or 50 to 60 KB during the
+handshake, and at most 90 KB if the client sends an unusually large one. The system
+needs memory of its own for each connection.
 
 On Linux, the number of waiting connections has no effect on speed. Windows and
 macOS look at all of them for each event, so there the tracker gets slower with
@@ -849,8 +851,8 @@ error.
 4. Verify health, readiness, status, and a test announce.
 
 **From 0.3 to 0.4** the first start converts the database before it opens any
-port. 2 million rows of history took about 10 seconds on an NVMe drive. The log
-shows the progress and the time left every 5 seconds.
+port. In a test during development, 2 million rows of history took about 10 seconds on
+an NVMe drive. The log shows the progress and the time left every 5 seconds.
 
 - The new file is built beside the old one as `zopentracker.db.upgrade`. It is
   usually much smaller. The space is checked first: if there is too little, the
@@ -1036,7 +1038,8 @@ others are calculated from them:
   The default `max_peers` of 20,000,000 therefore needs an estimated 7.4 GB. That is
   cautious, because the 370 bytes include up to 27 MB of the idle tracker, which are
   needed only once. Without them it is 343 bytes per peer.
-- **Memory of a private tracker:** 0.5 GB plus 1.25 GB for each million sessions.
+- **Memory of a private tracker:** 0.5 GB plus 1.25 GB for each million sessions,
+  rounded up from [tests](storage.md#measurements) with a build for speed.
   A session is one client on one torrent. Of each 1.25 GB, about 0.35 GB is the peers and
   0.9 GB the database file, which is fastest when it fits in memory.
   - It also works with less: 2 million sessions kept up with 600 MB for the
@@ -1061,12 +1064,9 @@ others are calculated from them:
   within about 30 seconds after `peer_timeout_seconds`, whatever the number of
   peers, swarms and shards. Replies leave it out as soon as the timeout has
   passed; scrape and status counts can include it for those 30 seconds. If very
-  many peers vanish at once, add the time to remove them, roughly one second
-  for each 10 million in a test of the peer store alone.
+  many peers vanish at once, add the time to remove them.
 - **Cost of expiry:** one thread does it. Its work follows the number of
-  announces, not the population: 35 to 100 ns for each announce with up to 10
-  peers per swarm, less in large swarms. At 300 million peers and 1,800 seconds
-  that is an estimated 1 to 5 percent of one core.
+  announces, not the population.
 
 Scaling properties:
 
@@ -1102,11 +1102,10 @@ Measured with builds for Linux on a machine with 8 cores and 16 threads:
   | 512 + 512 | 36 MB | 22 MB |
   | 1,024 + 1,024 | 53 MB | 39 MB |
 
-- 1,024 + 1,024 workers started 60 times without an error, in 0.1 seconds, the
-  slowest in 0.3. Idle, they used 7 percent of one CPU.
-- With `udp.io_backend = "uring"`, each UDP worker needs 2.5 MB more: 2.5 GB for 1,024.
-- The lock for the access rules, which every announce takes, gets faster with
-  more threads, up to all 16.
+- With `udp.io_backend = "uring"`, each UDP worker needs up to 2.5 MB more: 2.5 GB for
+  1,024. Most of it is half of `udp.receive_buffer_bytes`, at most 2 MB.
+- The lock for the access rules, which every announce takes, is made so that
+  threads do not wait for each other.
 - More workers than CPUs cost speed. With 1,024 UDP workers on 8 busy CPUs,
   answers came too late for many clients.
 
@@ -1115,9 +1114,9 @@ threads, more than one processor, or a fast network card. What we expect there:
 
 - UDP grows with the number of workers until the network card or the kernel's
   network code is the limit.
-- HTTP and HTTPS workers share one queue in the kernel, which passes on about 2.4
-  million events per second. That is enough for about 1 million short
-  connections per second. TLS handshakes need far more CPU time than that queue.
+- HTTP and HTTPS workers share one queue in the kernel, which is the first limit to
+  expect for many short HTTP connections. TLS handshakes need far more CPU time than
+  that queue.
 - Private tracking is reduced by one thread and written to the database by another,
   whatever the number of workers. After a
   [split](#split-a-very-large-database) there are up to four such pairs, one for

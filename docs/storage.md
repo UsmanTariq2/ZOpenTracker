@@ -85,8 +85,7 @@ test suite.
 - `mdbx_env_copy` gives a consistent, compacted online backup.
 - A single amalgamated C file with no threads or global constructors. It
   builds unmodified with `zig cc` for every target the tracker ships.
-- It saved 348–406 KB per binary, and the accounting pipeline was about 4.7x
-  faster than with SQLite in the best case (numbers below).
+- It saved 348–406 KB per binary (numbers below).
 
 Trade-offs accepted:
 
@@ -108,30 +107,27 @@ Binary size, stripped, `-Doptimize=small -Dtls-backend=mbedtls
 | aarch64-linux | 1,730,096 | 1,323,840 | 406,256 (23.5%) |
 | x86_64-windows | 2,241,024 | 1,854,464 | 386,560 (17.2%) |
 
-Accounting throughput of 0.3.1 and 0.4.0, `zig build bench-accounting`, both built for
-speed. [The results of the published build](storage-partitions.md#what-it-is-good-for),
-which keeps the safety checks, are 393,000 announces per second with 100,000 sessions,
-206,000 with 500,000 and 104,000 with 2 million, as medians of other days. Every session
+Accounting throughput of the published build, median of five runs. Every session
 announces once per commit, so no two announces share a write, and every commit is
-synced. Ryzen 7 9700X, WD Blue SN5000 NVMe drive, btrfs with zstd compression,
-2026-12-22 and 23. Other work used the drive at the same time. Where there is a
-range, it is the lowest and highest of several runs:
+synced. Ryzen 7 9700X, WD Blue SN5000 NVMe drive, btrfs with zstd compression, with
+other work on the drive at the same time. The page about the
+[split](storage-partitions.md#what-it-is-good-for) has the ranges, and the results
+after it:
 
-| Workload | 0.3.1, announces/s | 0.4.0, announces/s |
-| --- | ---: | ---: |
-| 100,000 sessions, 5,000 users, 10,000 torrents | 9,100 – 10,300 | 309,000 – 338,000 |
-| The same with a bonus policy on | 7,300 – 10,100 | 256,000 – 262,000 |
-| 500,000 sessions, 25,000 users, 50,000 torrents | 4,000 – 4,800 | 298,000 |
-| 2,000,000 sessions | Not measured | 78,000 |
+| Workload | Announces/s |
+| --- | ---: |
+| 100,000 sessions, 5,000 users, 10,000 torrents | 393,000 |
+| 500,000 sessions, 25,000 users, 50,000 torrents | 206,000 |
+| 2,000,000 sessions, 100,000 users, 200,000 torrents | 104,000 |
 
 - These are upper limits. With 2 million sessions and one announce every 30 minutes,
   a tracker gets 1,111 announces per second.
 - The benchmark covers the queue, reducer, database writes and the final drain.
   It excludes networking and TLS.
 
-**Memory.** Sessions that announce every 30 minutes, for 40 seconds, with the
-memory of the process limited (Linux cgroup, no swap) once all sessions exist. The
-last column is the median time of a commit, as the upper bound of its bucket:
+**Memory,** with a build for speed. Sessions that announce every 30 minutes, for 40
+seconds, with the memory of the process limited (Linux cgroup, no swap) once all
+sessions exist. The last column is the median time of a commit, as the upper bound of its bucket:
 
 | Sessions | Announces/s | Limit | File | Result | Commit |
 | ---: | ---: | ---: | ---: | --- | ---: |

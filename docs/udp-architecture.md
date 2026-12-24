@@ -122,11 +122,10 @@ recv (backend) -> parse in place -> connect?  -> connect sketch -> issue ID -> r
   which shows how evenly they were spread.
 - **Policy lock.** Every announce reads the policy under a shared lock
   (`core/reader_lock.zig`). Each thread counts itself in a cache line of its
-  own, and a change of the policy, which is rare, looks at all 512 of them
-  (0.4 µs). A plain `RwLock` allows about 30 million reads per second on 8 or
-  16 threads and does not get faster with more; this lock allowed 1,700 million
-  on 16. At 8 workers an announce costs the same with either. The difference
-  counts on machines with many more cores.
+  own, and a change of the policy, which is rare, looks at all 512 of them.
+  All readers of a plain `RwLock` change the same counter, so it does not get
+  faster with more threads. At 8 workers an announce costs the same with either.
+  The difference counts on machines with many more cores.
 
 ## Connection IDs
 
