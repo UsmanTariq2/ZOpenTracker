@@ -867,9 +867,9 @@ shows the progress and the time left every 5 seconds.
   damaged, nothing is converted: restore your backup.
 - Clients that are seeding lose the seeding time between their last announce
   before the stop and the first one after it, as at every restart.
-- Settings that `init` wrote contain `"max_concurrent_handshakes": 512`, and that
-  number stays in force. Remove the line to get the new default, which withstands
-  attacks from more networks.
+- Settings made from the example file of 0.3 contain old defaults, which stay in
+  force: `"max_concurrent_handshakes": 512`, `"queue_capacity": 4096` and
+  `"commit_interval_milliseconds": 100`. Remove these lines to get the new ones.
 
 ### Split a very large database
 
