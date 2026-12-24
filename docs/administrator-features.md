@@ -239,7 +239,7 @@ are evaluated without blocking announce workers on database I/O.
 
 | Request | Purpose |
 |---|---|
-| `GET bonus/users/<user>` | Show point balance and bonus history |
+| `GET bonus/users/<user>` | Show the point balance, and the sums of points earned, adjusted and spent |
 | `POST bonus {"user","action":"grant"\|"deduct","micropoints","upload_credit_bytes":null,"reason"}` | Audited manual grant or deduction |
 | `POST bonus {"user","action":"redeem","micropoints","upload_credit_bytes","reason"}` | Convert points into upload credit |
 | `GET bonus-policy` | Show accrual/redemption policy |

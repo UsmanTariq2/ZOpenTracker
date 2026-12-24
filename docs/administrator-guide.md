@@ -623,7 +623,8 @@ An error that is in both numbers cannot be found.
   announces are saved. A client that seeds until its deadline is not marked early.
 - Points for seeding time come after about one announce interval, and then up to
   30 minutes later. They are calculated for half hours, so that a late announce
-  can still count. The bonus history has one entry per user and day for them.
+  can still count. `GET bonus/users/<user>` shows the balance and the sums, but not
+  the single entries.
 
 **What is deleted.** The record of a client goes when the tracker has run for 30 days
 since its last announce, but never while it has an open or missed obligation. If it
