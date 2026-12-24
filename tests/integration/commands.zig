@@ -65,6 +65,12 @@ const Site = struct {
         return p;
     }
 
+    /// `Process.stop` would end it at once on Windows, and what it had not yet
+    /// saved would be missing.
+    fn stop(s: Site, p: *t.Process) !void {
+        return t.stopGraceful(s.api, p);
+    }
+
     /// How many of user-0, user-1, ... exist. A gap would mean that a backup
     /// has a later change but not an earlier one.
     fn users(s: Site) !usize {
@@ -152,7 +158,7 @@ test "commands: a database of 0.3.2 is converted at the start, and is still ther
     try t.expectContains(try site.api.get("audit"), "\"operation\":\"database.upgrade\"");
     // 0.3.2 found a difference here: bob's download ended with `stopped`.
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
-    second.stop(10_000);
+    try site.stop(second);
 
     // An old file in the way is never replaced.
     try h.writeFile(h.path(Site.database), old);
@@ -205,7 +211,7 @@ test "commands: database split, and everything works with all of its files" {
     try announce(site, passkeys[69], 2, 0, 1000);
     try announce(site, passkeys[69], 0, 300, 1000);
     try expect(try command(h, &.{ "database", "split" }), 1, &.{ "The tracker is running", "Nothing was changed" });
-    running.stop(10_000);
+    try site.stop(running);
     try t.check(!h.exists(h.fmt("{s}.p00", .{database})), "a refused split made files", .{});
     const old = try h.readFile(database);
 
@@ -251,13 +257,13 @@ test "commands: database split, and everything works with all of its files" {
     try h.writeFile(h.path("other.db.p05"), "keep");
     try expect(try command(h, &.{ "backup", "other.db" }), 1, &.{"other.db.p already exist"});
     try t.check(!h.exists(h.path("other.db")) and std.mem.eql(u8, "keep", try h.readFile(h.path("other.db.p05"))), "a refused backup changed files", .{});
-    running.stop(10_000);
+    try site.stop(running);
     running = try site.start();
     try t.expectContains(try site.api.get("accounting/users/user-69"), "\"raw_uploaded\":500");
     try t.expectContains(try site.api.get("accounting/users/user-69"), "\"credited_uploaded\":507");
     try t.expectContains(try site.api.get("accounting/users/user-1"), "\"snatches\":1");
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
-    running.stop(10_000);
+    try site.stop(running);
 
     // Without one of the files nothing starts, and nothing is created.
     const one = h.fmt("{s}.p05", .{database});
@@ -280,7 +286,7 @@ test "commands: database split, and everything works with all of its files" {
     try expect(try command(h, &.{"check"}), 0, &.{ "zopentracker.db.p64: not a part of the database", "The tracker can start" });
     var warned = try site.start();
     try t.expectContains(warned.log(), "zopentracker.db.p64: not a part of the database");
-    warned.stop(10_000);
+    try site.stop(warned);
     try h.deleteFile(extra);
     const whole = try h.readFile(database);
     try h.copyFile(h.fmt("{s}.unsplit", .{database}), database);
@@ -290,7 +296,7 @@ test "commands: database split, and everything works with all of its files" {
     // The administrator is in the main file.
     try expect(try command(h, &.{ "reset-admin", "admin" }), 0, &.{"has a new token"});
     const fresh = site.with(try h.readFile(h.path(Site.token_file)));
-    (try fresh.start()).stop(10_000);
+    try fresh.stop(try fresh.start());
 
     // The whole backup, put in place.
     for (0..65) |i| {
@@ -300,7 +306,7 @@ test "commands: database split, and everything works with all of its files" {
     try expect(try command(h, &.{"check"}), 0, &.{"in 65 files"});
     running = try site.start();
     try t.expectContains(try site.api.get("accounting/reconcile"), "\"consistent\":true");
-    running.stop(10_000);
+    try site.stop(running);
 }
 
 test "commands: help, version and wrong command lines" {
@@ -327,7 +333,7 @@ test "commands: check finds problems, changes nothing and needs no port" {
     var site = try Site.init(h);
     const running = try site.start();
     try expect(try command(h, &.{"check"}), 0, &.{ "Settings       good", "Database       good", "Accounting key good", "The tracker can start" });
-    running.stop(10_000);
+    try site.stop(running);
 
     const config_before = try h.readFile(h.path(Site.config_file));
     const database_before = try h.readFile(h.path(Site.database));
@@ -406,7 +412,7 @@ test "commands: a backup under load is consistent, and a restored one starts" {
         try expect(try command(h, &.{ "backup", "locked/new.db" }), 1, &.{ "Cannot write the backup", "permission denied" });
         try t.check(try entries(h, locked) == 0, "a failed backup left files", .{});
     }
-    running.stop(10_000);
+    try site.stop(running);
 
     // Restore the last copy beside the old lock file and start.
     try h.deleteFile(h.path(Site.database));
@@ -416,7 +422,7 @@ test "commands: a backup under load is consistent, and a restored one starts" {
     const users = try site.users();
     try t.check(users >= before and users <= created, "the copy has {d} users; {d} existed before it and {d} after", .{ users, before, created });
     _ = try site.api.post("users", .{ .name = "after-restore" }, null);
-    restored.stop(10_000);
+    try site.stop(restored);
 }
 
 test "commands: reset-admin needs a stopped tracker and changes one administrator" {
@@ -460,7 +466,7 @@ test "commands: reset-admin needs a stopped tracker and changes one administrato
     const audit = try site.api.get("audit");
     try t.expectContains(audit, "\"operation\":\"admin.reset\"");
     try t.expectNotContains(audit, token);
-    running.stop(10_000);
+    try site.stop(running);
     try t.expectNotContains(running.log(), token);
 
     if (t.is_linux and std.os.linux.geteuid() != 0) {
@@ -472,7 +478,7 @@ test "commands: reset-admin needs a stopped tracker and changes one administrato
     }
     running = try site.start();
     _ = try fresh.get("health");
-    running.stop(10_000);
+    try site.stop(running);
 }
 
 // Needs a file system of its own, so Linux user namespaces.
@@ -484,7 +490,7 @@ test "commands: a full disk stops backup and reset-admin without damage" {
     _ = try h.requireTool("unshare");
     const site = try Site.init(h);
     const running = try site.start();
-    running.stop(10_000);
+    try site.stop(running);
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount" };
     _ = try h.mkdir("small");
     const probe = try h.run(&(isolated ++ [_][]const u8{ "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", h.path("small") }), 10_000);
@@ -559,7 +565,7 @@ test "commands: root leaves the data of another user alone" {
     const probe = try h.run(&(isolated ++ [_][]const u8{ "sh", "-c", "runuser -u daemon -- true && setpriv --reuid=12345 --regid=12345 --clear-groups -- true" }), 10_000);
     if (!probe.ok()) return Harness.skip("no user namespace with a range of users", probe.output);
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
 
     // A tmpfs of its own for each run, so nothing with foreign owners is left.
     try h.writeFile(h.path("root.sh"),
@@ -711,7 +717,7 @@ test "commands: a backup to a network drive" {
     errdefer h.dumpLogs();
     for ([_][]const u8{ "unshare", "fuse-overlayfs" }) |tool| _ = try h.requireTool(tool);
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
     _ = try h.mkdir("drive");
     try h.writeFile(h.path("drive.sh"),
         \\mount -t tmpfs -o mode=755 tmpfs drive && mkdir drive/lower drive/upper drive/work drive/mount || exit 90
@@ -758,7 +764,7 @@ test "commands: reset-admin never deletes a token that may be the only valid one
     errdefer h.dumpLogs();
     _ = try h.requireTool("strace");
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
     const token_path = h.path(Site.token_file);
     var uncertain: usize = 0;
     var finished = false;
@@ -780,8 +786,8 @@ test "commands: reset-admin never deletes a token that may be the only valid one
         try t.check(step > 1 or !finished, "strace injected no error: is the lock file opened by another name?", .{});
         if (finished or t.contains(p.log(), "not certain")) {
             // The file has the token that works now.
-            const running = try site.with(try h.readFile(token_path)).start();
-            running.stop(10_000);
+            const changed = site.with(try h.readFile(token_path));
+            try changed.stop(try changed.start());
             try h.deleteFile(token_path);
             if (!finished) uncertain += 1;
         } else {
@@ -802,7 +808,7 @@ test "commands: a failed write while the database opens is an error, not a crash
     errdefer h.dumpLogs();
     _ = try h.requireTool("strace");
     const site = try Site.init(h);
-    (try site.start()).stop(10_000);
+    try site.stop(try site.start());
     const original = try h.readFile(h.path(Site.database));
     const calls = "pwrite64,pwritev,fdatasync,fsync,ftruncate";
     var failures: usize = 0;
