@@ -1224,21 +1224,25 @@ pub fn bindUdp(
     return bindUdpOptions(io, address, ipv6_only, false);
 }
 
-/// Whether this target can build `bindUdpReusePort`. Whether the running
+/// Whether this target can build `joinUdpPort`. Whether the running
 /// system accepts it (seccomp, sandboxes) is found by binding the real
 /// sockets: the server falls back to one shared socket if the second fails.
 pub const udp_reuse_port_supported = builtin.os.tag == .linux;
 
-/// Linux only: binds with SO_REUSEPORT so several sockets of this process
-/// share the port, each with its own receive queue. The kernel only lets
-/// sockets of the same effective user join and spreads datagrams across
-/// them by a hash of source address and port.
-pub fn bindUdpReusePort(
+/// Linux only: binds one more socket to the port of `first`, each with its own
+/// receive queue. `first` was bound without SO_REUSEPORT, which proves that
+/// nobody else has the port, and gets it here. The kernel only lets sockets of
+/// the same effective user join and spreads datagrams across them by a hash of
+/// source address and port.
+pub fn joinUdpPort(
     io: std.Io,
+    first: UdpSocket,
     address: std.Io.net.IpAddress,
     ipv6_only: bool,
 ) !UdpSocket {
     if (comptime !udp_reuse_port_supported) return error.ReusePortUnsupported;
+    const reuse: c_int = 1;
+    try std.posix.setsockopt(first.raw(), std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&reuse));
     return bindUdpOptions(io, address, ipv6_only, true);
 }
 
@@ -1436,12 +1440,12 @@ test "Linux UDP: reuse-port sockets share a port and sendmmsg batches deliver in
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     const loopback = std.Io.net.IpAddress{ .ip6 = .loopback(0) };
-    const first = try bindUdpReusePort(io, loopback, true);
+    const first = try bindUdp(io, loopback, true);
     defer first.close(io);
     const port = try boundPort(first.raw());
     var shared = loopback;
     shared.setPort(port);
-    const second = try bindUdpReusePort(io, shared, true);
+    const second = try joinUdpPort(io, first, shared, true);
     defer second.close(io);
     // A socket without SO_REUSEPORT still cannot join the group.
     try std.testing.expectError(error.AddressInUse, bindUdp(io, shared, true));

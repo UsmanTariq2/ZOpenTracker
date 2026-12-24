@@ -1551,11 +1551,11 @@ pub const Server = struct {
         }
         if (plan.sockets > 1 and listener.udp_reuse_port_supported) {
             try sockets.ensureTotalCapacity(self.allocator, plan.sockets);
-            // Alone first: a group would share the port with another tracker.
-            (try self.bindFirstUdpSocket(address, ipv6_only)).close(self.io);
-            for (0..plan.sockets) |_| {
-                const socket = listener.bindUdpReusePort(self.io, address, ipv6_only) catch |err| {
-                    if (self.config.udp.socket_mode == .reuseport or sockets.items.len == 0) return err;
+            // The first has the port alone, so that no other tracker shares it.
+            sockets.appendAssumeCapacity(try self.bindFirstUdpSocket(address, ipv6_only));
+            for (1..plan.sockets) |_| {
+                const socket = listener.joinUdpPort(self.io, sockets.items[0], address, ipv6_only) catch |err| {
+                    if (self.config.udp.socket_mode == .reuseport) return err;
                     log.warn("The system refused more than one UDP socket ({s}). The workers share one; the tracker works normally.", .{@errorName(err)});
                     for (sockets.items) |open_socket| open_socket.close(self.io);
                     sockets.clearRetainingCapacity();
