@@ -59,6 +59,16 @@ zig build integration -Dudp-socket-mode=reuseport  # auto, shared, reuseport
 rebuild. The WebUI test starts the tracker without arguments, so the choice
 does not reach it.
 
+### Waiting with poll
+
+Linux waits for connections with epoll, other systems with poll. The tests for
+slow clients, attacks from many addresses and the TLS 1.2 floor also start a
+tracker built with poll. `-Dpoll` uses it for everything:
+
+```sh
+zig build test integration integration-tls -Dpoll --summary all
+```
+
 ### Fixtures
 
 The files in `examples/import-v1/` are fixtures for the unit tests of the old

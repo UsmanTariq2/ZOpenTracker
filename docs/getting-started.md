@@ -181,7 +181,7 @@ ZOpenTracker is running. Press Ctrl+C to stop it.
   Admin console  http://[::1]:9090/admin/
   Admin token    in the file tracker-data/initial-admin.token
                  Save it in a password manager, then delete the file.
-  Details        IPv6 only; 8 TCP and 8 UDP workers; UDP mmsg, batch 16, one socket; HTTP/3
+  Details        IPv6 only; 8 TCP and 8 UDP workers; UDP mmsg, batch 16, 1 socket; HTTP/3
 ```
 
 The admin token lines disappear when you delete the file. If `network.bind` is

@@ -3,7 +3,6 @@ const types = @import("types.zig");
 const maintenance = @import("core/maintenance.zig");
 
 const Key = [9]u8;
-pub const shard_count = 64;
 const prune_quantum = 256;
 
 const Bucket = struct {
@@ -14,7 +13,7 @@ const Bucket = struct {
 };
 
 const Shard = struct {
-    mutex: std.Io.Mutex = .init,
+    mutex: std.Io.Mutex align(std.atomic.cache_line) = .init,
     buckets: std.AutoHashMapUnmanaged(Key, Bucket) = .empty,
     sweep_keys: std.ArrayList(Key) = .empty,
     sweep_cursor: usize = 0,
@@ -28,7 +27,9 @@ const Shard = struct {
 pub const RateLimiter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    shards: [shard_count]Shard = @splat(.{}),
+    few_shards: [64]Shard = @splat(.{}),
+    /// Used instead if there are any; see `reserveShards`.
+    many_shards: []Shard = &.{},
     shard_seed: u64,
     rate: u32,
     burst: u32,
@@ -58,11 +59,24 @@ pub const RateLimiter = struct {
         };
     }
 
+    /// To be called before the first request. With as many shards as `threads`,
+    /// they seldom wait for each other. 64 are always there.
+    pub fn reserveShards(self: *RateLimiter, threads: usize) !void {
+        if (threads <= self.few_shards.len) return;
+        self.many_shards = try self.allocator.alloc(Shard, try std.math.ceilPowerOfTwo(usize, threads));
+        @memset(self.many_shards, .{});
+    }
+
+    pub fn shards(self: *RateLimiter) []Shard {
+        return if (self.many_shards.len != 0) self.many_shards else &self.few_shards;
+    }
+
     pub fn deinit(self: *RateLimiter) void {
-        for (&self.shards) |*shard| {
+        for (self.shards()) |*shard| {
             shard.buckets.deinit(self.allocator);
             shard.sweep_keys.deinit(self.allocator);
         }
+        self.allocator.free(self.many_shards);
         if (self.overflow.load(.monotonic)) |overflow| overflow.destroy(self.allocator);
         self.* = undefined;
     }
@@ -148,7 +162,7 @@ pub const RateLimiter = struct {
         const start = self.prune_cursor.fetchAdd(1, .monotonic);
         var removed: usize = 0;
         var left = budget;
-        for (0..shard_count) |offset| {
+        for (0..self.shards().len) |offset| {
             if (left == 0) break;
             removed += self.pruneShard(start +% offset, cutoff_seconds, &left);
         }
@@ -156,7 +170,7 @@ pub const RateLimiter = struct {
     }
 
     /// Looks at every entry of one shard, a different one in each call:
-    /// `shard_count` calls cover the table, whatever its size.
+    /// `shards().len` calls cover the table, whatever its size.
     pub fn pruneNextShard(self: *RateLimiter, cutoff_seconds: u64) usize {
         var unlimited: usize = std.math.maxInt(usize);
         return self.pruneShard(self.prune_cursor.fetchAdd(1, .monotonic), cutoff_seconds, &unlimited);
@@ -165,7 +179,7 @@ pub const RateLimiter = struct {
     /// At most one lap over the shard. The lock is released after every
     /// `prune_quantum` entries.
     fn pruneShard(self: *RateLimiter, index: usize, cutoff_seconds: u64, left: *usize) usize {
-        const shard = &self.shards[index % shard_count];
+        const shard = &self.shards()[index % self.shards().len];
         var removed: usize = 0;
         var lap: ?usize = null;
         while (left.* != 0 and lap != 0) {
@@ -195,7 +209,8 @@ pub const RateLimiter = struct {
 
     fn shardFor(self: *RateLimiter, key: Key) *Shard {
         const hash = std.hash.Wyhash.hash(self.shard_seed, &key);
-        return &self.shards[@as(usize, @truncate(hash)) & (shard_count - 1)];
+        const all = self.shards();
+        return &all[@as(usize, @truncate(hash)) & (all.len - 1)];
     }
 
     fn reserveBucket(self: *RateLimiter) bool {
@@ -217,7 +232,7 @@ pub const RateLimiter = struct {
 
     pub fn prefixKey(source: types.IpAddress) Key {
         var key: Key = @splat(0);
-        switch (source) {
+        switch (source.forLimits()) {
             .v4 => |bytes| {
                 key[0] = 4;
                 // Canonical IPv4 /24, matching the IPv6 /64 aggregation
@@ -607,6 +622,28 @@ test "a flooding network leaves its neighbours room in a full table" {
     for (1..200) |i| try std.testing.expect(limiter.allow(v6Network(site + i), 100));
 }
 
+test "IPv4 clients behind NAT64 are limited like other IPv4 clients" {
+    const Case = struct { [16]u8, types.IpAddress };
+    const well_known = [_]u8{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const local_use = [_]u8{ 0, 0x64, 0xff, 0x9b, 0, 1, 0xff, 0xfe, 0, 0, 0, 0 };
+    for ([_]Case{
+        .{ well_known ++ .{ 198, 51, 100, 7 }, .{ .v4 = .{ 198, 51, 100, 200 } } },
+        .{ local_use ++ .{ 198, 51, 100, 7 }, .{ .v4 = .{ 198, 51, 100, 200 } } },
+    }) |case| {
+        const key = RateLimiter.prefixKey(.{ .v6 = case[0] });
+        try std.testing.expectEqual(RateLimiter.prefixKey(case[1]), key);
+        var other = case[0];
+        other[14] += 1;
+        try std.testing.expect(!std.meta.eql(key, RateLimiter.prefixKey(.{ .v6 = other })));
+        // Only the exact form. Anything near it stays an IPv6 /64.
+        for ([_]usize{ 0, 4, 8, 11 }) |i| {
+            var near = case[0];
+            near[i] ^= 0x20;
+            try std.testing.expectEqual(6, RateLimiter.prefixKey(.{ .v6 = near })[0]);
+        }
+    }
+}
+
 test "small prune budgets eventually reclaim all stale prefixes" {
     var limiter = RateLimiter.init(std.testing.io, std.testing.allocator, 1, 1, 128);
     defer limiter.deinit();
@@ -625,9 +662,11 @@ test "small prune budgets eventually reclaim all stale prefixes" {
 }
 
 test "one round over the shards drops every idle prefix at any size" {
-    for ([_]usize{ 50, 60_000 }) |prefixes| {
+    for ([_]usize{ 50, 60_000, 60_000 }, [_]usize{ 1, 64, 1000 }, [_]usize{ 64, 64, 1024 }) |prefixes, threads, shard_count| {
         var limiter = RateLimiter.init(std.testing.io, std.testing.allocator, 1, 1, prefixes);
         defer limiter.deinit();
+        try limiter.reserveShards(threads);
+        try std.testing.expectEqual(shard_count, limiter.shards().len);
         for (0..prefixes) |i| {
             const source: types.IpAddress = .{ .v4 = .{ 11, @truncate(i >> 8), @truncate(i), 1 } };
             // One in ten is still in use.
@@ -638,7 +677,7 @@ test "one round over the shards drops every idle prefix at any size" {
         try std.testing.expectEqual(prefixes - prefixes / 10, removed);
         try std.testing.expectEqual(prefixes / 10, limiter.bucket_count.load(.monotonic));
         var entries: usize = 0;
-        for (&limiter.shards) |*shard| {
+        for (limiter.shards()) |*shard| {
             entries += shard.buckets.count();
             for (shard.sweep_keys.items, 0..) |key, i|
                 try std.testing.expectEqual(i, shard.buckets.get(key).?.sweep_index);

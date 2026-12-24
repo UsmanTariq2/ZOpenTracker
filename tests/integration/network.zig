@@ -210,56 +210,137 @@ fn keepDripping(h: *Harness, streams: []const std.Io.net.Stream, stop: *std.atom
     }
 }
 
-test "slow clients neither block others for long nor delay a stop" {
+test "slow clients neither block others nor delay a stop" {
+    for ([_]bool{ false, true }) |use_poll| try checkSlowClients(use_poll);
+}
+
+fn checkSlowClients(use_poll: bool) !void {
     const h = try Harness.create("slow-clients");
     defer h.destroy();
     errdefer h.dumpLogs();
+    h.use_poll = use_poll;
     const f = try Fixture.init(h, .dual_stack);
     var config = try h.loadJson(f.config);
-    h.setJson(&config, "network.tcp_workers", 4);
+    h.setJson(&config, "network.tcp_workers", 2);
+    h.setJson(&config, "network.max_connections", 16);
     h.setJson(&config, "network.header_timeout_seconds", 8);
     h.setJson(&config, "network.shutdown_grace_seconds", 8);
-    h.setJson(&config, "rate_limits.enabled", true);
     try h.writeJsonValue(f.config, config);
     const p = try f.start("slow-clients");
 
-    var slow: [12]std.Io.net.Stream = undefined;
+    // Far more than there are workers, and more than there is room for.
+    var slow: [24]std.Io.net.Stream = undefined;
     var opened: usize = 0;
     defer for (slow[0..opened]) |stream| stream.close(h.io);
-    // Local addresses have no share, so these take every worker. They make way
-    // after two seconds.
-    for (slow[0..4]) |*stream| {
+    for (&slow) |*stream| {
         stream.* = try openSlow(h, f.tracker_port);
         opened += 1;
     }
-    const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x61), "-ZO0001-SLOW-PEER-01", 6881), 7500);
-    try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "slow clients blocked another client", .{});
+    // The last ones found no room: the others of their network had not had their
+    // time yet.
+    const last = &slow[15];
+    const started = t.nowMs(h.io);
+    for (0..8) |i| {
+        const answer = try h.httpRaw(.ip4, f.tracker_port, announceRequest(h, t.filled20(0x61), "-ZO0001-SLOW-PEER-01", 6881 + @as(u16, @intCast(i))), 5000);
+        try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "slow clients blocked another client", .{});
+    }
+    const metrics = try f.api().get("metrics");
+    const open = try t.expectMetric(metrics, "zopentracker_active_connections");
+    try t.check(open >= 8 and open <= 16, "{d} slow connections are open", .{open});
+    try t.check(try t.expectMetric(metrics, "zopentracker_connection_rejected_total") >= 8, "connections without room were not counted", .{});
 
     // Single bytes do not extend the time for a request.
-    for (slow[4..8]) |*stream| {
-        stream.* = try openSlow(h, f.tracker_port);
-        opened += 1;
-    }
-    const started = t.nowMs(h.io);
     while (true) {
         try t.check(t.nowMs(h.io) - started < 16_000, "a dripping request outlived its deadline", .{});
-        sendPart(h, slow[4], "x") catch break;
+        sendPart(h, last.*, "x") catch break;
         t.sleepMs(h.io, 200);
     }
-    for (slow[8..]) |*stream| {
-        stream.* = try openSlow(h, f.tracker_port);
-        opened += 1;
-    }
+    try t.check(t.nowMs(h.io) - started > 6000, "a dripping request ended before its deadline", .{});
+
     // The grace period is 8 seconds, for all of them together. One after the
-    // other, they would take almost twice as long.
+    // other, they would take much longer.
+    for (slow[0..12]) |*stream| {
+        stream.close(h.io);
+        stream.* = try openSlow(h, f.tracker_port);
+    }
     var stop: std.atomic.Value(bool) = .init(false);
-    const drip = try std.Thread.spawn(.{}, keepDripping, .{ h, slow[5..], &stop });
+    const drip = try std.Thread.spawn(.{}, keepDripping, .{ h, slow[0..12], &stop });
     defer {
         stop.store(true, .release);
         drip.join();
     }
     t.sleepMs(h.io, 200);
     try t.apiShutdown(f.api(), p, 14_000);
+}
+
+/// Opens connections from many addresses for as long as it runs. None of them
+/// ever finishes its request.
+const Attack = struct {
+    h: *Harness,
+    port: u16,
+    networks: u8,
+    stop: std.atomic.Value(bool) = .init(false),
+    opened: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *Attack) void {
+        const linux = std.os.linux;
+        var sockets: [512]linux.fd_t = @splat(-1);
+        defer for (sockets) |socket| if (socket >= 0) {
+            _ = linux.close(socket);
+        };
+        var next: usize = 0;
+        while (!self.stop.load(.acquire)) : (next += 1) {
+            const socket: linux.fd_t = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+            const place = &sockets[next % sockets.len];
+            if (place.* >= 0) _ = linux.close(place.*);
+            place.* = socket;
+            // Local addresses count by themselves, like networks elsewhere.
+            const from: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 2, @intCast(1 + next % self.networks) }) };
+            const to: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, self.port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+            _ = linux.bind(socket, @ptrCast(&from), @sizeOf(linux.sockaddr.in));
+            if (linux.errno(linux.connect(socket, @ptrCast(&to), @sizeOf(linux.sockaddr.in))) != .SUCCESS) continue;
+            if (next % 3 != 0) _ = linux.sendto(socket, "GET /", 5, linux.MSG.NOSIGNAL, null, 0);
+            _ = self.opened.fetchAdd(1, .monotonic);
+            t.sleepMs(self.h.io, 2);
+        }
+    }
+};
+
+test "slow but honest clients get through while many networks open connections" {
+    if (!t.is_linux) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |use_poll| {
+        const h = try Harness.create("many-networks");
+        defer h.destroy();
+        errdefer h.dumpLogs();
+        h.use_poll = use_poll;
+        const f = try Fixture.init(h, .dual_stack);
+        var config = try h.loadJson(f.config);
+        h.setJson(&config, "network.header_timeout_seconds", 8);
+        h.setJson(&config, "network.shutdown_grace_seconds", 8);
+        try h.writeJsonValue(f.config, config);
+        const p = try f.start("many-networks");
+        var attack: Attack = .{ .h = h, .port = f.tracker_port, .networks = 40 };
+        const thread = try std.Thread.spawn(.{}, Attack.run, .{&attack});
+        defer {
+            attack.stop.store(true, .release);
+            thread.join();
+        }
+        t.sleepMs(h.io, 500);
+        // The request takes three seconds to arrive.
+        const request = announceRequest(h, t.filled20(0x62), "-ZO0001-SLOW-PEER-02", 6881);
+        const honest = try h.tcpConnect(.ip6, f.tracker_port, 2000);
+        defer honest.close(h.io);
+        for (0..6) |i| {
+            try sendPart(h, honest, request[request.len * i / 6 .. request.len * (i + 1) / 6]);
+            t.sleepMs(h.io, 500);
+        }
+        var buffer: [1024]u8 = undefined;
+        var reader: t.TimedReader = .init(honest, h.io, &buffer, t.deadlineMs(h.io, 5000));
+        const answer = reader.interface.take(15) catch "";
+        try t.check(t.startsWith(answer, "HTTP/1.1 200 OK"), "a slow client was pushed out", .{});
+        try t.check(attack.opened.load(.monotonic) > 300, "the attack was too weak to mean anything", .{});
+        try t.apiShutdown(f.api(), p, 14_000);
+    }
 }
 
 test "a slow full scrape does not hold up a reload or announces" {
@@ -320,6 +401,41 @@ test "IPv6-only listener rejects IPv4 and stops through the API" {
         } else |err| try t.tolerate(err);
     }
     try t.apiShutdown(f.api(), p, 6000);
+}
+
+test "hundreds of workers share the ports" {
+    const h = try Harness.create("many-workers");
+    defer h.destroy();
+    errdefer h.dumpLogs();
+    const f = try Fixture.init(h, .dual_stack);
+    var config = try h.loadJson(f.config);
+    h.setJson(&config, "network.tcp_workers", 100);
+    h.setJson(&config, "network.max_connections", 1000);
+    h.setJson(&config, "udp.workers", 150);
+    try h.writeJsonValue(f.config, config);
+    const p = try f.start("many-workers");
+    try checkHttpFamily(h, .ip4, f.tracker_port, 0x35);
+    try checkHttpFamily(h, .ip6, f.tracker_port, 0x36);
+    // Many clients, so that many sockets and workers get some of them.
+    for (0..100) |marker| try checkUdpFamily(h, if (marker % 2 == 0) .ip4 else .ip6, f.tracker_port, @intCast(marker));
+    try checkUdpBurst(h, f.tracker_port);
+    const metrics = try f.api().get("metrics");
+    const announces = t.metric(metrics, "zopentracker_udp_announces_total") orelse 0;
+    try t.check(announces == 200, "{d} of 200 UDP announces were counted", .{announces});
+    // Although many sockets share it, the UDP port is not free for another tracker.
+    const ports = try h.freePorts(2);
+    h.setJson(&config, "network.tracker_tcp_port", ports[0]);
+    h.setJson(&config, "admin.port", ports[1]);
+    h.setJson(&config, "data.database_file", h.path("second.db"));
+    h.setJson(&config, "accounting.history_key_file", h.path("second.key"));
+    try h.writeJsonValue(h.path("second.json"), config);
+    const second = try h.startTracker("second", h.path("second.json"));
+    const term = second.waitFor(5000) orelse return t.fail("two trackers share a UDP port", .{});
+    try t.check(!term.success() and t.contains(second.log(), "UDP"), "the second tracker did not report the UDP port", .{});
+    try t.stopGraceful(f.api(), p);
+    // Workers may serve before the last one has started and the log says so.
+    if (t.is_linux and h.udpOverride(.socket_mode) == null)
+        try t.check(t.contains(p.log(), "BEP 15 (38 sockets, "), "the UDP workers do not have one socket for every four", .{});
 }
 
 test "graceful stop and restart on the same ports" {
