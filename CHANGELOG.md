@@ -84,6 +84,9 @@ For programs that use the API:
 - **Breaking:** `GET /admin/v1/accounting/sessions` lists each client of a user on a
   torrent once, also if it announces with several keys. `announce_keys` says how many
   of them are known, at most nine. `anomaly_score` is gone.
+- **Breaking:** `invalid_json` now only means that the body is not JSON. A field that is
+  missing, unknown, there twice or of the wrong type has an error code of its own, and
+  `field` says which one it is. See [the list](docs/web-api.md#writing-through-the-same-api).
 - `GET /admin/v1/accounting/reconcile` no longer refuses announces while it runs, so it
   never answers `409` or `503` because of them. It compares the totals of each user
   with the sum of their torrents. An error that is in both cannot be found.

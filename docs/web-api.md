@@ -188,6 +188,22 @@ operation set. For authorization failures expect HTTP 401 and
 `{"ok":false,"error":{"code":"unauthenticated"}}`. Remote limits can return
 429. Do not retry a rejected token in a loop.
 
+A body that does not fit the request gets HTTP 400, and nothing is changed:
+
+| `code` | The body |
+| --- | --- |
+| `invalid_json` | is not JSON |
+| `object_required` | is JSON, but not an object |
+| `missing_field` | lacks a field. Fields that can be `null` must be present too. |
+| `unknown_field` | has a field that the request does not know, perhaps misspelled |
+| `duplicate_field` | has a field twice |
+| `invalid_field` | has a value of the wrong type, too large, or not one of the choices |
+
+The last four name the first such field, as in
+`{"ok":false,"error":{"code":"missing_field","field":"name"}}`. `field` is left out if
+the name in the body has anything but letters and underscores, or more than 40 of them,
+so that a passkey in the wrong place is not repeated.
+
 ## How a management request moves through the server
 
 The standalone service owns the listeners and credentials. A
