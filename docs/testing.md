@@ -36,6 +36,28 @@ targets, `zig build check -Dtarget=...` compiles them.
 Run one suite at a time on a machine without other load. The overload and soak
 tests measure memory and time.
 
+### Where tests put their files
+
+On Linux, unit tests and live suites keep their files in memory: in `$TMPDIR`, `/tmp` or
+`/dev/shm`, the first that is a tmpfs with 1 GiB free. libmdbx syncs every commit, and
+on btrfs one run of the unit tests turned 0.2 GB of data into 5 GB of writes. Without
+such a folder, and on other systems, unit tests use `.zig-cache/tmp` and the live suites
+the usual temporary folder.
+
+`ZOT_TEST_DIR` decides otherwise: the path of an existing folder, or `drive` for the folders
+used without memory. GitHub sets `drive`, so that everything also runs on a real file
+system. `zig build` does not repeat unit tests that passed only because this
+setting changed, so run the program itself:
+
+```sh
+zig build install-tests
+ZOT_TEST_DIR=drive zig-out/bin/zopentracker-tests
+ZOT_TEST_DIR=drive zig build integration storage-fault
+```
+
+The build itself writes to `.zig-cache`. `--cache-dir` and `--prefix` put that in memory
+too. `bench-accounting` measures the drive, so it always writes to `.zig-cache`.
+
 ### One test
 
 `-Dtest-filter` selects tests by name. The private tracking, accounting and

@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+# Tests use a real drive here, not memory (docs/testing.md).
+env:
+  ZOT_TEST_DIR: drive
+
 concurrency:
   group: before-release-${{ github.ref }}
   cancel-in-progress: true
@@ -118,7 +122,7 @@ jobs:
       - name: Run unit and integration tests in the guest
         run: |
           vng --run ./vmlinuz --memory 4G --cpus 4 --rw -- \
-            sh -c 'uname -r && ./zig-out/bin/zopentracker-tests && zig build integration -Doptimize=safe -Dtarget=x86_64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false'
+            sh -c 'export ZOT_TEST_DIR=drive; uname -r && ./zig-out/bin/zopentracker-tests && zig build integration -Doptimize=safe -Dtarget=x86_64-linux-musl -Dtls-backend=mbedtls -Dhttp3=false'
 
   interop:
     name: Transmission interop (Fedora, OpenSSL 4)

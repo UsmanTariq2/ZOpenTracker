@@ -1,6 +1,7 @@
 //! Thin, allocation-free Zig wrapper over the vendored libmdbx C API.
 //! Only the subset used by the control store is exposed.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const builtin = @import("builtin");
 pub const c = @import("mdbx");
 
@@ -251,6 +252,12 @@ pub const Env = struct {
         try check(c.mdbx_env_sync_ex(self.handle, true, true));
     }
 
+    /// For tests that commit thousands of times and check only the records.
+    pub fn stopSyncing(self: *Env) !void {
+        if (!builtin.is_test) @compileError("only for tests");
+        try check(c.mdbx_env_set_flags(self.handle, c.MDBX_SAFE_NOSYNC, true));
+    }
+
     pub fn begin(self: *Env, read_only: bool) !Txn {
         var raw: ?*c.MDBX_txn = null;
         try check(c.mdbx_txn_begin_ex(
@@ -483,10 +490,10 @@ test "a file that another process keeps open is busy, not broken" {
 test "a link in place of the lock file is recognized" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = test_folder.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [128]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/a.db-lck", .{tmp.sub_path}, 0);
+    var buffer: [test_folder.path_length]u8 = undefined;
+    const path = try tmp.bufPath(&buffer, "a.db-lck");
     try std.testing.expect(!Env.isLink(path));
     try tmp.dir.writeFile(io, .{ .sub_path = "a.db-lck", .data = "" });
     try std.testing.expect(!Env.isLink(path));

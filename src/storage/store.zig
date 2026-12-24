@@ -5,6 +5,7 @@
 //! serializes write transactions. Every commit is durable (fsync) unless the
 //! store was opened with `.durability = .safe_nosync`.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const mdbx = @import("mdbx.zig");
 const table = @import("table.zig");
 const codec = @import("codec.zig");
@@ -582,18 +583,14 @@ fn seedDefaults(tx: *Tx, now: i64) !void {
 
 /// A store in a fresh temporary directory, for tests.
 pub const TestStore = struct {
-    directory: std.testing.TmpDir,
+    directory: test_folder.TmpDir,
     path: []u8,
     store: Store,
 
     pub fn init(allocator: std.mem.Allocator) !TestStore {
-        var directory = std.testing.tmpDir(.{});
+        var directory = test_folder.tmpDir(.{});
         errdefer directory.cleanup();
-        const path = try std.fmt.allocPrint(
-            allocator,
-            ".zig-cache/tmp/{s}/control.db",
-            .{&directory.sub_path},
-        );
+        const path = try directory.path(allocator, "control.db");
         errdefer allocator.free(path);
         return .{
             .directory = directory,
@@ -609,12 +606,13 @@ pub const TestStore = struct {
         self.* = undefined;
     }
 
+    /// See `mdbx.Env.stopSyncing`.
+    pub fn stopSyncing(self: *TestStore) !void {
+        try self.store.shared.env.stopSyncing();
+    }
+
     pub fn sibling(self: *const TestStore, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-        return std.fmt.allocPrint(
-            allocator,
-            ".zig-cache/tmp/{s}/{s}",
-            .{ &self.directory.sub_path, name },
-        );
+        return self.directory.path(allocator, name);
     }
 };
 

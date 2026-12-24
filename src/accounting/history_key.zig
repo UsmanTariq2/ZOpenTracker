@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_folder = @import("test_folder");
 const builtin = @import("builtin");
 
 pub const Key = [16]u8;
@@ -68,13 +69,9 @@ fn privateFilePermissions() std.Io.File.Permissions {
 }
 
 test "history key is stable and rejects corrupt files" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/accounting-history.key",
-        .{&temporary.sub_path},
-    );
+    const path = try temporary.path(std.testing.allocator, "accounting-history.key");
     defer std.testing.allocator.free(path);
     const first = try loadOrCreate(
         std.testing.io,
@@ -88,11 +85,7 @@ test "history key is stable and rejects corrupt files" {
     );
     try std.testing.expectEqual(first, second);
 
-    const corrupt_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/corrupt.key",
-        .{&temporary.sub_path},
-    );
+    const corrupt_path = try temporary.path(std.testing.allocator, "corrupt.key");
     defer std.testing.allocator.free(corrupt_path);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = corrupt_path,

@@ -1,6 +1,7 @@
 //! One certificate and key pair that can be replaced while it is in use.
 //! Whoever holds a `SharedServer` keeps the old pair until it lets go.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const config_mod = @import("../config.zig");
 const log = @import("../logging.zig");
 const tls = @import("../tls/mbedtls.zig");
@@ -226,17 +227,17 @@ test "expiry warnings start 14 days ahead, later for short-lived certificates" {
 
 const Files = struct {
     arena: std.heap.ArenaAllocator,
-    tmp: std.testing.TmpDir,
+    tmp: test_folder.TmpDir,
     config: config_mod.Tls,
 
     fn init() !Files {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        const tmp = std.testing.tmpDir(.{});
+        const tmp = test_folder.tmpDir(.{});
         return .{
             .tmp = tmp,
             .config = .{
-                .certificate_chain_file = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/chain.pem", .{tmp.sub_path}),
-                .private_key_file = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/key.pem", .{tmp.sub_path}),
+                .certificate_chain_file = try tmp.path(arena.allocator(), "chain.pem"),
+                .private_key_file = try tmp.path(arena.allocator(), "key.pem"),
             },
             .arena = arena,
         };

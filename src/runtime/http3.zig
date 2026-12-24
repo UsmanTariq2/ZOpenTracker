@@ -21,6 +21,7 @@
 //! With `-Dhttp3=false` everything compiles to stubs that report
 //! `error.Http3Unavailable`.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const builtin = @import("builtin");
 const listener = @import("listener.zig");
 const address_boundary = @import("address.zig");
@@ -1311,7 +1312,7 @@ const get_request = "\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a";
 const LiveTest = struct {
     const allocator = std.testing.allocator;
 
-    tmp: std.testing.TmpDir,
+    tmp: test_folder.TmpDir,
     handler: Handler = .{ .context = undefined, .admit = admit, .handle = handle },
     server: Server,
     context: *c.SSL_CTX,
@@ -1323,7 +1324,7 @@ const LiveTest = struct {
     fn create(idle_timeout_milliseconds: u32) !*LiveTest {
         const self = try allocator.create(LiveTest);
         errdefer allocator.destroy(self);
-        self.* = .{ .tmp = std.testing.tmpDir(.{}), .server = undefined, .context = undefined, .client = undefined, .socket = undefined };
+        self.* = .{ .tmp = test_folder.tmpDir(.{}), .server = undefined, .context = undefined, .client = undefined, .socket = undefined };
         errdefer self.tmp.cleanup();
         self.handler.context = self;
         const folder = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);

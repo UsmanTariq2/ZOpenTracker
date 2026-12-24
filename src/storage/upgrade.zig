@@ -15,6 +15,7 @@
 //!   after the mark           the files are renamed, if the old one is unchanged
 //!   between the two renames  the second one follows
 const std = @import("std");
+const test_folder = @import("test_folder");
 const builtin = @import("builtin");
 const bonus = @import("../accounting/bonus.zig");
 const store_mod = @import("store.zig");
@@ -1208,7 +1209,7 @@ fn verify(src: *Tx, target: *Store, meter: *Meter) !void {
 
 /// A database of format 1 in a folder of its own.
 const Old = struct {
-    directory: std.testing.TmpDir,
+    directory: test_folder.TmpDir,
     names: Names,
     arena: std.heap.ArenaAllocator,
 
@@ -1216,11 +1217,11 @@ const Old = struct {
     const io = std.testing.io;
 
     fn init() !Old {
-        var directory = std.testing.tmpDir(.{});
+        var directory = test_folder.tmpDir(.{});
         errdefer directory.cleanup();
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
-        const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/t.db", .{&directory.sub_path});
+        const path = try directory.path(arena.allocator(), "t.db");
         var old: Old = .{ .directory = directory, .names = undefined, .arena = arena };
         old.names = (try Names.init(io, old.arena.allocator(), path)).?;
         var store = try Store.createForUpgrade(gpa, path);
@@ -1471,7 +1472,7 @@ test "files that are not ours stop the upgrade before anything changes" {
     try std.testing.expectError(error.UpgradeFileInTheWay, old.upgrade());
     try std.testing.expect(exists(Old.io, old.names.new));
     // Nothing at all is there.
-    try std.testing.expectEqual(Outcome.none, try run(Old.io, Old.gpa, ".zig-cache/tmp/none.db", .{}));
+    try std.testing.expectEqual(Outcome.none, try run(Old.io, Old.gpa, try old.directory.path(old.arena.allocator(), "none.db"), .{}));
     try std.testing.expectEqual(Outcome.none, try run(Old.io, Old.gpa, "", .{}));
 }
 
@@ -1480,7 +1481,7 @@ test "a link to the database stays a link" {
     var old = try Old.init();
     defer old.deinit();
     try old.directory.dir.symLink(Old.io, "t.db", "link.db", .{});
-    const link = try std.fmt.allocPrint(old.arena.allocator(), ".zig-cache/tmp/{s}/link.db", .{&old.directory.sub_path});
+    const link = try old.directory.path(old.arena.allocator(), "link.db");
     try std.testing.expectEqual(Outcome.upgraded, try run(Old.io, Old.gpa, link, .{}));
     try old.expectNew();
 }

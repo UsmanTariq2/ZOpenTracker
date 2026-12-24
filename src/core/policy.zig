@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_folder = @import("test_folder");
 const types = @import("../types.zig");
 const passkey = @import("passkey.zig");
 const store_mod = @import("store.zig");
@@ -887,19 +888,11 @@ test "published credentials remain isolated to their tracker transport" {
 }
 
 test "v1 file validation reports exact import dry-run counts" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const credentials_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/credentials.json",
-        .{&temporary.sub_path},
-    );
+    const credentials_path = try temporary.path(std.testing.allocator, "credentials.json");
     defer std.testing.allocator.free(credentials_path);
-    const torrents_path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/torrents.json",
-        .{&temporary.sub_path},
-    );
+    const torrents_path = try temporary.path(std.testing.allocator, "torrents.json");
     defer std.testing.allocator.free(torrents_path);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = credentials_path,

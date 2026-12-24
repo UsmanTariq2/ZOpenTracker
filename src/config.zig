@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_folder = @import("test_folder");
 const locality = @import("core/locality.zig");
 const mdns = @import("runtime/mdns.zig");
 const session_max_endpoints: u8 = 4;
@@ -1070,9 +1071,9 @@ test "the UDP secret is found next to the configuration file, or where 0.3.1 loo
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = test_folder.tmpDir(.{});
     defer tmp.cleanup();
-    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const directory = tmp.name();
     const path = try std.fs.path.join(allocator, &.{ directory, "zopentracker.json" });
     const beside = try std.fs.path.join(allocator, &.{ directory, "udp.secret" });
     const write = struct {

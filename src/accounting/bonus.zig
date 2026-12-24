@@ -367,6 +367,7 @@ test "random histories earn the same points as with the calculation of 0.3" {
         const in_order = seed % 2 == 0;
         var fixture = try storage.TestStore.init(std.testing.allocator);
         defer fixture.deinit(std.testing.allocator);
+        try fixture.stopSyncing();
         const store = &fixture.store;
         var policy: model.BonusPolicy = undefined;
         {

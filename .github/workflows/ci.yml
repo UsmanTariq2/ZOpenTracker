@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+# Tests use a real drive here, not memory (docs/testing.md).
+env:
+  ZOT_TEST_DIR: drive
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

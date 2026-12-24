@@ -17,7 +17,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "late")) return late();
     var random: [8]u8 = undefined;
     io.random(&random);
-    const data_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/host-memory-{x}", .{&random});
+    const base = try @import("test_folder").base(allocator, init.minimal.environ);
+    defer allocator.free(base);
+    const data_dir = try std.fmt.allocPrint(allocator, "{s}/zot-host-memory-{x}", .{ base, &random });
     defer allocator.free(data_dir);
     defer std.Io.Dir.cwd().deleteTree(io, data_dir) catch {};
 

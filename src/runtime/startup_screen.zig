@@ -2,6 +2,7 @@
 //! people need first, technical detail last. JSON logs have `log.record` lines
 //! instead.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const features = @import("features");
 const log = @import("../logging.zig");
 const config_mod = @import("../config.zig");
@@ -118,9 +119,9 @@ test "only a token that works is pointed out" {
     const bootstrap = @import("../admin/bootstrap.zig");
     const io = std.testing.io;
     const allocator = std.testing.allocator;
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/data", .{&temporary.sub_path});
+    const directory = try temporary.path(allocator, "data");
     defer allocator.free(directory);
     const created = try bootstrap.initialize(io, allocator, .{ .data_dir = directory, .plaintext = true }, 1);
     const database = try std.fs.path.join(allocator, &.{ directory, "zopentracker.db" });

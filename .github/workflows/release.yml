@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+# Tests use a real drive here, not memory (docs/testing.md).
+env:
+  ZOT_TEST_DIR: drive
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false

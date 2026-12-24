@@ -9,6 +9,7 @@
 //! releases it however the process ends. The file itself stays: deleting it
 //! would let a start lock a file that the next one cannot see.
 const std = @import("std");
+const test_folder = @import("test_folder");
 const log = @import("../logging.zig");
 const upgrade = @import("../storage/control_store.zig").upgrade;
 const reasonFor = @import("commands.zig").reasonFor;
@@ -90,10 +91,10 @@ pub fn folderOf(io: std.Io, arena: std.mem.Allocator, path: []const u8) []const 
 
 test "one lock at a time, and never through a link" {
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = test_folder.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/a.db" ++ suffix, .{tmp.sub_path});
+    var buffer: [test_folder.path_length]u8 = undefined;
+    const path = try tmp.bufPath(&buffer, "a.db" ++ suffix);
     const first = try lock(io, path);
     try std.testing.expectError(error.WouldBlock, lock(io, path));
     first.close(io);
@@ -101,7 +102,7 @@ test "one lock at a time, and never through a link" {
     second.close(io);
     if (@import("builtin").os.tag == .windows) return;
     try tmp.dir.symLink(io, "elsewhere", "b.db" ++ suffix, .{});
-    const linked = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/b.db" ++ suffix, .{tmp.sub_path});
+    const linked = try tmp.bufPath(&buffer, "b.db" ++ suffix);
     try std.testing.expectError(error.SymLinkLoop, lock(io, linked));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "elsewhere", .{}));
 }

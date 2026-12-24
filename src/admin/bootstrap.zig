@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_folder = @import("test_folder");
 const policy = @import("../core/policy.zig");
 const control_store = @import("../storage/control_store.zig");
 const partitions = control_store.partitions;
@@ -401,13 +402,9 @@ const plaintext_config =
 ;
 
 test "initialization creates TLS-default database and rejects reuse" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/data",
-        .{&temporary.sub_path},
-    );
+    const path = try temporary.path(std.testing.allocator, "data");
     defer std.testing.allocator.free(path);
 
     const result = try initialize(
@@ -466,13 +463,9 @@ test "initialization creates TLS-default database and rejects reuse" {
 }
 
 test "explicit plaintext initialization never pretends to be TLS" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/plain",
-        .{&temporary.sub_path},
-    );
+    const path = try temporary.path(std.testing.allocator, "plain");
     defer std.testing.allocator.free(path);
 
     _ = try initialize(
@@ -511,19 +504,11 @@ test "explicit plaintext initialization never pretends to be TLS" {
 }
 
 test "bootstrap backup is verified and never overwrites" {
-    var temporary = std.testing.tmpDir(.{});
+    var temporary = test_folder.tmpDir(.{});
     defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/backup-source",
-        .{&temporary.sub_path},
-    );
+    const path = try temporary.path(std.testing.allocator, "backup-source");
     defer std.testing.allocator.free(path);
-    const output = try std.fmt.allocPrint(
-        std.testing.allocator,
-        ".zig-cache/tmp/{s}/control.backup",
-        .{&temporary.sub_path},
-    );
+    const output = try temporary.path(std.testing.allocator, "control.backup");
     defer std.testing.allocator.free(output);
 
     _ = try initialize(
