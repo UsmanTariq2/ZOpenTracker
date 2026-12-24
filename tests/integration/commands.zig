@@ -224,17 +224,19 @@ test "commands: database split, and everything works with all of its files" {
     }
 
     // Killed at any time, it leaves a site that starts. The delays grow until
-    // one split ends in time.
+    // one split ends in time, in larger steps where a split takes long.
     var kills: usize = 0;
-    while (kills < 400) : (kills += 1) {
+    var delay: i64 = 0;
+    while (delay < 60_000) : (delay += @max(15, @divTrunc(delay, 10))) {
         const p = try h.spawn("split", &.{ h.tracker, "database", "split" }, .{ .cwd = h.root });
-        if (p.waitFor(@intCast(kills * 15))) |term| {
+        if (p.waitFor(delay)) |term| {
             // The one before may have been killed after its last step.
             try t.check(term.success() or (kills > 0 and t.contains(p.log(), "is split already")), "split: {s}", .{p.log()});
             break;
         }
         p.forceKill();
         if (kills % 8 == 0) try expect(try command(h, &.{"check"}), 0, &.{"The tracker can start"});
+        kills += 1;
     }
     try t.check(kills > 0, "nothing was interrupted", .{});
     try t.check(std.mem.eql(u8, old, try h.readFile(h.fmt("{s}.unsplit", .{database}))), "the split changed the old database", .{});
