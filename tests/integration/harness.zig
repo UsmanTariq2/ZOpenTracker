@@ -929,6 +929,12 @@ pub const Harness = struct {
         };
     }
 
+    /// For what this system does not allow, with the output that shows it.
+    pub fn skip(what: []const u8, output: []const u8) error{SkipZigTest} {
+        std.debug.print("skipping: {s}: {s}\n", .{ what, std.mem.trim(u8, output, " \n") });
+        return error.SkipZigTest;
+    }
+
     pub fn env(h: *Harness, name: []const u8) ?[]const u8 {
         const value = h.environ.getAlloc(h.gpa, name) catch return null;
         return if (value.len == 0) null else value;

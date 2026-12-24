@@ -488,7 +488,7 @@ test "commands: a full disk stops backup and reset-admin without damage" {
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount" };
     _ = try h.mkdir("small");
     const probe = try h.run(&(isolated ++ [_][]const u8{ "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", h.path("small") }), 10_000);
-    if (!probe.ok()) return error.SkipZigTest;
+    if (!probe.ok()) return Harness.skip("no mounts in a user namespace", probe.output);
 
     // The disk is full except for $2 bytes.
     try h.writeFile(h.path("backup.sh"),
@@ -557,7 +557,7 @@ test "commands: root leaves the data of another user alone" {
     for ([_][]const u8{ "unshare", "runuser", "setpriv" }) |tool| _ = try h.requireTool(tool);
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--map-auto", "--mount" };
     const probe = try h.run(&(isolated ++ [_][]const u8{ "sh", "-c", "runuser -u daemon -- true && setpriv --reuid=12345 --regid=12345 --clear-groups -- true" }), 10_000);
-    if (!probe.ok()) return error.SkipZigTest;
+    if (!probe.ok()) return Harness.skip("no user namespace with a range of users", probe.output);
     const site = try Site.init(h);
     (try site.start()).stop(10_000);
 
@@ -725,7 +725,7 @@ test "commands: a backup to a network drive" {
     );
     const p = try h.spawn("drive", &.{ "unshare", "--user", "--map-root-user", "--mount", "sh", "drive.sh", h.tracker }, .{ .cwd = h.root });
     const term = p.waitFor(60_000) orelse return t.fail("drive.sh did not end", .{});
-    if (term == .exited and term.exited == 90) return error.SkipZigTest;
+    if (term == .exited and term.exited == 90) return Harness.skip("no FUSE mount in a user namespace", p.log());
     try expect(.{ .code = if (term.success()) 0 else 1, .output = p.log() }, 0, &.{ "complete and was checked", "files: new.db\n", "split.db.p00 to .p63", "cannot be used on a network drive" });
 }
 
@@ -736,7 +736,8 @@ test "commands: a tracker in another PID namespace counts as running" {
     errdefer h.dumpLogs();
     _ = try h.requireTool("unshare");
     const isolated = [_][]const u8{ "unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child" };
-    if (!(try h.run(&(isolated ++ [_][]const u8{"true"}), 10_000)).ok()) return error.SkipZigTest;
+    const probe = try h.run(&(isolated ++ [_][]const u8{"true"}), 10_000);
+    if (!probe.ok()) return Harness.skip("no PID namespace in a user namespace", probe.output);
     const site = try Site.init(h);
     const running = try h.spawn("tracker", &(isolated ++ [_][]const u8{h.tracker}), .{ .cwd = h.root });
     try h.waitHealthy(running, site.api);
@@ -763,14 +764,14 @@ test "commands: reset-admin never deletes a token that may be the only valid one
     var finished = false;
     for (1..20) |step| {
         // Root opens the files by their bare names, from inside the folder, and
-        // strace compares the names as they are.
+        // strace compares the names as they are. Not every processor has `open`.
         const p = try h.spawn("strace", &.{
             "strace",  "-f",
             "-o",      "/dev/null",
             "-P",      Site.database ++ "-lck",
             "-P",      "zopentracker.db-lck",
-            "-e",      "trace=open,openat",
-            "-e",      h.fmt("inject=open,openat:error=EMFILE:when={d}", .{step}),
+            "-e",      "trace=?open,openat",
+            "-e",      h.fmt("inject=?open,openat:error=EMFILE:when={d}", .{step}),
             h.tracker, "reset-admin",
             "admin",
         }, .{ .cwd = h.root });
@@ -784,7 +785,7 @@ test "commands: reset-admin never deletes a token that may be the only valid one
             try h.deleteFile(token_path);
             if (!finished) uncertain += 1;
         } else {
-            if (step == 1 and t.contains(p.log(), "ptrace")) return error.SkipZigTest;
+            if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
             try t.expectContains(p.log(), "Cannot use the database");
             try t.check(!h.exists(token_path), "a failed reset left a token", .{});
         }
@@ -813,7 +814,7 @@ test "commands: a failed write while the database opens is an error, not a crash
             "-e",     h.fmt("inject=" ++ calls ++ ":error=EIO:when={d}", .{step}), h.tracker, "reset-admin", "admin",
         }, .{ .cwd = h.root });
         const term = p.waitFor(60_000) orelse return t.fail("reset-admin did not end", .{});
-        if (step == 1 and t.contains(p.log(), "ptrace")) return error.SkipZigTest;
+        if (step == 1 and t.contains(p.log(), "ptrace")) return Harness.skip("strace may not trace", p.log());
         try t.check(term == .exited and term.exited <= 1, "write {d}: {f}", .{ step, term });
         if (term.success()) break;
         failures += 1;
