@@ -473,7 +473,8 @@ pub const Listener = struct {
         return self.counters.open.load(.monotonic) + self.leaving == 0;
     }
 
-    /// The slot the network already has, or else a free one of its group.
+    /// The slot the network already has, or else a free one of its group. Only the
+    /// oldest connection names the slot, so a network that shares one may get a second.
     fn slotOf(self: *const Listener, network: u64) usize {
         const own: usize = @intCast(std.hash.Wyhash.hash(self.seed, std.mem.asBytes(&network)) & (self.slots.len - 1));
         const start = own - own % slots_per_group;
